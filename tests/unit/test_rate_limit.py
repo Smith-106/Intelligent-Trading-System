@@ -141,11 +141,12 @@ async def test_request_body_size_cap_rejects_oversized():
 
 
 class TestRouteRegistrationInvariant:
-    """SEC-RV19-008: every registered mutation route must be rate-limited."""
+    """SEC-RV19-008 + W3-PR4: every registered mutation route must be explicitly
+    classified as either rate-limited or an unthrottled emergency control."""
 
     def test_all_mutation_routes_registered(self) -> None:
         from quantflow.web.app import create_app
-        from quantflow.web.rate_limit import _LIMITED_PATHS
+        from quantflow.web.rate_limit import _LIMITED_PATHS, _UNTHROTTLED_EMERGENCY_PATHS
 
         app = create_app()
         # DynamicRoute resources lack .path; enumerate via resources().
@@ -154,11 +155,14 @@ class TestRouteRegistrationInvariant:
             for route in resource:
                 if route.method in {"POST", "PUT", "PATCH", "DELETE"}:
                     mutations.add(resource.canonical)
-        unregistered = sorted(mutations - set(_LIMITED_PATHS))
+        classified = set(_LIMITED_PATHS) | set(_UNTHROTTLED_EMERGENCY_PATHS)
+        unregistered = sorted(mutations - classified)
         assert not unregistered, (
-            "mutation routes missing from _LIMITED_PATHS (they would bypass "
-            f"rate limiting): {unregistered}"
+            "mutation routes missing from rate-limit classification "
+            f"(they would silently bypass policy): {unregistered}"
         )
+        assert set(_LIMITED_PATHS).isdisjoint(_UNTHROTTLED_EMERGENCY_PATHS)
+        assert "/api/session/kill-switch" in _UNTHROTTLED_EMERGENCY_PATHS
 
     def test_trailing_slash_normalized(self) -> None:
         from quantflow.web.rate_limit import _LIMITED_PATHS

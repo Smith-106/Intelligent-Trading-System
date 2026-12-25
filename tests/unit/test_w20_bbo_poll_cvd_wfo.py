@@ -27,7 +27,7 @@ class TestW20aBboPoll:
     async def test_bbo_poll_loop_pushes_ticker(self) -> None:
         from quantflow.execution.engine import ExecutionEngine
         from quantflow.execution.paper_gateway import PaperGateway
-        from quantflow.strategy.engine import TradingSession
+        from quantflow.trading.session import TradingSession
 
         gw = PaperGateway()
         eng = ExecutionEngine(gateway=gw)

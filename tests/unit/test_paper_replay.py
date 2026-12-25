@@ -20,7 +20,7 @@ import pandas as pd
 import pytest
 
 from quantflow.common.models import Bar
-from quantflow.strategy.research.paper_replay import (
+from quantflow.trading.replay import (
     RecordingSink,
     aggregate,
     build_session,
@@ -121,8 +121,8 @@ async def test_replay_unknown_strategy_rejected() -> None:
 async def test_direction_gate_suppresses_entries_below_sma() -> None:
     """With direction_gate on, bars whose close < SMA(200) must NOT emit;
     bars above the SMA keep trading (orders drop, curve still moves)."""
-    from quantflow.strategy.research.paper_replay import _DirectionGateWrapper
     from quantflow.strategy.templates.mean_reversion import MeanReversionStrategy
+    from quantflow.trading.replay import _DirectionGateWrapper
 
     inner = MeanReversionStrategy()
     # Falling market: close monotonically down → below SMA after warm-up.
@@ -193,7 +193,7 @@ async def test_direction_gate_off_is_byte_for_byte_baseline() -> None:
 @pytest.mark.asyncio
 async def test_gate_variants_build_and_validate() -> None:
     """All gate builders return aligned boolean Series with NaN-safe warm-up."""
-    from quantflow.strategy.research.paper_replay import GATE_BUILDERS
+    from quantflow.trading.replay import GATE_BUILDERS
 
     bars = _synthetic_bars(300)
     for name, builder in GATE_BUILDERS.items():
@@ -206,7 +206,7 @@ async def test_gate_variants_build_and_validate() -> None:
 
 @pytest.mark.asyncio
 async def test_gate_unknown_type_rejected() -> None:
-    from quantflow.strategy.research.paper_replay import replay
+    from quantflow.trading.replay import replay
 
     sink = RecordingSink()
     session = build_session("mean_reversion", 100_000.0, sink)
@@ -243,7 +243,7 @@ def test_build_session_research_risk_bypass_default_and_off() -> None:
 
 
 def test_build_multi_symbol_session_wires_instances() -> None:
-    from quantflow.strategy.research.paper_replay import build_multi_symbol_session
+    from quantflow.trading.replay import build_multi_symbol_session
 
     session = build_multi_symbol_session(
         "trend_following",
@@ -262,7 +262,7 @@ def test_build_multi_symbol_session_wires_instances() -> None:
 def test_build_multi_symbol_session_seeds_symbol_rp_weights() -> None:
     """level=symbol + enabled seeds equal symbol weights on the shared book."""
     from quantflow.common.config import AppConfig, PortfolioOptimizationConfig, RiskConfig
-    from quantflow.strategy.research.paper_replay import build_multi_symbol_session
+    from quantflow.trading.replay import build_multi_symbol_session
 
     cfg = AppConfig(
         risk=RiskConfig(

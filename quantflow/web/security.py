@@ -79,19 +79,39 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+# Placeholder substituted per-request on HTML responses in quantflow/web/app.py
+# so strict nonce CSP protects both <script> and Radix UI <style> injections
+# without ever enabling 'unsafe-inline'.
+CSP_NONCE_PLACEHOLDER = "__QUANTFLOW_CSP_NONCE__"
+
+
+def build_csp_header(nonce: str | None = None) -> str:
+    """Return a strict zero-unsafe-inline Content-Security-Policy header."""
+    if nonce:
+        return (
+            f"default-src 'self'; "
+            f"script-src 'self' 'nonce-{nonce}'; "
+            f"style-src 'self' 'nonce-{nonce}'; "
+            f"font-src 'self'; object-src 'none'; img-src 'self' data:; "
+            f"connect-src 'self'; frame-ancestors 'none'; "
+            f"base-uri 'self'; form-action 'self'"
+        )
+    return (
+        "default-src 'self'; script-src 'self'; style-src 'self'; "
+        "font-src 'self'; object-src 'none'; img-src 'self' data:; "
+        "connect-src 'self'; frame-ancestors 'none'; "
+        "base-uri 'self'; form-action 'self'"
+    )
+
+
 # SEC-REV010-4: hardening response headers. Absent before the audit:
 # clickjacking (frame-ancestors), MIME-sniffing (nosniff), referrer leakage,
 # and any CSP to bound same-origin XSS blast radius.
 _SECURITY_HEADERS: dict[str, str] = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    # SEC-RV19-007: explicit script-src/object-src/style-src + Permissions-
-    # Policy — defense in depth against future inline-script/object drift.
-    "Content-Security-Policy": (
-        "default-src 'self'; script-src 'self'; style-src 'self'; "
-        "object-src 'none'; img-src 'self' data:; connect-src 'self'; "
-        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-    ),
+    # SEC-RV19-007 + W3-PR3: zero 'unsafe-inline', explicit font-src 'self'.
+    "Content-Security-Policy": build_csp_header(),
     "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
     "Referrer-Policy": "no-referrer",
 }
@@ -115,46 +135,42 @@ async def same_origin_guard(
     request: web.Request,
     handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
 ) -> web.StreamResponse:
-    """Reject unauthenticated / cross-origin mutations to trading controls.
+    """Reject unauthenticated API calls and cross-origin mutations.
 
-    Two layered controls (defends SEC-002 no-auth and SEC-004 Origin-bypass),
-    BOTH applied to every mutation (POST/PUT/PATCH/DELETE):
+    Two layered controls (defends SEC-002 no-auth, SEC-004 Origin-bypass, and
+    W3-PR4 full-endpoint GET+mutation Bearer parity):
 
-    1. Shared-secret auth: if QUANTFLOW_STATION_TOKEN is set, every mutation
-       requires ``Authorization: Bearer <token>`` (constant-time
-       ``hmac.compare_digest``). A valid token does NOT skip CSRF — the
-       controls are orthogonal (auth = who, CSRF = browser intent).
+    1. Shared-secret auth: if QUANTFLOW_STATION_TOKEN is set, EVERY ``/api/*``
+       request (both GET and mutations) as well as any non-GET mutation requires
+       ``Authorization: Bearer <token>`` (constant-time ``hmac.compare_digest``).
+       SPA shell routes (``/``, ``/static/*``) remain accessible so the browser
+       can load the UI and prompt for the Bearer token via ``AuthTokenDialog``.
+       A valid token does NOT skip CSRF — the controls are orthogonal.
 
     2. CSRF: a browser-driven cross-site POST sends an ``Origin`` header
        that will not match the local ``Host`` (browsers cannot forge Host).
        When ``Origin`` is present and mismatches ``Host`` → 403. When
        ``Origin`` is absent (non-browser clients like the TestClient or
-       curl) → allowed: such clients already have local access in the
-       single-operator threat model, and the token control (1) governs
-       network exposure.
-
-       Note on ``X-Requested-With``: a previous version accepted the mere
-       presence of this header as an alternative same-origin signal. That
-       was a CSRF bypass — ``X-Requested-With`` is NOT a forbidden CORS
-       header, so any cross-origin fetch can set it. It is no longer
-       consulted. (Origin is browser-controlled and cannot be forged, so
-       it is the trustworthy signal.)
-
-       The Host header alone is NOT trusted as the reference address because
-       a non-browser client can forge it — we rely on it only as the address
-       a browser guarantees matches the actual server.
+       curl) → allowed on loopback or when authenticated by Bearer token.
     """
-    if request.method in _MUTATION_METHODS:
-        # 1. Shared-secret auth (when configured). Does NOT short-circuit
-        #    CSRF — both controls run (auth=who, CSRF=browser intent).
-        token = _station_token()
-        if token:
-            auth = request.headers.get("Authorization", "")
-            expected = f"Bearer {token}"
-            # Constant-time comparison to avoid token leakage via timing.
-            if not auth or not hmac.compare_digest(auth, expected):
-                return web.json_response({"error": "unauthorized"}, status=401)
+    is_mutation = request.method in _MUTATION_METHODS
+    is_api_route = str(getattr(request, "path", "")).startswith("/api/")
 
+    # 1. Shared-secret auth (when configured): covers ALL /api/* endpoints
+    #    (GET + mutations) and any mutation route. Does NOT short-circuit CSRF.
+    token = _station_token()
+    if token and (is_api_route or is_mutation):
+        auth = request.headers.get("Authorization", "")
+        expected = f"Bearer {token}"
+        # Constant-time comparison to avoid token leakage via timing.
+        if not auth or not hmac.compare_digest(auth, expected):
+            return web.json_response(
+                {"error": "unauthorized"},
+                status=401,
+                headers={"WWW-Authenticate": 'Bearer realm="QuantFlow Station"'},
+            )
+
+    if is_mutation:
         # 2. CSRF: reject when Origin is present and does not match Host —
         #    ALWAYS, token or not (the controls are orthogonal: auth=who,
         #    CSRF=browser intent; a stolen token must not also grant
@@ -172,7 +188,7 @@ async def same_origin_guard(
                     {"error": "cross-origin mutations are not permitted"},
                     status=403,
                 )
-        elif not _station_token():
+        elif not token:
             # SEC-RV19-002/003: Origin ABSENT without a bearer token. Browsers
             # always send Origin on cross-site POSTs, so a missing Origin means
             # either a local script or something stripping headers behind a

@@ -29,7 +29,7 @@ from quantflow.strategy.rd_agent import (
 
 def _make_ohlcv(n: int = 120, seed: int = 42) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
-    close = 100.0 * (1.0 + rng.standard_normal(n).cumsum() * 0.01)
+    close = 100.0 * (1.0 + np.cumsum(rng.standard_normal(n)) * 0.01)
     close = np.maximum(close, 1.0)
     idx = pd.date_range("2024-01-01", periods=n, freq="D")
     return pd.DataFrame(
@@ -220,8 +220,8 @@ class TestRDAgentCliWiring:
             # SECURITY: list args only — no shell=True ever.
             assert isinstance(cmd, list)
             assert kwargs.get("shell") is None or kwargs["shell"] is False
-            # Emulate CLI writing output JSON (never stderr success).
-            out = Path("data/rdagent_work/factors_output.json")
+            # Emulate CLI writing output JSON into its isolated --output path.
+            out = Path(cmd[cmd.index("--output") + 1])
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(json.dumps(payload), encoding="utf-8")
             return SimpleNamespace(returncode=0, stdout="", stderr="")

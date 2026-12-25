@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+from quantflow.common.clock import Clock, IdProvider, SystemClock, UuidIdProvider
 from quantflow.common.models import Order, OrderRequest, OrderResult, OrderStatus
 from quantflow.common.monitoring_sink import MonitoringSink, NullMonitoringSink
 
@@ -38,12 +38,16 @@ class OrderManager:
         self,
         timeout: int = DEFAULT_TIMEOUT,
         monitoring_sink: MonitoringSink | None = None,
+        clock: Clock | None = None,
+        id_provider: IdProvider | None = None,
     ) -> None:
         self._timeout = timeout
         # ISS-20260723-011 (OBS-M): L5→L6 seam for the orders-timed-out counter
         # (arch-013: depends on the common/ Protocol, never imports monitoring/).
         # Default Null = no observability (tests/backtest).
         self._sink: MonitoringSink = monitoring_sink or NullMonitoringSink()
+        self._clock: Clock = clock or SystemClock()
+        self._id_provider: IdProvider = id_provider or UuidIdProvider()
         self._orders: dict[str, Order] = {}
         self._pending: dict[str, float] = {}  # order_id → submit_timestamp
         self._lock = threading.RLock()  # Thread safety guard (REL-H7)
@@ -91,7 +95,8 @@ class OrderManager:
     def track(self, request: OrderRequest, result: OrderResult | None = None) -> Order:
         """Register a new order from a request and optional result."""
         with self._lock:  # Thread-safe tracking
-            order_id = result.order_id if result else f"local-{int(time.time() * 1000)}"
+            now_s = self._clock.now_s()
+            order_id = result.order_id if result else self._id_provider.next_id("local")
             order = Order(
                 order_id=order_id,
                 symbol=request.symbol,
@@ -101,6 +106,9 @@ class OrderManager:
                 price=request.price,
                 status=OrderStatus.SUBMITTED,
                 strategy_id=request.strategy_id,
+                created_at=now_s,
+                client_order_id=request.client_order_id,
+                correlation_id=request.correlation_id,
             )
 
             if result:
@@ -115,9 +123,9 @@ class OrderManager:
                 ):
                     pass  # already terminal
                 else:
-                    self._pending[order_id] = time.time()
+                    self._pending[order_id] = now_s
             else:
-                self._pending[order_id] = time.time()
+                self._pending[order_id] = now_s
 
             self._orders[order_id] = order
             self._evict_terminal_if_needed()
@@ -147,60 +155,67 @@ class OrderManager:
         which stamps the same cumulative fields before routing through the
         identical delta-application path (T-s1-02).
         """
-        with self._lock:  # Thread-safe update (REL-H7)
+        with self._lock:  # Thread-safe check-and-mutate (REL-H7, W0-PR2)
             order = self._orders.get(order_id)
             if not order:
                 logger.warning("Unknown order update: %s", order_id)
                 return
 
-        # Terminal-state guard (odyssey-improve REL-H5): once an order reaches a
-        # terminal state (including the new TIMED_OUT/CANCELLED set by
-        # check_timeouts) reject late callbacks so a fill cannot resurrect a
-        # dead order into a second inconsistent truth.
-        if order.status in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED):
-            logger.warning(
-                "Ignoring update for terminal order %s (was %s, got %s)",
-                order_id,
-                order.status.value,
-                status.value,
-            )
-            return
+            # Terminal-state guard (odyssey-improve REL-H5): once an order reaches a
+            # terminal state (including the new TIMED_OUT/CANCELLED set by
+            # check_timeouts) reject late callbacks so a fill cannot resurrect a
+            # dead order into a second inconsistent truth.
+            if order.status in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED):
+                logger.warning(
+                    "Ignoring update for terminal order %s (was %s, got %s)",
+                    order_id,
+                    order.status.value,
+                    status.value,
+                )
+                return
 
-        # Partial fill (odyssey-improve REL-H6): distinguish partial from full
-        # so position_manager is updated with the partial signed qty and the
-        # order stays non-terminal until the rest fills or is cancelled.
-        if filled_quantity > 0 and filled_quantity < order.quantity:
-            order.status = OrderStatus.PARTIAL
-            order.filled_quantity = filled_quantity
-            order.filled_price = filled_price
-            order.fee = fee
+            # Partial fill (odyssey-improve REL-H6): distinguish partial from full
+            # so position_manager is updated with the partial signed qty and the
+            # order stays non-terminal until the rest fills or is cancelled.
+            # Explicit terminal statuses (FILLED/CANCELLED/REJECTED — e.g. an
+            # IOC order closed with partial fill or a cancelled partial order)
+            # must still transition to terminal and leave _pending (W0-PR2).
+            if (
+                status not in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED)
+                and filled_quantity > 0
+                and filled_quantity < order.quantity
+            ):
+                order.status = OrderStatus.PARTIAL
+                order.filled_quantity = filled_quantity
+                order.filled_price = filled_price
+                order.fee = fee
+                logger.info(
+                    "Order %s → %s (filled=%.6f@%.2f of %.6f)",
+                    order_id,
+                    OrderStatus.PARTIAL.value,
+                    filled_quantity,
+                    filled_price,
+                    order.quantity,
+                )
+                # Partial stays pending — more may fill. Do not pop _pending.
+                return
+
+            order.status = status
+            if filled_quantity > 0:
+                order.filled_quantity = filled_quantity
+                order.filled_price = filled_price
+                order.fee = fee
+
+            if status in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED):
+                self._pending.pop(order_id, None)
+
             logger.info(
-                "Order %s → %s (filled=%.6f@%.2f of %.6f)",
+                "Order %s → %s (filled=%.6f@%.2f)",
                 order_id,
-                OrderStatus.PARTIAL.value,
+                status.value,
                 filled_quantity,
                 filled_price,
-                order.quantity,
             )
-            # Partial stays pending — more may fill. Do not pop _pending.
-            return
-
-        order.status = status
-        if filled_quantity > 0:
-            order.filled_quantity = filled_quantity
-            order.filled_price = filled_price
-            order.fee = fee
-
-        if status in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED):
-            self._pending.pop(order_id, None)
-
-        logger.info(
-            "Order %s → %s (filled=%.6f@%.2f)",
-            order_id,
-            status.value,
-            filled_quantity,
-            filled_price,
-        )
 
     def check_timeouts(self) -> list[tuple[str, str]]:
         """Return (order_id, symbol) pairs that have exceeded the timeout.
@@ -211,22 +226,23 @@ class OrderManager:
         (odyssey-improve REL-H4/H5). Returns (id, symbol) pairs so callers
         can cancel on the exchange — cancel needs the symbol.
         """
-        now = time.time()
-        timed_out: list[tuple[str, str]] = []
-        for oid, ts in list(self._pending.items()):
-            if now - ts <= self._timeout:
-                continue
-            order = self._orders.get(oid)
-            symbol = order.symbol if order else ""
-            logger.warning("Order timeout: %s (%ds)", oid, self._timeout)
-            if order is not None:
-                order.status = OrderStatus.CANCELLED
-                # ISS-20260723-011 (OBS-M): surface stale-order churn as a
-                # counter so a panel/alert tracks timeouts without log mining.
-                self._sink.record_order_timed_out(symbol=order.symbol, side=order.side.value)
-            self._pending.pop(oid, None)
-            timed_out.append((oid, symbol))
-        return timed_out
+        with self._lock:
+            now = self._clock.now_s()
+            timed_out: list[tuple[str, str]] = []
+            for oid, ts in list(self._pending.items()):
+                if now - ts <= self._timeout:
+                    continue
+                order = self._orders.get(oid)
+                symbol = order.symbol if order else ""
+                logger.warning("Order timeout: %s (%ds)", oid, self._timeout)
+                if order is not None:
+                    order.status = OrderStatus.CANCELLED
+                    # ISS-20260723-011 (OBS-M): surface stale-order churn as a
+                    # counter so a panel/alert tracks timeouts without log mining.
+                    self._sink.record_order_timed_out(symbol=order.symbol, side=order.side.value)
+                self._pending.pop(oid, None)
+                timed_out.append((oid, symbol))
+            return timed_out
 
     def get_order(self, order_id: str) -> Order | None:
         with self._lock:  # Thread-safe read
@@ -252,11 +268,13 @@ class OrderManager:
 
     @property
     def total_orders(self) -> int:
-        return len(self._orders)
+        with self._lock:
+            return len(self._orders)
 
     @property
     def pending_count(self) -> int:
-        return len(self._pending)
+        with self._lock:
+            return len(self._pending)
 
     def cancel_order(self, order_id: str) -> tuple[bool, str]:
         """Atomically cancel an order with status validation.

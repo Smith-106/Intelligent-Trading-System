@@ -5,7 +5,7 @@ from __future__ import annotations
 import quantflow.config as config_module
 import quantflow.trading as trading_module
 from quantflow.common.config import AppConfig, load_config, save_config
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 
 
 def test_config_module_reexports_public_api() -> None:

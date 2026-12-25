@@ -150,7 +150,7 @@ class TestTripConditions:
 class TestHysteresisRecovery:
     def _tripped(self, clock: FakeClock, cooldown: float = 300.0):
         mon = _make(clock=clock, cooldown_seconds=cooldown)
-        for _ in range(4):
+        for _ in range(5):
             mon.record_api_error()
             clock.advance(1)
         assert mon.circuit_open() is True
@@ -195,7 +195,7 @@ class TestHysteresisRecovery:
     def test_ws_disconnect_feeds_breaker_like_api_error(self):
         clock = FakeClock()
         mon = _make(clock=clock)
-        for _ in range(4):
+        for _ in range(5):
             mon.record_ws_disconnect()
             clock.advance(1)
         assert mon.circuit_open() is True
@@ -208,20 +208,23 @@ class TestTripSideEffects:
         bus = FakeBus()
         sink = FakeSink()
         mon = _make(clock=clock, bus=bus, sink=sink)
-        for _ in range(4):
+        for _ in range(5):
             mon.record_api_error()
         assert mon.circuit_open() is True
         assert len(bus.events) == 1
         ev = bus.events[0]
         assert ev.type == EVENT_RISK
-        assert ev.data["severity"] == "emergency"
+        # W0-PR3: breaker enters cancel-only mode with severity="critical"
+        # so it does NOT fire KillSwitch emergency liquidation.
+        assert ev.data["severity"] == "critical"
+        assert ev.data["mode"] == "cancel_only"
         assert ev.data["type"] == "exchange_circuit_open"
-        assert ("exchange_circuit_open", "emergency") in sink.risk_events
+        assert ("exchange_circuit_open", "critical") in sink.risk_events
 
     def test_trip_without_bus_or_sink_is_safe(self):
         clock = FakeClock()
         mon = _make(clock=clock)
-        for _ in range(4):
+        for _ in range(5):
             mon.record_api_error()
         assert mon.circuit_open() is True
 
@@ -253,7 +256,7 @@ class TestSnapshot:
     def test_snapshot_while_open_reports_cooldown_remaining(self):
         clock = FakeClock()
         mon = _make(clock=clock, cooldown_seconds=300.0)
-        for _ in range(4):
+        for _ in range(5):
             mon.record_api_error()
         clock.advance(100)
         snap = mon.snapshot()

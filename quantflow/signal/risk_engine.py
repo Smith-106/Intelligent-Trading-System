@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections import deque
 from collections.abc import Callable
 
@@ -23,6 +24,44 @@ from quantflow.signal.portfolio import PendingView
 logger = logging.getLogger(__name__)
 
 
+def _all_finite(*values: float) -> bool:
+    """Return True iff every value is finite (rejects NaN and ±inf)."""
+    return all(math.isfinite(v) for v in values)
+
+
+OVERRIDE_RATE_MIN_SAMPLES = 20
+OVERRIDE_RATE_LIMIT_THRESHOLD = 0.08
+OVERRIDE_RATE_BLOCK_THRESHOLD = 0.15
+
+
+def classify_override_governance(override_rate: float, sample_count: int) -> str:
+    """Classify rolling human override rate into NORMAL / LIMIT / BLOCK (W3-PR5).
+
+    Thresholds are enforced once ``sample_count >= 20`` to avoid noisy trips
+    during cold start:
+    - ``<= 8%`` -> ``NORMAL``
+    - ``(8%, 15%]`` -> ``LIMIT``
+    - ``> 15%`` -> ``BLOCK``
+    """
+    if sample_count < OVERRIDE_RATE_MIN_SAMPLES:
+        return "NORMAL"
+    if override_rate > OVERRIDE_RATE_BLOCK_THRESHOLD:
+        return "BLOCK"
+    if override_rate > OVERRIDE_RATE_LIMIT_THRESHOLD:
+        return "LIMIT"
+    return "NORMAL"
+
+
+def _infer_sleeve(strategy_id: str) -> str | None:
+    """Infer hierarchical book sleeve from strategy_id naming convention."""
+    low = strategy_id.lower()
+    if "overlay" in low:
+        return "overlay"
+    if "beta" in low or "hodl" in low:
+        return "beta"
+    return None
+
+
 class RiskEngine:
     """Multi-layer risk check pipeline.
 
@@ -38,6 +77,7 @@ class RiskEngine:
         exchange_exposure_limit_pct: float | None = None,
         dynamic_budget: DynamicBudgetConfig | None = None,
         book_risk_budget: BookRiskBudget | None = None,
+        override_rate_provider: Callable[[], tuple[float, int]] | None = None,
     ) -> None:
         self._config = config
         self._strategy_risk_budgets = strategy_risk_budgets or {}
@@ -56,6 +96,9 @@ class RiskEngine:
         # Optional highflyer-style hierarchical book budget (default None =
         # legacy behavior byte-for-byte). When set, runs after exchange checks.
         self._book_risk_budget = book_risk_budget
+        # W3-PR5: optional provider returning (override_rate, sample_count) for
+        # 8% LIMIT / 15% BLOCK human-override governance.
+        self._override_rate_provider = override_rate_provider
         # L4→L6 seam (ISS-20260724-044): RiskEngine depends on the MonitoringSink
         # Protocol only. The concrete sink (DefaultMonitoringSink from L6) is
         # injected by TradingSession; defaulting to Null keeps tests/backtest
@@ -84,15 +127,18 @@ class RiskEngine:
             # locked): a tripped breaker rejects everything; the exposure cap
             # rejects new entries when the single-exchange book is over cap.
             self._check_exchange_circuit,
+            self._check_human_override_rate,
             self._check_exchange_exposure,
             self._check_book_risk_budget,
             self._check_position_limit,
             self._check_portfolio_limit,
+            # W0-PR3: run _check_var BEFORE _check_strategy_budget so the
+            # CVaR cache is populated before dynamic budget scaling reads it.
+            self._check_var,
             self._check_strategy_budget,
             self._check_daily_loss,
             self._check_weekly_loss,
             self._check_drawdown,
-            self._check_var,
         )
 
     def set_weekly_pnl(self, pnl_pct: float) -> None:
@@ -128,6 +174,20 @@ class RiskEngine:
         in-flight (reserved but unfilled) notional. Defaults to None (no
         pending) for backward compatibility with existing callers/tests.
         """
+        if not _all_finite(signal.price, signal.strength):
+            result = RiskDecision(
+                passed=False,
+                reason="non_finite_signal",
+                details={"price": signal.price, "strength": signal.strength},
+            )
+            logger.warning(
+                "Risk check failed: %s details=%s symbol=%s",
+                result.reason,
+                result.details,
+                signal.symbol,
+            )
+            self._record_risk_event(result.reason, "warn")
+            return result
         for check_fn in self._checks:
             result = check_fn(signal, portfolio, pending)
             if not result.passed:
@@ -144,6 +204,59 @@ class RiskEngine:
                 )
                 self._record_risk_event(result.reason, "warn")
                 return result
+        return RiskDecision(passed=True)
+
+    def dry_run_check(
+        self, signal: Signal, portfolio: Portfolio, pending: PendingView | None = None
+    ) -> RiskDecision:
+        """Pure side-effect-free risk evaluation for pre-flight ``what-if`` previews (W3-PR5).
+
+        Executes the identical check pipeline as :meth:`check`, while:
+        - emitting ZERO monitoring/Prometheus counters or warning logs;
+        - snapshotting and restoring internal VaR cache fields so ``self``
+          is strictly unmutated after the call returns.
+        """
+        saved_cache = (self._var_cache_len, self._var_cache_var, self._var_cache_cvar)
+        try:
+            if not _all_finite(signal.price, signal.strength):
+                return RiskDecision(
+                    passed=False,
+                    reason="non_finite_signal",
+                    details={"price": signal.price, "strength": signal.strength},
+                )
+            for check_fn in self._checks:
+                result = check_fn(signal, portfolio, pending)
+                if not result.passed:
+                    return result
+            return RiskDecision(passed=True)
+        finally:
+            self._var_cache_len, self._var_cache_var, self._var_cache_cvar = saved_cache
+
+    def _check_human_override_rate(
+        self, signal: Signal, portfolio: Portfolio, pending: PendingView | None = None
+    ) -> RiskDecision:
+        """W3-PR5: block new risk-opening entries when human override rate > 15% (BLOCK)."""
+        if self._override_rate_provider is None:
+            return RiskDecision(passed=True)
+        rate, sample_count = self._override_rate_provider()
+        if not math.isfinite(rate) or sample_count < 0:
+            return RiskDecision(
+                passed=False,
+                reason="override_rate_non_finite",
+                details={"override_rate": rate, "sample_count": sample_count},
+            )
+        state = classify_override_governance(rate, sample_count)
+        if state == "BLOCK" and signal.direction != Direction.FLAT:
+            return RiskDecision(
+                passed=False,
+                reason="human_override_rate_blocked",
+                details={
+                    "override_rate": rate,
+                    "sample_count": sample_count,
+                    "governance_state": state,
+                    "limit": OVERRIDE_RATE_BLOCK_THRESHOLD,
+                },
+            )
         return RiskDecision(passed=True)
 
     def _record_risk_event(self, event_type: str, severity: str) -> None:
@@ -180,27 +293,37 @@ class RiskEngine:
     def _check_exchange_exposure(
         self, signal: Signal, portfolio: Portfolio, pending: PendingView | None = None
     ) -> RiskDecision:
-        """T-s1-04: single-exchange total-exposure cap.
+        """T-s1-04 / W0-PR3: single-exchange total-exposure cap.
 
         Exposure = sum(abs(qty) * price) over all positions + pending notional.
-        Breach blocks NEW entries (Direction.LONG) only — FLAT/exit signals
-        must still pass so an over-cap book can unwind; blocking exits would
-        lock the breach in place (fail-closed must not become fail-stuck).
+        Breach blocks ALL risk-opening entries (LONG and SHORT) — FLAT/exit
+        signals still pass so an over-cap book can unwind. Any non-finite
+        quantity, price, pending notional, or equity fails closed.
         """
         limit = self._exchange_exposure_limit_pct
         if limit is None:
             return RiskDecision(passed=True)
         total = portfolio.total_value
+        if not math.isfinite(total):
+            return RiskDecision(passed=False, reason="non_finite_portfolio")
         if total <= 0:
             return RiskDecision(passed=True)
         exposure = 0.0
         for pos in portfolio.positions.values():
+            if not _all_finite(pos.quantity, pos.current_price):
+                return RiskDecision(
+                    passed=False,
+                    reason="non_finite_position",
+                    details={"symbol": pos.symbol},
+                )
             if pos.current_price > 0:
                 exposure += abs(pos.quantity) * pos.current_price
         if pending:
+            if not all(math.isfinite(v) for v in pending.by_symbol.values()):
+                return RiskDecision(passed=False, reason="non_finite_pending")
             exposure += sum(v for v in pending.by_symbol.values() if v > 0)
         exposure_pct = exposure / total
-        if exposure_pct > limit and signal.direction == Direction.LONG:
+        if exposure_pct > limit and signal.direction != Direction.FLAT:
             return RiskDecision(
                 passed=False,
                 reason="exchange_exposure_exceeded",
@@ -214,42 +337,81 @@ class RiskEngine:
         """Optional hierarchical book budget (beta/overlay sleeves + DD kill).
 
         Default ``book_risk_budget is None`` → no-op (legacy tests unchanged).
-        Only risk-increasing LONG entries are gated; FLAT/exits always pass.
+        Both LONG and SHORT risk-increasing entries are gated (W0-PR3);
+        FLAT/exits always pass. Strategy and sleeve notionals aggregate real
+        held positions plus pending exposure.
         """
         budget = self._book_risk_budget
         if budget is None:
             return RiskDecision(passed=True)
-        if signal.direction != Direction.LONG:
+        if signal.direction == Direction.FLAT:
             return RiskDecision(passed=True)
 
         equity = float(portfolio.total_value)
+        current_dd = float(getattr(portfolio, "current_drawdown", 0.0) or 0.0)
+        raw_strength = float(getattr(signal, "strength", 1.0) or 1.0)
+        if not _all_finite(equity, current_dd, raw_strength):
+            return RiskDecision(
+                passed=False,
+                reason="book_risk_budget:non_finite",
+                details={"reason": "non_finite"},
+            )
         if equity <= 0:
             return RiskDecision(passed=True)
 
+        sid = str(getattr(signal, "strategy_id", "") or "")
+        sid_constituents = set(strategy_id_constituents(sid) or ([sid] if sid else []))
+        sleeve = _infer_sleeve(sid)
+        delta_sign = 1.0 if signal.direction == Direction.LONG else -1.0
+
         gross = 0.0
         net = 0.0
+        strategy_abs = 0.0
+        sleeve_abs = 0.0
         for pos in portfolio.positions.values():
+            if not _all_finite(pos.quantity, pos.current_price):
+                return RiskDecision(
+                    passed=False,
+                    reason="book_risk_budget:non_finite",
+                    details={"symbol": pos.symbol, "reason": "non_finite"},
+                )
             if pos.current_price <= 0:
                 continue
             notion = float(pos.quantity) * float(pos.current_price)
-            gross += abs(notion)
+            abs_notion = abs(notion)
+            gross += abs_notion
             net += notion
+            pos_constituents = strategy_id_constituents(pos.strategy_id) or (
+                [pos.strategy_id] if pos.strategy_id else []
+            )
+            if sid_constituents and any(c in sid_constituents for c in pos_constituents):
+                strategy_abs += abs_notion
+            if sleeve is not None and any(_infer_sleeve(c) == sleeve for c in pos_constituents):
+                sleeve_abs += abs_notion
         if pending:
+            if not all(math.isfinite(v) for v in pending.by_symbol.values()) or not all(
+                math.isfinite(v) for v in pending.by_strategy.values()
+            ):
+                return RiskDecision(
+                    passed=False,
+                    reason="book_risk_budget:non_finite",
+                    details={"reason": "non_finite_pending"},
+                )
             pend_sum = float(sum(v for v in pending.by_symbol.values() if v > 0))
             gross += pend_sum
-            net += pend_sum
+            net += delta_sign * pend_sum
+            for p_sid, p_val in pending.by_strategy.items():
+                if p_val <= 0:
+                    continue
+                p_constituents = strategy_id_constituents(p_sid) or [p_sid]
+                if sid_constituents and any(c in sid_constituents for c in p_constituents):
+                    strategy_abs += float(p_val)
+                if sleeve is not None and any(_infer_sleeve(c) == sleeve for c in p_constituents):
+                    sleeve_abs += float(p_val)
 
         # Proposed add: use strength as fraction of equity when size unknown.
-        strength = float(getattr(signal, "strength", 1.0) or 1.0)
-        strength = min(max(strength, 0.0), 1.0)
-        proposed = equity * strength
-
-        sleeve = None
-        sid = str(getattr(signal, "strategy_id", "") or "")
-        if "overlay" in sid.lower():
-            sleeve = "overlay"
-        elif "beta" in sid.lower() or "hodl" in sid.lower():
-            sleeve = "beta"
+        strength = min(max(raw_strength, 0.0), 1.0)
+        proposed = delta_sign * equity * strength
 
         result = budget.check(
             equity=equity,
@@ -257,10 +419,10 @@ class RiskEngine:
             current_net=net,
             proposed_notional_delta=proposed,
             strategy_id=sid or None,
-            strategy_current_notional=0.0,
+            strategy_current_notional=delta_sign * strategy_abs,
             sleeve=sleeve,
-            sleeve_current_notional=0.0,
-            current_drawdown=float(getattr(portfolio, "current_drawdown", 0.0) or 0.0),
+            sleeve_current_notional=delta_sign * sleeve_abs,
+            current_drawdown=current_dd,
             risk_increasing=True,
         )
         if result.get("allowed", True):
@@ -275,31 +437,44 @@ class RiskEngine:
         self, signal: Signal, portfolio: Portfolio, pending: PendingView | None = None
     ) -> RiskDecision:
         symbol = signal.symbol
+        total = portfolio.total_value
+        if not math.isfinite(total):
+            return RiskDecision(passed=False, reason="non_finite_portfolio")
         if symbol in portfolio.positions:
             pos = portfolio.positions[symbol]
-            pos_value = abs(pos.quantity) * pos.current_price if pos.current_price > 0 else 0
-            total = portfolio.total_value
+            if not _all_finite(pos.quantity, pos.current_price):
+                return RiskDecision(
+                    passed=False,
+                    reason="non_finite_position",
+                    details={"symbol": symbol},
+                )
+            pos_value = abs(pos.quantity) * pos.current_price if pos.current_price > 0 else 0.0
             # M4-5.5: include pending exposure for this symbol.
             if pending:
-                pos_value += pending.by_symbol.get(symbol, 0.0)
-            pos_pct = pos_value / total if total > 0 else 0
+                pend_val = pending.by_symbol.get(symbol, 0.0)
+                if not math.isfinite(pend_val):
+                    return RiskDecision(passed=False, reason="non_finite_pending")
+                pos_value += pend_val
+            pos_pct = pos_value / total if total > 0 else 0.0
             if pos_pct >= self._config.position_limit_pct:
                 return RiskDecision(
                     passed=False,
                     reason="position_limit",
                     details={"pct": pos_pct, "limit": self._config.position_limit_pct},
                 )
-        elif pending and pending.by_symbol.get(symbol, 0.0) > 0:
-            # No existing position but pending exposure for this symbol.
-            total = portfolio.total_value
-            pos_value = pending.by_symbol[symbol]
-            pos_pct = pos_value / total if total > 0 else 0
-            if pos_pct >= self._config.position_limit_pct:
-                return RiskDecision(
-                    passed=False,
-                    reason="position_limit",
-                    details={"pct": pos_pct, "limit": self._config.position_limit_pct},
-                )
+        elif pending:
+            pend_val = pending.by_symbol.get(symbol, 0.0)
+            if not math.isfinite(pend_val):
+                return RiskDecision(passed=False, reason="non_finite_pending")
+            if pend_val > 0:
+                # No existing position but pending exposure for this symbol.
+                pos_pct = pend_val / total if total > 0 else 0.0
+                if pos_pct >= self._config.position_limit_pct:
+                    return RiskDecision(
+                        passed=False,
+                        reason="position_limit",
+                        details={"pct": pos_pct, "limit": self._config.position_limit_pct},
+                    )
         return RiskDecision(passed=True)
 
     def _check_portfolio_limit(
@@ -345,19 +520,23 @@ class RiskEngine:
             return RiskDecision(passed=True)
 
         total_value = portfolio.total_value
+        if not math.isfinite(total_value):
+            return RiskDecision(passed=False, reason="non_finite_portfolio")
         if total_value <= 0:
             return RiskDecision(passed=True)
 
         # Single-pass exposure attribution: each position's constituents are
         # computed once (strategy_id_constituents is a string split), then
-        # exposure is accumulated per constituent. The prior nested loop
-        # recomputed every position's constituents for each budgeted key —
-        # O(budgeted × positions × split) per signal; this is O(positions ×
-        # split + budgeted). Positions whose value can't be attributed to any
-        # budgeted key are skipped.
+        # exposure is accumulated per constituent.
         budgeted_set = set(budgeted)
         exposure_by_key: dict[str, float] = {key: 0.0 for key in budgeted}
         for pos in portfolio.positions.values():
+            if not _all_finite(pos.quantity, pos.current_price):
+                return RiskDecision(
+                    passed=False,
+                    reason="non_finite_position",
+                    details={"symbol": pos.symbol},
+                )
             if pos.current_price <= 0:
                 continue
             pos_constituents = strategy_id_constituents(pos.strategy_id) or [pos.strategy_id]
@@ -367,6 +546,18 @@ class RiskEngine:
             for c in pos_constituents:
                 if c in budgeted_set:
                     exposure_by_key[c] += pos_value
+
+        # W0-PR3: include in-flight pending exposure per strategy.
+        if pending:
+            for p_sid, p_val in pending.by_strategy.items():
+                if not math.isfinite(p_val):
+                    return RiskDecision(passed=False, reason="non_finite_pending")
+                if p_val <= 0:
+                    continue
+                p_constituents = strategy_id_constituents(p_sid) or [p_sid]
+                for c in p_constituents:
+                    if c in budgeted_set:
+                        exposure_by_key[c] += float(p_val)
 
         for key in budgeted:
             budget_pct = self._strategy_risk_budgets[key]
@@ -401,7 +592,9 @@ class RiskEngine:
             return budget_pct
         if len(self._returns_history) < cfg.min_samples:
             return budget_pct
-        returns = np.array(self._returns_history)
+        returns = np.array(self._returns_history, dtype=float)
+        if not np.all(np.isfinite(returns)):
+            return float(budget_pct) / float(cfg.max_scale)
         if returns.std(ddof=1) <= 0:
             return budget_pct
         # EWMA volatility (pandas ewm is not imported at module level to keep
@@ -440,6 +633,12 @@ class RiskEngine:
         # skip to avoid blocking on the session's first signal of the day.
         baseline = portfolio.daily_baseline
         total = portfolio.total_value
+        if not math.isfinite(total):
+            return RiskDecision(passed=False, reason="daily_loss_non_finite")
+        if math.isnan(baseline):
+            return RiskDecision(passed=True)
+        if not math.isfinite(baseline):
+            return RiskDecision(passed=False, reason="daily_loss_non_finite")
         if baseline <= 0:
             return RiskDecision(passed=True)
         pnl_pct = (total - baseline) / baseline
@@ -454,6 +653,8 @@ class RiskEngine:
     def _check_weekly_loss(
         self, signal: Signal, portfolio: Portfolio, pending: PendingView | None = None
     ) -> RiskDecision:
+        if not math.isfinite(self._weekly_pnl_pct):
+            return RiskDecision(passed=False, reason="weekly_loss_non_finite")
         if self._weekly_pnl_pct < self._config.weekly_loss_limit:
             return RiskDecision(
                 passed=False,
@@ -466,6 +667,8 @@ class RiskEngine:
         self, signal: Signal, portfolio: Portfolio, pending: PendingView | None = None
     ) -> RiskDecision:
         dd = portfolio.current_drawdown
+        if not math.isfinite(dd):
+            return RiskDecision(passed=False, reason="drawdown_non_finite")
         if dd < self._config.max_drawdown:
             return RiskDecision(
                 passed=False,
@@ -494,7 +697,13 @@ class RiskEngine:
         # so multiple signals within the same bar share one computation (PERF-M3).
         # add_return invalidates the cache when a new bar arrives.
         if len(self._returns_history) != self._var_cache_len:
-            returns = np.array(self._returns_history)
+            returns = np.array(self._returns_history, dtype=float)
+            if not np.all(np.isfinite(returns)):
+                return RiskDecision(
+                    passed=False,
+                    reason="var_non_finite",
+                    details={"reason": "non_finite_returns"},
+                )
             var_pct = (1 - self._config.var_confidence) * 100
             var_95 = np.percentile(returns, var_pct)
             tail = returns[returns <= var_95]

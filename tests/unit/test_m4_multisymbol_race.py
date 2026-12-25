@@ -26,9 +26,10 @@ from quantflow.common.models import (
     RiskDecision,
     Signal,
 )
+from quantflow.common.monitoring_sink import NullMonitoringSink
 from quantflow.execution.gateway_base import GatewayBase
 from quantflow.strategy.base import StrategyBase, StrategyContext
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 
 # ---------------------------------------------------------------------------
 # Local helpers (copied from tests/unit/test_trading_session_extra.py)
@@ -115,7 +116,7 @@ class _FakeKillSwitch:
         return {"status": "activated"}
 
 
-class _FakeSink:
+class _FakeSink(NullMonitoringSink):
     def __init__(self) -> None:
         self.sent: list[tuple[str, str, object]] = []
         self.portfolio_updates: list[dict[str, float | int]] = []

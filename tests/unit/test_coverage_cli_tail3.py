@@ -57,13 +57,13 @@ class TestNewStrategyTail:
 # -------------------------------------------------------------- assert-elliott
 class TestAssertElliottTail:
     def test_assert_elliott_ok(self) -> None:
-        with patch("scripts.assert_elliott_cost_package.main", return_value=0):
+        with patch("quantflow.trading.elliott_cost_package.run_assert_elliott", return_value=0):
             result = runner.invoke(app, ["assert-elliott"])
         assert result.exit_code == 0
         assert "structure OK" in result.output
 
     def test_assert_elliott_fail(self) -> None:
-        with patch("scripts.assert_elliott_cost_package.main", return_value=3):
+        with patch("quantflow.trading.elliott_cost_package.run_assert_elliott", return_value=3):
             result = runner.invoke(app, ["assert-elliott"])
         assert result.exit_code == 3
         assert "assert-elliott failed" in result.output
@@ -72,13 +72,13 @@ class TestAssertElliottTail:
 # ------------------------------------------------------------------- freeze-b4
 class TestFreezeB4Tail:
     def test_freeze_b4_ok(self) -> None:
-        with patch("scripts.freeze_baseline4_adjudication.main", return_value=0):
+        with patch("quantflow.strategy.validation.b4_freeze.run_freeze_b4", return_value=0):
             result = runner.invoke(app, ["freeze-b4", "--run-dir", "baseline4/run1"])
         assert result.exit_code == 0
         assert "B4 freeze written" in result.output
 
     def test_freeze_b4_fail(self) -> None:
-        with patch("scripts.freeze_baseline4_adjudication.main", return_value=2):
+        with patch("quantflow.strategy.validation.b4_freeze.run_freeze_b4", return_value=2):
             result = runner.invoke(app, ["freeze-b4", "--run-dir", "baseline4/run1"])
         assert result.exit_code == 2
 
@@ -86,13 +86,13 @@ class TestFreezeB4Tail:
 # ------------------------------------------------------------ eval-btc-overlay
 class TestEvalBtcOverlayTail:
     def test_eval_overlay_ok(self) -> None:
-        with patch("scripts.run_btc_beta_overlay_eval.main", return_value=0):
+        with patch("quantflow.cli.services.btc_overlay_eval.run_btc_overlay_eval", return_value=0):
             result = runner.invoke(app, ["eval-btc-overlay"])
         assert result.exit_code == 0
         assert "eval-btc-overlay written" in result.output
 
     def test_eval_overlay_sweep_fail(self) -> None:
-        with patch("scripts.run_btc_beta_overlay_eval.main", return_value=1):
+        with patch("quantflow.cli.services.btc_overlay_eval.run_btc_overlay_eval", return_value=1):
             result = runner.invoke(app, ["eval-btc-overlay", "--sweep"])
         assert result.exit_code == 1
 
@@ -100,7 +100,7 @@ class TestEvalBtcOverlayTail:
 # ------------------------------------------------------------------- kol-ingest
 class TestKolIngestTail:
     def test_kol_export_ok(self) -> None:
-        with patch("scripts.kol_discord_ingest.main", return_value=0):
+        with patch("quantflow.strategy.kol_signals.cli_service.run_kol_ingest", return_value=0):
             result = runner.invoke(app, ["kol-ingest", "export", "--path", "out.json"])
         assert result.exit_code == 0
         assert "kol-ingest export done" in result.output
@@ -111,17 +111,17 @@ class TestKolIngestTail:
         assert "--path required" in result.output
 
     def test_kol_export_with_images(self) -> None:
-        with patch("scripts.kol_discord_ingest.main", return_value=0):
+        with patch("quantflow.strategy.kol_signals.cli_service.run_kol_ingest", return_value=0):
             result = runner.invoke(app, ["kol-ingest", "export", "--path", "out.json", "--images"])
         assert result.exit_code == 0
 
     def test_kol_poll_ok(self) -> None:
-        with patch("scripts.kol_discord_ingest.main", return_value=0):
+        with patch("quantflow.strategy.kol_signals.cli_service.run_kol_ingest", return_value=0):
             result = runner.invoke(app, ["kol-ingest", "poll", "--channel", "c1", "--images"])
         assert result.exit_code == 0
 
     def test_kol_consensus_ok(self) -> None:
-        with patch("scripts.kol_discord_ingest.main", return_value=0):
+        with patch("quantflow.strategy.kol_signals.cli_service.run_kol_ingest", return_value=0):
             result = runner.invoke(app, ["kol-ingest", "consensus"])
         assert result.exit_code == 0
 
@@ -131,7 +131,7 @@ class TestKolIngestTail:
         assert "action must be" in result.output
 
     def test_kol_script_fail(self) -> None:
-        with patch("scripts.kol_discord_ingest.main", return_value=5):
+        with patch("quantflow.strategy.kol_signals.cli_service.run_kol_ingest", return_value=5):
             result = runner.invoke(app, ["kol-ingest", "consensus"])
         assert result.exit_code == 5
 
@@ -171,7 +171,7 @@ class TestMainBlockTail:
 
 # ------------------------------------------------------------------ ai branches
 class TestAiBranchesTail:
-    def test_ai_train_latest_json_exists(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_ai_train_latest_json_exists(self, tmp_path: Path) -> None:
         """L1285-1286: latest.json auto-discovery."""
         safe = "BTC_USDT"
         latest_dir = Path("data/ai_factors") / safe
@@ -212,7 +212,7 @@ class TestAiBranchesTail:
         assert "Training from discovered factors" in result.output
         latest.unlink()
 
-    def test_ai_train_factors_json_missing(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_ai_train_factors_json_missing(self, tmp_path: Path) -> None:
         """L1292-1293: factors-json not found → fallback message."""
         fake_store = MagicMock()
         fake_store.query = MagicMock(return_value=_df())
@@ -266,7 +266,7 @@ class TestAiBranchesTail:
         assert result.exit_code == 0
         assert "No data" in result.output
 
-    def test_ai_train_timestamp_drop(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_ai_train_timestamp_drop(self, tmp_path: Path) -> None:
         """L1334: features with timestamp column and no close → drop."""
         fj = tmp_path / "factors.json"
         fj.write_text(json.dumps({"factors": [{"name": "f1", "formula": "x"}]}), encoding="utf-8")
@@ -314,7 +314,7 @@ class TestAiBranchesTail:
         assert "Training from discovered factors" in result.output
 
     def test_ai_register_ic_gate_fail(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """L1425-1427: IC below threshold → NO-GO."""
         report_dir = tmp_path / "data" / "ai_reports"
@@ -342,7 +342,7 @@ class TestAiBranchesTail:
         assert "status=rejected" in result.output
 
     def test_ai_register_ic_unparseable(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """L1425-1427: IC metrics unparseable → fail-closed NO-GO."""
         report_dir = tmp_path / "data" / "ai_reports"
@@ -370,7 +370,7 @@ class TestAiBranchesTail:
         assert "status=rejected" in result.output
 
     def test_ai_register_report_fallback(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """L1402: report not in ai_reports → registry-dir fallback."""
         reg_dir = tmp_path / "registry"

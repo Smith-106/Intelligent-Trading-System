@@ -6,9 +6,11 @@ as a trading signal factor.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
@@ -122,12 +124,38 @@ class SentimentAnalyzer:
                 outputs = self._model(**inputs)
                 probs = torch.softmax(outputs.logits, dim=-1).cpu().numpy()[0]
 
-            labels = ["positive", "negative", "neutral"]
-            result = {labels[i]: float(probs[i]) for i in range(len(labels))}
-            return result
+            return self._map_classification_probs(probs)
         except Exception as e:
             logger.error("Sentiment analysis failed: %s", e)
             return _ERROR_SENTINEL
+
+    def _map_classification_probs(self, probs: Any) -> dict[str, float]:
+        """Map classifier logits to canonical positive/negative/neutral via id2label."""
+        canonical = ("positive", "negative", "neutral")
+        config = getattr(self._model, "config", None)
+        id2label = getattr(config, "id2label", None)
+        if isinstance(id2label, dict) and id2label:
+            mapped: dict[str, float] = {}
+            for raw_idx, raw_label in id2label.items():
+                idx = int(raw_idx)
+                lbl = str(raw_label).strip().lower()
+                if lbl in canonical and 0 <= idx < len(probs):
+                    mapped[lbl] = float(probs[idx])
+            if len(mapped) == 3:
+                return mapped
+        return {canonical[i]: float(probs[i]) for i in range(len(canonical))}
+
+    def _resolve_pad_token_id(self) -> int:
+        """Resolve generative pad_token_id dynamically from tokenizer or model config."""
+        for candidate in (
+            getattr(self._tokenizer, "pad_token_id", None),
+            getattr(self._tokenizer, "eos_token_id", None),
+            getattr(getattr(self._model, "config", None), "pad_token_id", None),
+            getattr(getattr(self._model, "config", None), "eos_token_id", None),
+        ):
+            if isinstance(candidate, int):
+                return candidate
+        return 50256
 
     def _analyze_generative(self, text: str) -> dict[str, float]:
         """Score via a generative LM (P2.2): label prompt + keyword parse.
@@ -149,9 +177,10 @@ class SentimentAnalyzer:
             )
             inputs = self._tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512)
             inputs = {k: v.to(self._device) for k, v in inputs.items()}
+            pad_token_id = self._resolve_pad_token_id()
             with torch.no_grad():
                 outputs = self._model.generate(
-                    **inputs, max_new_tokens=8, do_sample=False, pad_token_id=50256
+                    **inputs, max_new_tokens=8, do_sample=False, pad_token_id=pad_token_id
                 )
             answer = (
                 self._tokenizer.decode(
@@ -234,6 +263,57 @@ class SentimentAnalyzer:
             return self._weighted_daily_mean(daily)
         return daily.groupby("date")["score"].mean()
 
+    def align_sentiment_to_bars(
+        self,
+        news_df: pd.DataFrame,
+        bar_timestamps_ms: pd.Series,
+        *,
+        lookback_ms: int = 86_400_000,
+    ) -> pd.Series:
+        """Causally align scored news to bar timestamps without intraday lookahead.
+
+        For each bar timestamp ``t``, averages only news with
+        ``t - lookback_ms < news_ts <= t`` (weighted by ``reach`` when present).
+        """
+        out = pd.Series(float("nan"), index=bar_timestamps_ms.index, dtype=float)
+        if news_df.empty or bar_timestamps_ms.empty or "timestamp" not in news_df.columns:
+            return out
+
+        text_col = "title" if "title" in news_df.columns else "text"
+        if text_col not in news_df.columns:
+            return out
+
+        scores = news_df[text_col].apply(self.sentiment_score).to_numpy(dtype=float)
+        news_ts = pd.to_numeric(news_df["timestamp"], errors="coerce").to_numpy(dtype=float)
+        has_reach = "reach" in news_df.columns
+        reaches = (
+            pd.to_numeric(news_df["reach"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            if has_reach
+            else np.ones(len(news_df), dtype=float)
+        )
+        valid = np.isfinite(scores) & np.isfinite(news_ts)
+        if not np.any(valid):
+            return out
+
+        scores = scores[valid]
+        news_ts = news_ts[valid]
+        reaches = reaches[valid]
+
+        aligned_vals: list[float] = []
+        for raw_bt in bar_timestamps_ms.to_numpy(dtype=float):
+            if not np.isfinite(raw_bt):
+                aligned_vals.append(float("nan"))
+                continue
+            window_mask = (news_ts > raw_bt - float(lookback_ms)) & (news_ts <= raw_bt)
+            if not np.any(window_mask):
+                aligned_vals.append(float("nan"))
+                continue
+            w = reaches[window_mask]
+            s = scores[window_mask]
+            w_sum = float(np.sum(w))
+            aligned_vals.append(float(np.sum(s * w) / w_sum) if w_sum > 0 else float("nan"))
+        return pd.Series(aligned_vals, index=bar_timestamps_ms.index, dtype=float)
+
 
 class NewsCollector:
     """Collect crypto news from free sources."""
@@ -265,7 +345,9 @@ class NewsCollector:
         for source_name in sources_to_fetch:
             try:
                 if source_name == "cryptopanic":
-                    feed = feedparser.parse("https://cryptopanic.com/news/rss/?filter=hot")
+                    feed = await asyncio.to_thread(
+                        feedparser.parse, "https://cryptopanic.com/news/rss/?filter=hot"
+                    )
                     for entry in feed.entries[:max_items]:
                         articles.append(
                             {
@@ -275,7 +357,9 @@ class NewsCollector:
                             }
                         )
                 elif source_name == "coindesk":
-                    feed = feedparser.parse("https://www.coindesk.com/arc/outboundfeeds/rss/")
+                    feed = await asyncio.to_thread(
+                        feedparser.parse, "https://www.coindesk.com/arc/outboundfeeds/rss/"
+                    )
                     for entry in feed.entries[:max_items]:
                         articles.append(
                             {
@@ -293,6 +377,9 @@ class NewsCollector:
             return pd.DataFrame()
 
         df = pd.DataFrame(articles)
-        if "date" in df.columns:  # pragma: no branch — every article dict carries a date key
-            df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.date
+        parsed_ts = pd.to_datetime(df["date"], errors="coerce", utc=True)
+        df["timestamp"] = parsed_ts.map(
+            lambda ts: int(ts.timestamp() * 1000) if pd.notna(ts) else float("nan")
+        )
+        df["date"] = parsed_ts.dt.date
         return df

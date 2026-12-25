@@ -19,7 +19,7 @@ class TestStrategyOptimizer:
     def sample_data(self):
         dates = pd.date_range("2024-01-01", periods=200, freq="D")
         np.random.seed(42)
-        close = pd.Series(np.random.randn(200).cumsum() + 100, index=dates)
+        close = pd.Series(np.cumsum(np.random.randn(200)) + 100, index=dates)
         return close
 
     @pytest.fixture

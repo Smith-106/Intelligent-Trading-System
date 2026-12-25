@@ -29,11 +29,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import time
-import uuid
-from datetime import datetime
 from typing import Any
 
+from quantflow.common.audit import DecisionAuditSink, NullDecisionAuditSink
+from quantflow.common.clock import Clock, IdProvider, SystemClock, UuidIdProvider
 from quantflow.common.monitoring_sink import MonitoringSink, NullMonitoringSink
 from quantflow.common.redaction import redact_secrets
 from quantflow.execution.gateway_base import GatewayBase, GatewayError
@@ -73,6 +72,10 @@ class ReconciliationEngine:
         order_staleness_threshold_seconds: float = 300.0,  # 5 minutes
         order_manager: Any | None = None,
         monitoring_sink: MonitoringSink | None = None,
+        clock: Clock | None = None,
+        id_provider: IdProvider | None = None,
+        wal: Any | None = None,
+        decision_audit_sink: DecisionAuditSink | None = None,
     ) -> None:
         """Initialize reconciliation engine.
 
@@ -93,13 +96,20 @@ class ReconciliationEngine:
         self._portfolio = portfolio_manager
         self._gateway = gateway
         self._order_manager = order_manager
+        self._clock: Clock = clock or SystemClock()
+        self._id_provider: IdProvider = id_provider or UuidIdProvider()
         # L5→L6 seam: depend on the Protocol only, never import monitoring/.
         self._sink: MonitoringSink = monitoring_sink or NullMonitoringSink()
+        self._wal: Any | None = wal
+        self._decision_audit: DecisionAuditSink = decision_audit_sink or NullDecisionAuditSink(
+            clock=self._clock,
+            id_provider=self._id_provider,
+        )
         # SEC-RV19-A1: no hardcoded signing key — without QUANTFLOW_AUDIT_HMAC_KEY
         # the audit trail stays unsigned (with a loud warning) instead of being
         # signed with a public constant anyone could forge. A no-op stub keeps
         # the reconciliation flow alive; it just writes nothing.
-        self._audit = audit_logger or self._build_default_audit()
+        self._audit = audit_logger or self._build_default_audit(self._clock)
         self._drift_threshold_bps = drift_threshold_bps
         self._order_staleness_threshold = order_staleness_threshold_seconds
 
@@ -108,7 +118,7 @@ class ReconciliationEngine:
         self._running = False
 
     @staticmethod
-    def _build_default_audit() -> Any:
+    def _build_default_audit(clock: Clock | None = None) -> Any:
         import os
 
         key = os.environ.get("QUANTFLOW_AUDIT_HMAC_KEY", "")
@@ -131,7 +141,7 @@ class ReconciliationEngine:
 
         if not key:
             return _UnsignedAudit()
-        return AuditLogger(secret_key=key, enable_file_logging=False)
+        return AuditLogger(secret_key=key, enable_file_logging=False, clock=clock)
 
     async def run_daily_reconciliation(self) -> DailyReconReport:
         """Run complete reconciliation and generate report.
@@ -141,8 +151,8 @@ class ReconciliationEngine:
         Returns:
             DailyReconReport with snapshots, discrepancies, and metadata
         """
-        start_time = time.time()
-        reconciliation_id = f"RECON-{uuid.uuid4().hex[:12]}"
+        start_time = self._clock.monotonic_s()
+        reconciliation_id = self._id_provider.next_id("RECON")
 
         logger.info("Starting reconciliation %s", reconciliation_id)
 
@@ -166,12 +176,12 @@ class ReconciliationEngine:
                 await self._handle_significant_drift(discrepancies, reconciliation_id)
 
             # Generate report
-            duration = time.time() - start_time
+            duration = max(0.0, self._clock.monotonic_s() - start_time)
             report = DailyReconReport(
                 local_snapshot=local_snapshot,
                 exchange_snapshot=exchange_snapshot,
                 discrepancies=discrepancies,
-                reconciled_at=datetime.utcnow(),
+                reconciled_at=self._clock.now_utc(),
                 reconciliation_id=reconciliation_id,
                 duration_seconds=duration,
                 status="completed",
@@ -179,6 +189,35 @@ class ReconciliationEngine:
 
             # Log to audit trail
             await self._audit.log_report(report)
+            max_drift_bps = max(
+                (
+                    float(d.details.get("drift_bps", 0.0))
+                    for d in discrepancies.items
+                    if d.type == DiscrepancyType.POSITION_MISMATCH
+                ),
+                default=0.0,
+            )
+            orphan_symbols = [
+                d.symbol
+                for d in discrepancies.items
+                if d.type == DiscrepancyType.ORPHAN_ORDER_EXCHANGE
+            ]
+            self._sink.record_reconciliation_run(
+                drift_bps=max_drift_bps,
+                orphan_symbols=orphan_symbols,
+                timestamp_seconds=self._clock.now_s(),
+                ok=discrepancies.total_discrepancies == 0,
+            )
+            self._decision_audit.record(
+                decision="RECONCILIATION",
+                reason="completed" if discrepancies.total_discrepancies == 0 else "drift_detected",
+                correlation_id=reconciliation_id,
+                payload={
+                    "reconciliation_id": reconciliation_id,
+                    "total_discrepancies": discrepancies.total_discrepancies,
+                    "max_severity": discrepancies.max_severity,
+                },
+            )
 
             logger.info("Reconciliation %s completed: %s", reconciliation_id, report.summary())
 
@@ -186,14 +225,22 @@ class ReconciliationEngine:
 
         except Exception as e:
             logger.error("Reconciliation %s failed: %s", reconciliation_id, redact_secrets(str(e)))
+            self._sink.record_reconciliation_run(
+                drift_bps=0.0,
+                orphan_symbols=[],
+                timestamp_seconds=self._clock.now_s(),
+                ok=False,
+            )
 
             # Create failure report
-            duration = time.time() - start_time
+            duration = max(0.0, self._clock.monotonic_s() - start_time)
             return DailyReconReport(
-                local_snapshot=PositionSnapshot(source="local"),
-                exchange_snapshot=PositionSnapshot(source="exchange"),
+                local_snapshot=PositionSnapshot(source="local", timestamp=self._clock.now_utc()),
+                exchange_snapshot=PositionSnapshot(
+                    source="exchange", timestamp=self._clock.now_utc()
+                ),
                 discrepancies=DiscrepancySet(),
-                reconciled_at=datetime.utcnow(),
+                reconciled_at=self._clock.now_utc(),
                 reconciliation_id=reconciliation_id,
                 duration_seconds=duration,
                 status="failed",
@@ -245,7 +292,7 @@ class ReconciliationEngine:
         async with self._lock:
             return PositionSnapshot(
                 positions=self._local_positions(),
-                timestamp=datetime.utcnow(),
+                timestamp=self._clock.now_utc(),
                 source="local",
             )
 
@@ -269,7 +316,7 @@ class ReconciliationEngine:
 
                 return PositionSnapshot(
                     positions=positions,
-                    timestamp=datetime.utcnow(),
+                    timestamp=self._clock.now_utc(),
                     source="exchange",
                 )
             except GatewayError as e:
@@ -323,6 +370,21 @@ class ReconciliationEngine:
                                 },
                             )
                         )
+                elif exchange_amount != 0:
+                    # W0-PR2: local_amount == 0 while exchange holds a non-zero
+                    # position is a 100% mismatch, never a clean match.
+                    discrepancies.append(
+                        Discrepancy(
+                            type=DiscrepancyType.POSITION_MISMATCH,
+                            symbol=symbol,
+                            local_value=local_amount,
+                            exchange_value=exchange_amount,
+                            details={
+                                "drift_bps": 10000.0,
+                                "threshold_bps": self._drift_threshold_bps,
+                            },
+                        )
+                    )
             elif local_pos:
                 # Orphan position on local side
                 discrepancies.append(
@@ -346,13 +408,15 @@ class ReconciliationEngine:
                     )
                 )
 
-        # Also check for orphan orders
-        order_discrepancies = await self._detect_orphan_orders()
+        # Also check for orphan orders (include symbols present on exchange too)
+        order_discrepancies = await self._detect_orphan_orders(extra_symbols=all_symbols)
         discrepancies.extend(order_discrepancies)
 
         return DiscrepancySet(items=discrepancies)
 
-    async def _detect_orphan_orders(self) -> list[Discrepancy]:
+    async def _detect_orphan_orders(
+        self, extra_symbols: set[str] | None = None
+    ) -> list[Discrepancy]:
         """Detect orphan orders (exist on exchange but not tracked locally).
 
         Returns:
@@ -362,7 +426,7 @@ class ReconciliationEngine:
 
         try:
             # Get symbols we're tracking
-            symbols = set()
+            symbols: set[str] = set()
             symbols_getter = getattr(self._portfolio, "get_symbols", None)
             if callable(symbols_getter):
                 symbols = set(symbols_getter())
@@ -384,6 +448,10 @@ class ReconciliationEngine:
                 for order in om_getter():
                     local_orders_by_symbol.setdefault(order.symbol, set()).add(order.order_id)
 
+            symbols |= set(local_orders_by_symbol.keys())
+            if extra_symbols:
+                symbols |= extra_symbols
+
             for symbol in symbols:
                 # Query exchange open orders
                 exchange_orders = await self._gateway.query_open_orders(symbol)
@@ -397,8 +465,11 @@ class ReconciliationEngine:
                 # Check for orphan orders on exchange
                 for order in exchange_orders:
                     if order.id not in local_order_ids:
-                        # Calculate age
-                        age_seconds = time.time() - order.timestamp
+                        # Normalize epoch ms to seconds defensively (W0-PR2)
+                        ts_seconds = (
+                            order.timestamp / 1000.0 if order.timestamp > 1e11 else order.timestamp
+                        )
+                        age_seconds = self._clock.now_s() - ts_seconds
 
                         if age_seconds > self._order_staleness_threshold:
                             discrepancies.append(
@@ -516,3 +587,30 @@ class ReconciliationEngine:
             self._background_task = None
 
         logger.info("Background reconciliation loop stopped")
+
+    def reconcile_wal_inflight(
+        self,
+        exchange_open_order_ids: set[str],
+    ) -> dict[str, list[str]]:
+        """Classify non-terminal SQLite WAL orders against exchange open orders."""
+        unresolved: list[str] = []
+        confirmed: list[str] = []
+        missing: list[str] = []
+        if self._wal is None:
+            return {
+                "unresolved_intents": unresolved,
+                "confirmed_open": confirmed,
+                "missing_on_exchange": missing,
+            }
+        for rec in self._wal.list_inflight():
+            if not rec.exchange_order_id:
+                unresolved.append(rec.client_order_id)
+            elif rec.exchange_order_id in exchange_open_order_ids:
+                confirmed.append(rec.client_order_id)
+            else:
+                missing.append(rec.client_order_id)
+        return {
+            "unresolved_intents": unresolved,
+            "confirmed_open": confirmed,
+            "missing_on_exchange": missing,
+        }

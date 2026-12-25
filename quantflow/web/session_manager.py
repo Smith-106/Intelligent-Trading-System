@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -25,7 +25,7 @@ from quantflow.common.validators import validate_symbol
 from quantflow.monitoring.metrics import update_portfolio_metrics
 from quantflow.monitoring.sink import create_default_sink
 from quantflow.strategy.catalog import get_strategy_factories
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 from quantflow.web.history import StationHistoryStore
 from quantflow.web.security import _station_token
 
@@ -59,7 +59,7 @@ def _gateway_config_from_env(mode: str, sandbox: bool) -> dict[str, str | bool]:
 
 
 class SessionStartRequest(BaseModel):
-    mode: str = "paper"
+    mode: Literal["paper", "sandbox", "live"] = "paper"
     strategies: list[str] = Field(default_factory=lambda: ["trend_following"])
     symbol: str = "BTC/USDT"
     timeframe: str = "1h"
@@ -71,10 +71,10 @@ class SessionStartRequest(BaseModel):
     @field_validator("symbol")
     @classmethod
     def _validate_symbol(cls, value: str) -> str:
-        # SEC-REV010-5: validate at the web boundary like every other request
-        # model (DataDownloadRequest/ValidationRequest); store-layer checks
-        # remain as defense-in-depth.
-        return validate_symbol(value)
+        # SEC-REV010-5 + W3-PR2: validate symbol syntax at the web boundary
+        # WITHOUT mutating "/" into "_" (CCXT/live loops require "BTC/USDT").
+        validate_symbol(value)
+        return value
 
 
 @dataclass
@@ -95,6 +95,7 @@ class SessionRuntime:
     pending_events: list[dict[str, Any]] = field(default_factory=list)
     flush_task: asyncio.Task[None] | None = None
     telemetry_points: list[dict[str, Any]] = field(default_factory=list)
+    _crash_log_count: int = 0
 
 
 def _safe_number(value: Any) -> Any:
@@ -166,6 +167,34 @@ class StationSessionManager:
         self._history_store = history_store or StationHistoryStore()
         self._runtime: SessionRuntime | None = None
         self._lock = asyncio.Lock()
+        # W3-PR5: single-process SSE subscriber fan-out (bounded queues).
+        self._stream_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+
+    def subscribe_stream(self, *, maxsize: int = 64) -> asyncio.Queue[dict[str, Any]]:
+        """Register a bounded queue for single-process SSE event streaming."""
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=max(1, maxsize))
+        self._stream_subscribers.add(queue)
+        return queue
+
+    def unsubscribe_stream(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        """Remove a disconnected SSE subscriber queue."""
+        self._stream_subscribers.discard(queue)
+
+    def publish_stream_event(self, event_type: str, data: dict[str, Any]) -> None:
+        """Broadcast an SSE event to all active subscribers without blocking."""
+        if not self._stream_subscribers:
+            return
+        envelope = {
+            "event": event_type,
+            "data": _jsonable(data),
+            "server_time_utc": _now_utc().isoformat(),
+        }
+        for queue in list(self._stream_subscribers):
+            if queue.full():
+                with suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+            with suppress(asyncio.QueueFull):
+                queue.put_nowait(envelope)
 
     async def start(self, request: SessionStartRequest) -> dict[str, Any]:
         async with self._lock:
@@ -309,14 +338,15 @@ class StationSessionManager:
                 raise RuntimeError("No active session kill switch is available.")
             # Route through the session facade rather than touching the L5
             # KillSwitch object directly from the presentation layer.
-            result = await self._runtime.session.activate_kill_switch(reason)
+            result = dict(await self._runtime.session.activate_kill_switch(reason))
+            result.setdefault("server_time_utc", _now_utc().isoformat())
             self._record_lifecycle_event(
                 self._runtime,
                 event_type="kill_switch",
                 title="Kill switch activated",
                 level="critical",
                 message=f"Kill switch activated: {reason}",
-                data={"reason": reason},
+                data={"reason": reason, "status": result.get("status", "activated")},
             )
             return result
 
@@ -433,6 +463,7 @@ class StationSessionManager:
             "running": running and health.get("running", False),
             "started_at": runtime.started_at,
             "updated_at": captured_at.isoformat(),
+            "server_time_utc": captured_at.isoformat(),
             # ISS-021: non-secret operator id for audit (who started this session).
             "operator_id": runtime.operator_id,
             "request": runtime.request.model_dump(),
@@ -599,7 +630,7 @@ class StationSessionManager:
         message: str,
         data: dict[str, Any] | None = None,
     ) -> None:
-        self._history_store.append_session_event(
+        record = self._history_store.append_session_event(
             {
                 "session_id": runtime.session_id,
                 "event_type": event_type,
@@ -609,6 +640,7 @@ class StationSessionManager:
                 "data": _jsonable(data or {}),
             }
         )
+        self.publish_stream_event(event_type, record)
 
     def _empty_snapshot(self) -> dict[str, Any]:
         return {
@@ -616,6 +648,7 @@ class StationSessionManager:
             "running": False,
             "started_at": None,
             "updated_at": None,
+            "server_time_utc": _now_utc().isoformat(),
             "operator_id": None,
             "request": None,
             "health": {
@@ -659,6 +692,7 @@ class StationSessionManager:
                 "status_label": "Stopped",
                 "status_tone": "muted",
                 "exposure_pct": 0.0,
+                "exposure_ratio": 0.0,
                 "gross_exposure_pct": 0.0,
                 "gross_exposure_value": 0.0,
                 "net_exposure_value": 0.0,
@@ -782,6 +816,7 @@ class StationSessionManager:
             "status_label": status_label,
             "status_tone": status_tone,
             "exposure_pct": exposure_pct,
+            "exposure_ratio": exposure_pct,
             "gross_exposure_pct": gross_exposure_value / equity if equity > 0 else 0.0,
             "gross_exposure_value": gross_exposure_value,
             "net_exposure_value": market_value,

@@ -13,7 +13,7 @@ evidence. ``promotion_eligible`` stays False until a human adjudication.
 Usage::
 
     import asyncio
-    from quantflow.strategy.research.elliott_paper_replay_contract import (
+    from quantflow.trading.elliott_replay_contract import (
         build_elliott_paper_replay_package,
     )
     pkg = asyncio.run(build_elliott_paper_replay_package(n_bars=200))
@@ -31,10 +31,10 @@ from typing import Any
 import pandas as pd
 
 from quantflow.strategy.research.contract_pin import fingerprint_ohlcv, fingerprint_universe
-from quantflow.strategy.research.elliott_paper_replay_smoke import (
+from quantflow.strategy.validation.promotion_path import check_promotion_path
+from quantflow.trading.elliott_replay_smoke import (
     run_elliott_paper_replay_smoke,
 )
-from quantflow.strategy.validation.promotion_path import check_promotion_path
 
 
 @dataclass

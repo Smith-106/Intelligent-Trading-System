@@ -25,7 +25,7 @@ def test_ai_help_lists_all_actions():
 
 def test_ai_unknown_action_reports_available():
     result = runner.invoke(app, ["ai", "nonsense"])
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Unknown AI action" in result.stdout
     for action in ("rdagent", "research", "train", "register"):
         assert action in result.stdout

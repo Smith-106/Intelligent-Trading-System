@@ -1,0 +1,1041 @@
+{
+  "ant_id": "ANT-3-2",
+  "candidate_solution": {
+    "content": {
+      "architectural_seams_p0_p1_p2": [
+        {
+          "key_invariants": [
+            "FeatureStore.compute_features MUST require explicit `timeframe: str` and pass it to `raw_store.query(symbol, timeframe=timeframe, end=timestamp)` — never mixing co-resident timeframes.",
+            "FeatureStore.save_features partitions parquet by `(symbol, timeframe, feature_group)` and deduplicates on `(timestamp, timeframe)` so CVD and OHLCV indicators never overwrite each other.",
+            "MetaFeatureEngine._asof_merge preserves original index, enforces explicit `tolerance=pd.Timedelta(milliseconds=meta_staleness_ms)`, and emits `meta_max_funding_ts` / `meta_max_oi_ts` matching pit_audit.py:144.",
+            "MLEnsembleStrategy, AIFactorStrategy, RDAgentRunner, and LiuYudongWaveStrategy delete hand-rolled indicator copies and consume `CanonicalFeaturePipeline.compute(...)` directly; `rd_agent` factors compile via safe AST-allowlisted pure-numpy/pandas evaluator (zero exec/eval).",
+            "cli/main.py:1448 passes `resolved_ml` to FeatureStore, selects strictly `frame.feature_columns` (numeric only), and injects MetaFeatureEngine."
+          ],
+          "layer_placement": "L0 Contract: quantflow/common/feature_protocol.py | L2 Implementation: quantflow/indicators/canonical_pipeline.py | L1 Partitioned Store: quantflow/data/feature_store.py",
+          "name": "Single-DAG CanonicalFeaturePipeline (Eliminating 6-Way Feature Skew)",
+          "priority": "P0",
+          "python_contract": "from dataclasses import dataclass\nfrom typing import Literal, Protocol, runtime_checkable\nimport pandas as pd\n\n@dataclass(frozen=True)\nclass FeatureSpec:\n    name: str\n    version: str\n    group: Literal['ohlcv', 'meta', 'cvd', 'rd_factor']\n    warmup_bars: int\n    dtype: Literal['float64', 'int64'] = 'float64'\n    causal_verified: bool = True\n\n@dataclass(frozen=True)\nclass FeatureFrame:\n    data: pd.DataFrame          # index strictly aligned to input OHLCV timestamps (never dropna-shrunk)\n    feature_columns: tuple[str, ...]\n    pipeline_dag_hash: str      # SHA-256 of canonical ordered (spec.name, spec.version, params)\n    max_source_ts_ms: dict[str, int]  # {'ohlcv': ..., 'funding': ..., 'oi': ..., 'trades': ...}\n    warmup_mask: pd.Series      # bool mask where row_idx >= max(warmup_bars)\n\n@runtime_checkable\nclass CanonicalFeaturePipeline(Protocol):\n    @property\n    def dag_hash(self) -> str: ...\n    @property\n    def specs(self) -> tuple[FeatureSpec, ...]: ...\n    def compute(\n        self,\n        ohlcv: pd.DataFrame,\n        *,\n        funding: pd.DataFrame | None = None,\n        open_interest: pd.DataFrame | None = None,\n        trades: pd.DataFrame | None = None,\n        as_of_ms: int | None = None,\n        meta_staleness_ms: int = 8 * 3600 * 1000,\n    ) -> FeatureFrame: ...",
+          "seam_id": "SEAM-01",
+          "target_files": [
+            "quantflow/common/feature_protocol.py",
+            "quantflow/indicators/canonical_pipeline.py",
+            "quantflow/indicators/meta_features.py",
+            "quantflow/data/feature_store.py",
+            "quantflow/data/pit_audit.py",
+            "quantflow/strategy/templates/ml_ensemble.py",
+            "quantflow/strategy/templates/ai_factor_strategy.py",
+            "quantflow/strategy/rd_agent.py",
+            "quantflow/strategy/elliott_wave_strategy.py",
+            "quantflow/cli/main.py"
+          ]
+        },
+        {
+          "key_invariants": [
+            "Eliminate 3-way open_interest unit collision: normalize OKX live/history and Bybit history into explicit `(oi_contracts, oi_base_ccy, oi_usd)` columns; compute `oi_usd_ratio` only when both `oi_usd` and `oi_base_ccy` are finite and positive.",
+            "Fix bybit_meta_fetcher.fetch_mark_price_kline reverse pagination (step `end = min(ts) - 1` on newest-first V5 API) and freeze `end` before loop in fetch_open_interest_history; eliminate shared `defaultType` mutation in bybit_fetcher; guard `exchange = None` before `try:` in market_meta_fetcher.connect and paginate OKX OI history.",
+            "Fix binance_fetcher: detect optional header row on futures CSV, return all 4 META_REQUIRED_COLUMNS in fetch_monthly_funding, and raise DataError on BadZipFile instead of returning None.",
+            "Replace global z-score in cleaner.py:191 with causal rolling MAD (`window=100, min_periods=20`), hard-fail on non-positive/NaN prices after bounded gap policy, and log pre-fill NaN count.",
+            "Fix mtf_aligner: map valid CCXT timeframes ('1w','4h','1h','15m','1d'), make `_fetch_timeframe` async/awaited, and shift ONLY higher timeframes (never `minor`).",
+            "Harden dq_monitor.validate_funding_rate/open_interest to reject future timestamps (`age_ms < -allowed_clock_skew_ms`) and non-finite/negative OI.",
+            "Harden kol_signals: enforce `https` + `('cdn.discordapp.com', 'media.discordapp.net')` allowlist + 10MB streaming cap in chart_ocr.py; use ASCII word-boundary regexes for English/ticker aliases in parser.py (never matching 'sol' inside 'consolidate'); fix `or` filter in aggregator.py:75; wrap kol store JSONL appends in FileLock."
+          ],
+          "layer_placement": "L0/L1: quantflow/data/store.py, market_meta_fetcher.py, bybit_meta_fetcher.py, bybit_fetcher.py, binance_fetcher.py, cleaner.py, mtf_aligner.py, dq_monitor.py, trades_store.py | L3 KOL: quantflow/strategy/kol_signals/",
+          "name": "Canonical Multi-Source Crypto Data & KOL Ingestion Security Contracts",
+          "priority": "P0",
+          "python_contract": "from dataclasses import dataclass\nfrom typing import Literal\n\n@dataclass(frozen=True)\nclass OpenInterestRecord:\n    timestamp: int\n    exchange: Literal['okx', 'bybit', 'binance']\n    symbol: str\n    oi_contracts: float   # NaN if exchange does not report contracts\n    oi_base_ccy: float    # base coin qty (e.g. BTC)\n    oi_usd: float         # notional USD; derived via mark_price * oi_base_ccy if missing\n    unit_source: Literal['exchange_native', 'mark_price_derived']",
+          "seam_id": "SEAM-02",
+          "target_files": [
+            "quantflow/data/store.py",
+            "quantflow/data/market_meta_fetcher.py",
+            "quantflow/data/bybit_meta_fetcher.py",
+            "quantflow/data/bybit_fetcher.py",
+            "quantflow/data/binance_fetcher.py",
+            "quantflow/data/cleaner.py",
+            "quantflow/data/mtf_aligner.py",
+            "quantflow/data/dq_monitor.py",
+            "quantflow/data/trades_store.py",
+            "quantflow/strategy/kol_signals/chart_ocr.py",
+            "quantflow/strategy/kol_signals/parser.py",
+            "quantflow/strategy/kol_signals/aggregator.py",
+            "quantflow/strategy/kol_signals/store.py"
+          ]
+        },
+        {
+          "key_invariants": [
+            "Fix AITrainingPipeline: evaluate validation_gate STRICTLY on purged OOS slice `X[split + purge_bars:]` (zero train leakage); persist weights + ModelArtifactManifest with SHA-256 and `pipeline_dag_hash`; support symmetric `[exit_threshold, entry_threshold]` deadband so exits fire cleanly; compute Brier/ECE calibration.",
+            "Fix MLEnsembleStrategy.compute_meta_labels to assign label at ENTRY bar `entry_idx` (never exit bar `i`), use purged/embargoed CV splits, timeframe-aware annualization (`bars_per_year` instead of hardcoded 252), and verify manifest SHA-256 + `pipeline_dag_hash` before loading weights (reject mismatched artifacts fail-closed).",
+            "Fix AIFactorStrategy to load persisted weights via ModelArtifactLoader and fail-closed (`HALT_ENTRIES` or explicit audited `DETERMINISTIC_FALLBACK` with alert) rather than silent SMA degradation on NotFittedError.",
+            "Differentiated Drift Policy: Covariate Shift PSI < 0.10 -> ACTIVE; 0.10 <= PSI < 0.20 (or KS p<0.01) -> THROTTLE_50 + journal/warn; PSI >= 0.20 (or Wasserstein > 3*IQR) -> DETERMINISTIC_FALLBACK; Label Shift |delta| > 0.15 -> THROTTLE_50; Concept Drift (Page-Hinkley triggered or rolling IC <= 0 / Brier delta > +0.05 over min_realized_n >= 30) -> immediate DETERMINISTIC_FALLBACK / HALT_ENTRIES (NEVER blind automated online retraining).",
+            "Extend L0 MonitoringSink Protocol with `record_drift(model_id, max_psi, severity, action)` and `record_is_bps(strategy_id, explicit, delay, impact, missed)` (with no-op defaults in NullMonitoringSink) preserving strict L3->L0->L6 unidirectional isolation."
+          ],
+          "layer_placement": "L0 Contract: quantflow/common/drift_protocol.py & MonitoringSink extensions | L3 Implementation: quantflow/strategy/drift_monitor.py, model_artifact.py, ai_training.py, model_registry.py, templates/ml_ensemble.py, templates/ai_factor_strategy.py",
+          "name": "Signed ModelArtifact Bundle + Differentiated DriftMonitor & Auto De-Risking / Fallback FSM",
+          "priority": "P0",
+          "python_contract": "from dataclasses import dataclass\nfrom enum import Enum\nfrom typing import Literal, Protocol, runtime_checkable\nimport numpy as np\n\nclass DriftSeverity(str, Enum):\n    OK = 'ok'           # PSI < 0.10\n    WARN = 'warn'       # 0.10 <= PSI < 0.20\n    ACT = 'act'         # PSI >= 0.20 or confirmed concept/label drift\n\nclass FallbackAction(str, Enum):\n    ACTIVE = 'active'                             # normal ML weight (1.0x)\n    THROTTLE_50 = 'throttle_50'                   # halve sizing (0.5x) + emit warning\n    DETERMINISTIC_FALLBACK = 'deterministic_fallback'  # switch to vetted deterministic baseline strategy\n    HALT_ENTRIES = 'halt_entries'                 # cancel-only / block new entries (fail-closed)\n\n@dataclass(frozen=True)\nclass ModelArtifactManifest:\n    model_id: str\n    model_cls: str\n    weights_relpath: str\n    weights_sha256: str\n    pipeline_dag_hash: str\n    feature_columns: tuple[str, ...]\n    train_dataset_sha256: str\n    trained_at_utc: str\n    max_age_hours: float\n    baseline_bin_edges: dict[str, tuple[float, ...]]  # decile edges per feature for PSI\n    baseline_bin_probs: dict[str, tuple[float, ...]]\n    baseline_positive_rate: float\n    baseline_brier_score: float\n\n@dataclass(frozen=True)\nclass DriftReport:\n    timestamp_ms: int\n    model_id: str\n    max_psi: float\n    feature_psi: dict[str, float]\n    max_ks_stat: float\n    max_wasserstein: float\n    label_shift_delta: float          # |rolling_pred_pos_rate - baseline_positive_rate|\n    concept_drift_ic: float           # rolling realized rank-IC (or NaN if insufficient realized labels)\n    concept_drift_brier_delta: float  # rolling_brier - baseline_brier\n    page_hinkley_triggered: bool\n    severity: DriftSeverity\n    recommended_action: FallbackAction\n    reason: str\n\n@runtime_checkable\nclass DriftMonitor(Protocol):\n    def evaluate(\n        self,\n        *,\n        manifest: ModelArtifactManifest,\n        recent_features: dict[str, np.ndarray],\n        recent_probas: np.ndarray,\n        realized_outcomes: np.ndarray | None,\n        now_ms: int,\n    ) -> DriftReport: ...",
+          "seam_id": "SEAM-03",
+          "target_files": [
+            "quantflow/common/drift_protocol.py",
+            "quantflow/common/monitoring_sink.py",
+            "quantflow/monitoring/sink.py",
+            "quantflow/strategy/drift_monitor.py",
+            "quantflow/strategy/model_artifact.py",
+            "quantflow/strategy/ai_training.py",
+            "quantflow/strategy/ai_factors.py",
+            "quantflow/strategy/model_registry.py",
+            "quantflow/strategy/templates/ml_ensemble.py",
+            "quantflow/strategy/templates/ai_factor_strategy.py"
+          ]
+        },
+        {
+          "key_invariants": [
+            "FundingRateStrategy: slice `[-n:]` (newest), snapshot funding/OI strictly at OHLCV bar close (`Bar.meta_funding_rate`, `Bar.meta_oi_usd`), share ONE helper computing EMA rate_level + direction for both `on_bar` and `generate_signals`, return explicit `direction` Series (`+1/-1/0`), wire `_stop_loss_pct`, skip exit check on entry bar, and key `_risk_pauses` per symbol (`f'{REASON}:{symbol}'`) in session.",
+            "Elliott Wave: fix `LiuYudongWaveStrategy.on_bar` to call `ctx.emit_signal(...)` (unblocking 0-fill paper_replay smoke/contract/cost-grid suites and adding `assert n_fills > 0` contract check); eliminate 50-bar retroactive stamping in `generate_signals`; fix inverted Rule-4 inequality in `indicators/elliott_wave.py:194` (mark lookahead zigzag research-only or replace with causal confirmed-pivot detector); fix SHORT exit sign & missing `rsi_14` in `templates/elliott_wave.py`.",
+            "BacktestEngine: honor next-bar open execution when `open` Series provided (explicit fill-mode enum `NEXT_OPEN | NEXT_CLOSE`), compute continuous bar-by-bar MtM equity (including unrealized PnL and periodic funding accrual), support signed `direction` Series without `bool(-1)` bug, add conservative slippage + participation cap, and return `ImplementationShortfallReport` with `<25% / 25-50% / >50%` triage bands.",
+            "Eliminate ALL 15 upward L3->L4/L5 imports: relocate `TradingSession` and `paper_replay` implementations to L5 composition package `quantflow/trading/` (keeping thin lazy facade or deprecation re-export only where allowed by AST arch test; move `wave_signal_generator` pure signal contract to L3 or L0 Protocol); move `scripts/` logic called by CLI/multi_symbol_dual_path into `quantflow/strategy/research/` so wheel installs have zero `scripts.*` imports.",
+            "Fix `paper_replay.py`: initialize `session._portfolio` with caller `capital`, fix `_DirectionGateWrapper` so exits always pass and inner indicator buffers update on gated bars, fix `_nested_allow` to group by integer positional bucket `np.arange(len(close)) // htf_bars` (DatetimeIndex-safe), and inject `Clock` into KOL `reference_weight.py` so replays are 100% deterministic."
+          ],
+          "layer_placement": "L0 Contract: quantflow/common/clock.py, quantflow/common/tca_models.py | L3 Pure Strategies: quantflow/strategy/templates/, quantflow/strategy/research/ | L5 Composition Root: quantflow/trading/session.py, quantflow/trading/paper_replay.py",
+          "name": "Parity-Clean Strategies, MtM BacktestEngine + 4-Component IS, and Zero Upward L3->L4/L5 Composition Root",
+          "priority": "P0",
+          "python_contract": "from dataclasses import dataclass\nfrom typing import Literal, Protocol, runtime_checkable\n\n@runtime_checkable\nclass Clock(Protocol):\n    def now_ms(self) -> int: ...\n\n@dataclass(frozen=True)\nclass ImplementationShortfallReport:\n    decision_price: float\n    arrival_price: float\n    fill_price: float\n    end_price: float\n    target_qty: float\n    filled_qty: float\n    explicit_bps: float            # exchange taker/maker fee + funding accrual\n    delay_bps: float               # arrival_price vs decision_price\n    impact_slippage_bps: float     # fill_price vs arrival_price\n    missed_opportunity_bps: float  # unfilled_frac * side * (end_price - decision_price) / decision_price\n    total_is_bps: float\n    alpha_gross_bps: float\n    is_to_alpha_ratio: float       # total_is_bps / max(abs(alpha_gross_bps), 1e-6)\n    triage_band: Literal['GOOD_LT_25', 'TUNE_EXEC_25_50', 'HALT_RD_GT_50']",
+          "seam_id": "SEAM-04",
+          "target_files": [
+            "quantflow/common/clock.py",
+            "quantflow/common/tca_models.py",
+            "quantflow/strategy/templates/funding_rate.py",
+            "quantflow/strategy/templates/elliott_wave.py",
+            "quantflow/strategy/elliott_wave_strategy.py",
+            "quantflow/indicators/elliott_wave.py",
+            "quantflow/strategy/research/backtest.py",
+            "quantflow/strategy/research/multi_symbol_dual_path.py",
+            "quantflow/strategy/research/btc_beta_overlay_eval.py",
+            "quantflow/strategy/research/elliott_cost_assert.py",
+            "quantflow/strategy/research/b4_adjudication.py",
+            "quantflow/trading/session.py",
+            "quantflow/trading/paper_replay.py",
+            "quantflow/strategy/engine.py",
+            "quantflow/cli/main.py"
+          ]
+        },
+        {
+          "key_invariants": [
+            "SQLiteTrialLedger (WAL mode, append-only SHA-256 hash chain — lean equivalent of WORM without institutional hardware) automatically logs EVERY trial from Optuna optimizer, CPCV/WFO sweeps, RD-Agent, and AITrainingPipeline, including pruned/discarded/failed trials.",
+            "Fix DSR (dsr.py): operate consistently in per-period Sharpe units (converting annualized SR by `1/sqrt(bars_per_year)`), compute `SR_0 = sqrt(V[{SR_n}]) * ((1 - gamma) * Z(1 - 1/N) + gamma * Z(1 - 1/(N*e)))` using cross-sectional trial variance from TrialLedger (with single-trial `N=1` cleanly reducing to Probabilistic Sharpe Ratio against `SR*=0`, never returning `+inf` silently), and standardize on Fisher excess kurtosis (`kurtosis_excess = raw_kurtosis - 3`, `sr_var = (1 - skew*SR + ((excess_kurtosis + 2)/4)*SR**2) / (T - 1)`).",
+            "Fix & wire MinTRL (barriers.py): operate in per-period SR units with exact Bailey & Lopez de Prado formula `MinTRL = 1 + (1 - skew*SR + ((excess_kurtosis + 2)/4)*SR**2) * (z_alpha / (SR - SR*))^2`, assert `n_observations >= MinTRL`, and wire both MinTRL and `triple_barrier_labels` into `validation_gate` and `AITrainingPipeline`.",
+            "Fix CPCV/PBO/WFO/Gate: compute real `oos_win_rate` in `cpcv.py` (removing phantom 0.5 at gate.py:109); tie purge & embargo lengths to `max(label_horizon_bars, feature_max_warmup)` instead of fixed 1%; implement true Bailey et al. (2015) multi-strategy CSCV rank-logit PBO over the `(T x M)` trial return matrix; apply `best_params` to OOS folds in `WalkForwardOptimization.run`, add purge+embargo gap, forbid `is_mean <= 0` `+1e6` blowup (return `NO-GO` when `is_mean <= 0`), and fail-loud on fold exceptions instead of substituting `0.0`; move `iaf_prune_cpcv` pruning inside training folds and fix `oos_sharpe_mean` key.",
+            "Wire Model-5 Baseline Beat (`benchmark_excess.py`) net of compute/latency/IS into `validation_gate` and unify `PromotionGateFSM` (Stage 0 -> 1 -> 2 -> 3) so mid-soak `PaperReadinessError` keeps models in `STAGE_2_SHADOW` instead of permanently marking them `STATUS_REJECTED`."
+          ],
+          "layer_placement": "L0 Contract: quantflow/common/trial_ledger.py | L3 Implementation: quantflow/strategy/validation/{trial_ledger_sqlite,dsr,barriers,cpcv,pbo,wfo,gate,promotion_fsm}.py, quantflow/strategy/research/{optimizer,iaf_prune_cpcv,benchmark_excess}.py",
+          "name": "Persistent Hash-Chained SQLite Trial Ledger + Corrected DSR/MinTRL/CSCV-PBO/WFO + Model-5 Beat + 4-Stage Promotion Gate FSM",
+          "priority": "P0",
+          "python_contract": "from dataclasses import dataclass\nfrom enum import Enum\nfrom typing import Protocol, runtime_checkable\n\nclass PromotionStage(str, Enum):\n    STAGE_0_RESEARCH = 'stage_0_research'         # PIT + Replay + TrialLedger DSR>=0.95 + CSCV PBO + MinTRL + Model-5 beat\n    STAGE_1_CONFORMANCE = 'stage_1_conformance'   # Chaos/KillSwitch + ML Test Score weakest-link > 3.0\n    STAGE_2_SHADOW = 'stage_2_shadow'             # 4-8w Shadow/Paper soak: IS < 25-50%, PSI < 0.20, parity verified\n    STAGE_3_CANARY_LIVE = 'stage_3_canary_live'   # Human-signed authorization + notional cap + Blue/Green rollback\n    RETIRED = 'retired'\n\n@dataclass(frozen=True)\nclass TrialRecord:\n    trial_id: str\n    experiment_family: str      # groups related strategy/feature sweeps for honest N_trials\n    strategy_id: str\n    params_json: str\n    pipeline_dag_hash: str\n    dataset_sha256: str\n    bars_per_year: float\n    n_observations: int\n    per_period_sharpe: float\n    annualized_sharpe: float\n    skewness: float\n    excess_kurtosis: float\n    oos_return_series_sha256: str\n    status: str                 # 'completed' | 'pruned' | 'failed' (ALL count toward N_trials!)\n    prev_hash: str\n    record_hash: str            # SHA-256 chain (lightweight lean WORM)\n\n@runtime_checkable\nclass TrialLedger(Protocol):\n    def record_trial(self, trial: TrialRecord) -> None: ...\n    def query_family_stats(self, experiment_family: str) -> tuple[int, float]:\n        '''Returns (total_n_trials_including_failed, cross_sectional_sr_variance).'''\n        ...\n    def verify_chain(self) -> bool: ...",
+          "seam_id": "SEAM-05",
+          "target_files": [
+            "quantflow/common/trial_ledger.py",
+            "quantflow/strategy/validation/trial_ledger_sqlite.py",
+            "quantflow/strategy/validation/dsr.py",
+            "quantflow/strategy/validation/barriers.py",
+            "quantflow/strategy/validation/cpcv.py",
+            "quantflow/strategy/validation/pbo.py",
+            "quantflow/strategy/validation/wfo.py",
+            "quantflow/strategy/validation/gate.py",
+            "quantflow/strategy/validation/promotion_fsm.py",
+            "quantflow/strategy/research/optimizer.py",
+            "quantflow/strategy/research/iaf_prune_cpcv.py",
+            "quantflow/strategy/research/benchmark_excess.py",
+            "quantflow/strategy/model_registry.py",
+            "quantflow/strategy/auto_loop.py"
+          ]
+        }
+      ],
+      "conflict_free_migration_dag": {
+        "cross_pillar_guardrails": [
+          "100% Line+Branch Coverage Preserved: Never lower pyproject.toml fail_under=100; enable `branch = true` under `[tool.coverage.run]` in Wave 0 and write DI-driven tests covering every error/fallback branch on every PR.",
+          "Config Schema Discipline (Avoiding Naive extra='forbid' Trap): Fix `default.yaml` -> strategy YAML -> overlay YAML deep-merge AND `_load_env_overrides` coercion/precedence BEFORE enabling strict Pydantic validation on strategy/ML/drift config sections so valid overlays and env vars never fail-crash.",
+          "6-Layer Unidirectional Hygiene: L0 (`common/`) holds pure Protocols/dataclasses only (zero L1-L6 imports); L1 (`data/`) -> L2 (`indicators/`) -> L3 (`strategy/`) -> L4 (`signal/`) -> L5 (`execution/` & `trading/` composition root) -> L6 (`monitoring/`). Verify via AST import-layer test.",
+          "Lean Proportionality: Zero PTP NICs, zero Rust rewrites, zero physical WORM hardware (SQLite WAL hash chain instead), zero unguarded AI/LLM order submission (AI emits Signal/Intent only through deterministic L4/L5 gates)."
+        ],
+        "waves": [
+          {
+            "exit_gate": "ruff check . && ruff format --check . && mypy quantflow/ && pytest tests/unit/ -q --cov=quantflow --cov-branch --cov-fail-under=100",
+            "items": [
+              "W0.1: Fix `FundingRateStrategy._build_signal_df` `[:n]` -> `[-n:]`, unify direction logic, emit `direction` Series, key `_risk_pauses` per symbol (`engine.py:1405,1431`).",
+              "W0.2: Fix `LiuYudongWaveStrategy.on_bar` to call `ctx.emit_signal(...)`, add `assert n_fills > 0` in Elliott paper_replay smoke/contract; fix `indicators/elliott_wave.py:194` Rule-4 sign & `templates/elliott_wave.py:131` SHORT exit sign.",
+              "W0.3: Fix `kol_signals/chart_ocr.py` HTTPS+CDN host allowlist+10MB cap, `parser.py` word-boundary ticker matching, `aggregator.py:75` `and`->`or`, `store.py` FileLock.",
+              "W0.4: Fix `AITrainingPipeline` 70% IS leak, `ml_ensemble.py:310` entry-bar meta-label, `ai_factor_strategy.py` fail-closed on unfitted model, `cli/main.py:1448-1457` resolved symbol & numeric column filter.",
+              "W0.5: Fix `gate.py:109` real `oos_win_rate`, `wfo.py:136,475` `best_params` + negative-IS guard, `iaf_prune_cpcv.py:166` key mismatch, `paper_replay.py:496` DatetimeIndex bucket."
+            ],
+            "order": 1,
+            "wave": "Wave 0 — Stop-the-Bleeding Correctness & Security (Zero Breaking API Changes)"
+          },
+          {
+            "exit_gate": "PIT truncation invariance test passes (truncate at T -> identical features <= T); offline-vs-online feature skew < 1e-9; 100% line+branch coverage.",
+            "items": [
+              "W1.1: Ship `quantflow/common/feature_protocol.py` (`FeatureSpec`, `FeatureFrame`, `CanonicalFeaturePipeline`) and `quantflow/indicators/canonical_pipeline.py`.",
+              "W1.2: Partition `FeatureStore` by `(symbol, timeframe, feature_group)`, require explicit `timeframe` in `compute_features`, and emit `meta_max_funding_ts`/`meta_max_oi_ts` with `tolerance` cap in `MetaFeatureEngine`.",
+              "W1.3: Ship canonical `OpenInterestRecord` across OKX/Bybit fetchers, fix Bybit reverse kline pagination & Binance funding/CSV header contracts, replace `cleaner.py:191` with causal rolling MAD, fix `mtf_aligner.py` async fetch & minor-TF shift, reject future timestamps in `dq_monitor.py`.",
+              "W1.4: Migrate `MLEnsembleStrategy`, `AIFactorStrategy`, `RDAgentRunner`, and `LiuYudongWaveStrategy` onto `CanonicalFeaturePipeline` and delete all 5 duplicate hand-rolled feature extractors."
+            ],
+            "order": 2,
+            "wave": "Wave 1 — Single-DAG Feature Pipeline & PIT Multi-Source Data Spine"
+          },
+          {
+            "exit_gate": "AST 6-layer + wheel-packaging import test green; DSR/MinTRL/CSCV numerical gold-standard tests green; 100% line+branch coverage.",
+            "items": [
+              "W2.1: Relocate `TradingSession` and `paper_replay` composition to `quantflow/trading/`, extract `scripts.*` CLI helpers into `quantflow/strategy/research/`, and add AST CI test asserting zero upward L3->L4/L5 imports and zero `scripts.*` imports.",
+              "W2.2: Upgrade `BacktestEngine` to bar-by-bar MtM equity, funding accrual, next-bar open execution, and `ImplementationShortfallReport` (4-component IS + `<25%/25-50%/>50%` triage).",
+              "W2.3: Ship `SQLiteTrialLedger` (hash-chained WAL) wired into `optimizer.py`, `gate.py`, `rd_agent.py`, `ai_training.py`, and `auto_loop.py`.",
+              "W2.4: Ship mathematically sound `DSR` (per-period + cross-sectional variance + Fisher excess kurtosis), wired `MinTRL` + `triple_barrier_labels`, multi-strategy `CSCV-PBO`, horizon-coupled purge/embargo in `CPCV`/`WFO`, and `Model5BaselineGate`."
+            ],
+            "order": 3,
+            "wave": "Wave 2 — Parity Execution, 4-Component IS, Persistent Trial Ledger & Stat Gates"
+          },
+          {
+            "exit_gate": "Google ML Test Score weakest-link >= 5.0 (>3.0 target) verified by CI checker; synthetic drift injection proves automatic THROTTLE_50 -> DETERMINISTIC_FALLBACK without blind retraining; 100% line+branch coverage.",
+            "items": [
+              "W3.1: Ship `ModelArtifactManifest` + `ModelArtifactLoader` (SHA-256 + `pipeline_dag_hash` + baseline decile histograms + Brier/positive-rate).",
+              "W3.2: Ship `DriftMonitor` (PSI `<0.10`/`0.10-0.20`/`>=0.20` + KS + Wasserstein + Label Shift + Concept Drift rolling IC/Brier/Page-Hinkley) and `FallbackAction` controller integrated into `TradingSession` and `MonitoringSink.record_drift`/`record_is_bps`.",
+              "W3.3: Ship `PromotionGateFSM` (Stage 0 -> Stage 1 ML Test Score >3.0 -> Stage 2 Shadow 4-8w Drift/IS -> Stage 3 Human-Authorized Canary & Blue/Green Rollback), fixing `ModelRegistry.promote_to_live` so mid-soak models stay `STAGE_2_SHADOW`.",
+              "W3.4: Harden `SentimentAnalyzer` (`model.config.id2label`, tokenizer pad token, `asyncio.to_thread(feedparser.parse)`, bar-timestamp causal alignment) and wire ML Test Score automated checker in CI."
+            ],
+            "order": 4,
+            "wave": "Wave 3 — Differentiated Drift Auto De-Risking, Google ML Test Score >3.0 & 4-Stage Promotion Gate FSM"
+          }
+        ]
+      },
+      "findings_by_node": {
+        "anti_overfit_stat_gates": [
+          {
+            "anchors": [
+              "quantflow/strategy/research/n_trials_budget.py:13",
+              "quantflow/strategy/research/optimizer.py:73",
+              "quantflow/strategy/validation/gate.py:98",
+              "quantflow/strategy/rd_agent.py:399",
+              "quantflow/strategy/ai_training.py:151"
+            ],
+            "detail": "n_trials_budget.py:13 is in-memory only and used solely by iaf_prune_cpcv. optimizer.py:73 creates unseeded Optuna studies without persisting trial counts or discarded configurations; gate.py:98 accepts a manual n_trials=100 while internally executing CPCV + rolling WFO + anchored WFO (~1,900 hidden evaluations); rd_agent and ai_training record zero trials.",
+            "goal_baseline_clause": "Baseline 4 (Full Trial Ledger Accounting — No File-Drawer Effect)",
+            "id": "STAT-01",
+            "severity": "P0",
+            "status": "[MISSING-GAP]",
+            "symbol": "Absence of persistent Trial Ledger (File-Drawer Effect)"
+          },
+          {
+            "anchors": [
+              "quantflow/strategy/validation/dsr.py:24",
+              "quantflow/strategy/validation/dsr.py:45",
+              "quantflow/strategy/validation/dsr.py:49",
+              "quantflow/strategy/validation/dsr.py:91",
+              "quantflow/strategy/validation/barriers.py:18",
+              "quantflow/strategy/validation/barriers.py:68",
+              "quantflow/strategy/validation/barriers.py:86"
+            ],
+            "detail": "dsr.py leaves annualize_factor unused (L24), omits cross-sectional trial Sharpe std sqrt(V[{SR_n}]) when computing expected_max_sr (L45), plugs annualized SR directly into per-period sr_var (L49) with ambiguous raw-vs-excess kurtosis, and returns +inf -> DSR=0.0 when n_trials<=1 (L91) contradicting single-trial semantics. barriers.py:68 minimum_track_record_length mixes annualized SR into a per-period formula (L86), clamps max(adj_factor, 1.0), omits +1/SR*, never checks sample_length >= min_trl, and both MinTRL and triple_barrier_labels (L18) are unwired from validation_gate/ai_training.",
+            "goal_baseline_clause": "Baseline 4 & Layer 1A (Honest DSR >= 0.95 & MinTRL Gates)",
+            "id": "STAT-02",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "deflated_sharpe_ratio, expected_max_sharpe, minimum_track_record_length, triple_barrier_labels"
+          },
+          {
+            "anchors": [
+              "quantflow/strategy/validation/gate.py:109",
+              "quantflow/strategy/validation/cpcv.py:122",
+              "quantflow/strategy/validation/cpcv.py:335",
+              "quantflow/strategy/validation/pbo.py:106",
+              "quantflow/strategy/validation/wfo.py:136",
+              "quantflow/strategy/validation/wfo.py:254",
+              "quantflow/strategy/validation/wfo.py:437",
+              "quantflow/strategy/validation/wfo.py:475",
+              "quantflow/strategy/research/iaf_prune_cpcv.py:166"
+            ],
+            "detail": "gate.py:109 reads p.get('oos_win_rate', 0.5) which is always phantom 0.5 because cpcv.py omits oos_win_rate. cpcv.py:122 uses fixed embargo_pct=0.01 decoupled from label horizon H. pbo.py:106 uses single-strategy (is>0 & oos<=0) heuristic rather than Bailey et al. (2015) multi-strategy CSCV rank-logit PBO. wfo.py:136 ignores best_params on OOS folds, hardcodes sqrt(252) (L254), silently logs exceptions as 0.0 (L437), has zero purge/embargo gap, and blows up oos_efficiency to +1e6 when is_mean<=0 (L475). iaf_prune_cpcv performs feature pruning before CPCV splits (selection leakage) and reads wrong key 'mean_oos_sharpe' (L166) vs cpcv.py:335 'oos_sharpe_mean'.",
+            "goal_baseline_clause": "Baseline 4 & Layer 1A (CPCV Purge/Embargo, CSCV PBO, Leak-Free WFO)",
+            "id": "STAT-03",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "validation_gate, CPCV, PBO, WFO, iaf_prune_cpcv"
+          },
+          {
+            "anchors": [
+              "quantflow/strategy/research/benchmark_excess.py:80",
+              "quantflow/strategy/validation/gate.py:98",
+              "quantflow/strategy/model_registry.py:160"
+            ],
+            "detail": "benchmark_excess.py:80 implements excess-over-BTC-HODL metrics for offline dual-path reports, but is unwired from validation_gate and ModelRegistry as a mandatory Model-5 simple-baseline beat (net of compute/latency). Existing cost_fidelity, promotion_path, and paper_readiness contracts are fail-closed foundations ([VERIFIED-OK] subcomponents) but are not unified into a Stage 0 -> Stage 1 (ML Test Score >3.0) -> Stage 2 (Shadow 4-8w Drift/IS) -> Stage 3 (Canary/Rollback) FSM.",
+            "goal_baseline_clause": "Layer 1A (Model-5 Beat) & Closed-Loop 4-Stage Promotion Gates",
+            "id": "STAT-04",
+            "severity": "P1",
+            "status": "[PARTIAL/UNWIRED]",
+            "symbol": "benchmark_excess (Model-5 Baseline Beat) & 4-Stage Promotion Gate FSM"
+          }
+        ],
+        "backtest_live_parity": [
+          {
+            "anchors": [
+              "quantflow/strategy/templates/funding_rate.py:48",
+              "quantflow/strategy/templates/funding_rate.py:116",
+              "quantflow/strategy/templates/funding_rate.py:128",
+              "quantflow/strategy/templates/funding_rate.py:193",
+              "quantflow/strategy/templates/funding_rate.py:240",
+              "quantflow/strategy/templates/funding_rate.py:247",
+              "quantflow/strategy/engine.py:1363",
+              "quantflow/strategy/engine.py:1405",
+              "quantflow/strategy/engine.py:1431",
+              "quantflow/strategy/engine.py:1461"
+            ],
+            "detail": "_build_signal_df (funding_rate.py:240,247) slices [:n] (OLDEST samples!) instead of [-n:] (NEWEST), and zip-aligns OHLCV bars with 60s-polled funding (engine.py:1363) and 30s-polled OI (L1461) — making ewm(span=8) = 8 min live vs 8 bars backtest and oi.pct_change(3) = 90s live vs 3 bars backtest. on_bar (L116) picks direction from raw _funding_rates[-1] while generate_signals uses EMA rate_level; generate_signals (L193) merges long_entry|short_entry into boolean entries with no direction Series so BacktestEngine runs shorts as LONG; _stop_loss_pct (L48) is dead code; L128 checks exit on entry bar. engine.py:1405,1431 shares ONE global REASON='funding_risk_gate' key across all symbols so polling a benign symbol clears another symbol's risk pause.",
+            "goal_baseline_clause": "Layer 1A (Paper/Live & Backtest Parity) & Layer 0 (Per-Symbol Risk Isolation)",
+            "id": "PAR-01",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "FundingRateStrategy._build_signal_df / on_bar / generate_signals & TradingSession._apply_funding_risk_gate"
+          },
+          {
+            "anchors": [
+              "quantflow/strategy/elliott_wave_strategy.py:148",
+              "quantflow/strategy/elliott_wave_strategy.py:175",
+              "quantflow/strategy/research/elliott_paper_replay_smoke.py:72",
+              "quantflow/strategy/research/elliott_paper_replay_contract.py:130",
+              "quantflow/strategy/research/elliott_cost_grid_contract.py:163",
+              "quantflow/indicators/elliott_wave.py:56",
+              "quantflow/indicators/elliott_wave.py:194",
+              "quantflow/indicators/elliott_wave.py:258",
+              "quantflow/strategy/templates/elliott_wave.py:27",
+              "quantflow/strategy/templates/elliott_wave.py:43",
+              "quantflow/strategy/templates/elliott_wave.py:60",
+              "quantflow/strategy/templates/elliott_wave.py:131"
+            ],
+            "detail": "LiuYudongWaveStrategy.on_bar looks up getattr(self, 'emit_signal', None) (L148) instead of ctx.emit_signal(...) — NEVER emitting a signal! Thus elliott_paper_replay_smoke (L72), elliott_paper_replay_contract (L130), and elliott_cost_grid_contract (L163) all execute with 0 fills while passing path_check. generate_signals (L175) steps by 50 bars and stamps entries retroactively (up to 49-bar lookahead). Separate indicator quantflow/indicators/elliott_wave.py:56,258 (used by templates/elliott_wave.py:43) is 100% lookahead, only classifies the final 5 pivots, and has inverted Rule-4 overlap checks at L194 (rejecting valid bullish W4s); templates/elliott_wave.py emits SHORT at L131 yet closes shorts on +8% profit target (i.e. 8% loss!), leaves atr_stop_mult (L27) dead, and disables use_divergence (L60) in on_bar because rsi_14 is absent.",
+            "goal_baseline_clause": "Layer 1A (Parity & No Lookahead) & Layer 1B (Zero Dead Code)",
+            "id": "PAR-02",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "LiuYudongWaveStrategy, ElliottWaveStrategy, indicators/elliott_wave.py, elliott paper_replay contracts"
+          },
+          {
+            "anchors": [
+              "quantflow/strategy/research/backtest.py:66",
+              "quantflow/strategy/research/backtest.py:96",
+              "quantflow/strategy/research/backtest.py:144",
+              "quantflow/strategy/research/backtest.py:147",
+              "quantflow/strategy/research/paper_replay.py:178",
+              "quantflow/strategy/research/paper_replay.py:407",
+              "quantflow/strategy/research/paper_replay.py:496",
+              "quantflow/strategy/engine.py:195",
+              "quantflow/strategy/engine.py:1123",
+              "quantflow/strategy/kol_signals/reference_weight.py:299"
+            ],
+            "detail": "BacktestEngine docstring (L66) promises next-bar open fills while code executes at close_values[i] (L144); entries.astype(bool) (L96) turns -1 short entries into True LONG if callers omit direction; equity[i]=equity[prev_idx] (L147) keeps equity flat while in position (missing MtM drawdown/Sharpe); zero slippage, funding accrual, participation cap, or 4-component Implementation Shortfall (IS). paper_replay ignores capital in session._portfolio (engine.py:195 hardcodes 100000.0); _DirectionGateWrapper (L407) freezes strategy state & blocks exits; _nested_allow (L496) crashes on DatetimeIndex. engine.py:1123 reads KOL latest_consensus.json synchronously using wall-clock time.time() (reference_weight.py:299) with no replay determinism or audit record.",
+            "goal_baseline_clause": "Baseline 3 & 4 (Determinism, Conservative Fills, 4-Component IS Triage)",
+            "id": "PAR-03",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "BacktestEngine.run_backtest, paper_replay, TradingSession._kol_reference_multiplier"
+          },
+          {
+            "anchors": [
+              "quantflow/strategy/engine.py:33",
+              "quantflow/strategy/elliott_wave_strategy.py:28",
+              "quantflow/strategy/research/paper_replay.py:36",
+              "quantflow/strategy/research/multi_symbol_dual_path.py:47",
+              "quantflow/cli/main.py:1686",
+              "quantflow/cli/main.py:1717",
+              "quantflow/cli/main.py:1753",
+              "quantflow/cli/main.py:1813",
+              "pyproject.toml:90"
+            ],
+            "detail": "Six-layer unidirectional contract is breached by runtime upward imports in strategy/engine.py (L33 execution/signal/reconciliation), strategy/elliott_wave_strategy.py (L28 signal.wave_signal_generator), and strategy/research/paper_replay.py (L36 execution). Furthermore pyproject.toml:90 packages only ['quantflow'], yet multi_symbol_dual_path.py:47 and 4 CLI commands (cli/main.py:1686,1717,1753,1813 for assert-elliott, freeze-b4, eval-btc-overlay, kol-ingest) import unpackaged `scripts.*`, breaking wheel installs. BTC overlay profiles and B4/B5 YAML overlays are offline research-only contracts with zero StrategyBase live/paper wiring.",
+            "goal_baseline_clause": "AGENTS.md (6-Layer Unidirectional Architecture) & Layer 1C (DevEx Packaging/Gates)",
+            "id": "PAR-04",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "15 upward L3->L4/L5 runtime imports & 5 unpackaged scripts.* imports"
+          }
+        ],
+        "data_pit_contracts": [
+          {
+            "anchors": [
+              "quantflow/data/feature_store.py:75",
+              "quantflow/data/feature_store.py:153",
+              "quantflow/data/store.py:196",
+              "quantflow/data/trades_store.py:185"
+            ],
+            "detail": "ParquetDataStore co-locates multiple timeframes (1h, 4h, 1d) inside the same YYYY/MM.parquet partitioned only by (timestamp, timeframe) at store.py:196, yet FeatureStore.compute_features calls raw_store.query(symbol, end=timestamp) with timeframe=None at feature_store.py:75 — silently interleaving multi-TF bars into rolling windows! save_features deduplicates only on subset=['timestamp'] (keep='first') at L153, so CVD features written by trades_store.py:185 and OHLCV features overwrite/drop each other on shared timestamps.",
+            "goal_baseline_clause": "Baseline 1 (PIT & Clean Data Contract)",
+            "id": "DATA-01",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "FeatureStore.compute_features / save_features & ParquetDataStore multi-TF co-residence"
+          },
+          {
+            "anchors": [
+              "quantflow/data/market_meta_fetcher.py:331",
+              "quantflow/data/market_meta_fetcher.py:391",
+              "quantflow/data/bybit_meta_fetcher.py:398",
+              "quantflow/indicators/meta_features.py:88"
+            ],
+            "detail": "Column `open_interest` stores three incompatible physical units: OKX live snapshot (market_meta_fetcher.py:331) stores contract count; OKX history (L391) stores USD notional (`oi_value`); Bybit history (bybit_meta_fetcher.py:398) stores base-asset coin quantity (BTC) with `open_interest_usd=NaN`. Consequently meta_features.py:88 (`oi_usd_ratio = open_interest_usd / open_interest`) produces ~1.0 (OKX hist), contract notional (OKX live), or NaN/mark-price (Bybit).",
+            "goal_baseline_clause": "Baseline 1 (Crypto Contract Specs & Raw/Adjusted Isolation)",
+            "id": "DATA-02",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "open_interest 3-way unit collision & MetaFeatureEngine.oi_usd_ratio"
+          },
+          {
+            "anchors": [
+              "quantflow/data/cleaner.py:67",
+              "quantflow/data/cleaner.py:71",
+              "quantflow/data/cleaner.py:191",
+              "quantflow/data/mtf_aligner.py:20",
+              "quantflow/data/mtf_aligner.py:130",
+              "quantflow/data/mtf_aligner.py:153",
+              "quantflow/data/mtf_aligner.py:213"
+            ],
+            "detail": "cleaner.py:191 computes global full-series mean/std z_score (non-causal lookahead), silently ffills at L67 without hard-failing on <=0/NaN prices, and logs NaN count AFTER fill at L71 (always 0). mtf_aligner.py:20 maps invalid CCXT timeframes ('7D', '15min', '1D'), calls async fetcher.fetch_ohlcv without await at L153, and runs _reindex_to_utc (which shifts df.index by +period at L213) on minor TF at L130, lagging minor bars by 1 period.",
+            "goal_baseline_clause": "Baseline 1 & Layer 1A (Causal MAD Filtering, Hard Fail on Invalid Prices, Leak-Free MTF)",
+            "id": "DATA-03",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "DataCleaner.clean / _remove_outliers & MTFAligner.align / _fetch_timeframe / _reindex_to_utc"
+          },
+          {
+            "anchors": [
+              "quantflow/strategy/kol_signals/chart_ocr.py:35",
+              "quantflow/strategy/kol_signals/chart_ocr.py:58",
+              "quantflow/strategy/kol_signals/parser.py:35",
+              "quantflow/strategy/kol_signals/parser.py:68",
+              "quantflow/strategy/kol_signals/aggregator.py:75",
+              "quantflow/strategy/kol_signals/store.py:22"
+            ],
+            "detail": "download_attachment (chart_ocr.py:35,58) passes untrusted attachment URLs directly to urllib.request.urlopen with no HTTPS scheme check (file:// SSRF), no Discord CDN host allowlist, and no response byte limit (OOM DoS). parser.py:35,68 checks substring `'sol' in text.lower()` before ticker regexes, falsely tagging English words ('consolidate', 'solution', 'solid', 'resolve') as SOL/USDT. aggregator.py:75 uses `and` instead of `or`, letting low-confidence LONG/SHORT bypass min_confidence. store.py:22 appends JSONL without FileLock.",
+            "goal_baseline_clause": "Layer 0 (Security Validation Choke Points) & Layer 1A (Data Integrity)",
+            "id": "DATA-04",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "KOL Discord ingestion (download_attachment, parse_message, aggregate_consensus, JSONL store)"
+          },
+          {
+            "anchors": [
+              "quantflow/data/binance_fetcher.py:140",
+              "quantflow/data/binance_fetcher.py:204",
+              "quantflow/data/binance_fetcher.py:262",
+              "quantflow/data/bybit_meta_fetcher.py:251",
+              "quantflow/data/bybit_meta_fetcher.py:314",
+              "quantflow/data/bybit_meta_fetcher.py:378",
+              "quantflow/data/bybit_fetcher.py:125",
+              "quantflow/data/market_meta_fetcher.py:156",
+              "quantflow/data/market_meta_fetcher.py:338",
+              "quantflow/data/store.py:63",
+              "quantflow/data/store.py:181",
+              "quantflow/data/store.py:272"
+            ],
+            "detail": "binance_fetcher.fetch_monthly_funding (L204) returns only [timestamp, funding_rate], violating store.py:63 META_REQUIRED_COLUMNS (guaranteed DataError on save; unwired from CLI); L140 header=None crashes on newer Binance CSVs with header rows; L262 silently returns None on BadZipFile. bybit_meta_fetcher.fetch_mark_price_kline (L251,314) paginates newest-first V5 kline with cursor_start=max(ts)+1, skipping older history; L378 recomputes end=now per page. bybit_fetcher.py:125 mutates shared exchange.options['defaultType'] (concurrency race). market_meta_fetcher.py:156 risks UnboundLocalError if ccxt.okx() fails; L338 fetch_open_interest_history fetches only 1 page. store.py:181 fast-append skips dedup/sort assuming sorted unique input; L272 _query_meta cross-resolves bare symbols across exchange suffixes.",
+            "goal_baseline_clause": "Layer 1A (Complete Funding/OI/Multi-Source Wiring)",
+            "id": "DATA-05",
+            "severity": "P1",
+            "status": "[DEFECT/BUG]",
+            "symbol": "Multi-exchange fetchers (Binance/Bybit/OKX) & ParquetDataStore"
+          },
+          {
+            "anchors": [
+              "quantflow/indicators/meta_features.py:127",
+              "quantflow/indicators/meta_features.py:135",
+              "quantflow/data/pit_audit.py:117",
+              "quantflow/data/pit_audit.py:144",
+              "quantflow/data/dq_monitor.py:502",
+              "quantflow/data/dq_monitor.py:554",
+              "quantflow/data/trades_store.py:154"
+            ],
+            "detail": "_asof_merge (meta_features.py:127,135) drops the DataFrame index via reset_index(drop=True) and applies zero staleness tolerance= cap; never emits meta_max_funding_ts/meta_max_oi_ts checked by pit_audit.py:144 (pit_audit.py:117 also omits timeframe). dq_monitor.validate_funding_rate (L502) and validate_open_interest (L554) fail to reject future timestamps (negative age) or NaN/out-of-bounds rate/OI values. trades_store.py:154 aligns trades <= bar_open_ts (1-bar lag) without ensuring ohlcv is timestamp-sorted.",
+            "goal_baseline_clause": "Baseline 1 (PIT Freshness & Timestamp Hygiene)",
+            "id": "DATA-06",
+            "severity": "P1",
+            "status": "[DEFECT/BUG]",
+            "symbol": "MetaFeatureEngine._asof_merge, pit_audit, DQMonitor meta checks, trades_store CVD alignment"
+          }
+        ],
+        "ml_tech_debt_drift": [
+          {
+            "anchors": [
+              "quantflow/data/feature_store.py:52",
+              "quantflow/indicators/engine.py:217",
+              "quantflow/strategy/templates/ml_ensemble.py:315",
+              "quantflow/strategy/templates/ml_ensemble.py:329",
+              "quantflow/strategy/templates/ml_ensemble.py:344",
+              "quantflow/strategy/templates/ml_ensemble.py:357",
+              "quantflow/strategy/templates/ai_factor_strategy.py:186",
+              "quantflow/strategy/rd_agent.py:518",
+              "quantflow/strategy/elliott_wave_strategy.py:486"
+            ],
+            "detail": "Training-Serving Skew across 6 divergent implementations: MLEnsembleStrategy._extract_features hand-rolls atr_14=(high-low).rolling(14).mean() (not True Range) at L329, SMA-based rsi_14 (not Wilder EWM) at L344, and drops warm-up rows via .dropna() at L357 returning a shorter misaligned index; AIFactorStrategy._feature_matrix constructs 4 anonymous columns [0..3] with .fillna(0.0); rd_agent.materialize_factor_frame duplicates 5 hardcoded pandas formulas and silently skips other LLM expressions; FeatureStore is completely unwired from strategy execution.",
+            "goal_baseline_clause": "Baseline 1 (Single Feature Pipeline) & Layer 1B (ML Technical Debt / Data as Code)",
+            "id": "ML-01",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "6 disconnected feature pipelines (FeatureStore, IndicatorEngine, MLEnsembleStrategy._extract_features, AIFactorStrategy._feature_matrix, rd_agent.materialize_factor_frame, LiuYudongWaveStrategy._compute_macd_histogram)"
+          },
+          {
+            "anchors": [
+              "quantflow/strategy/templates/ai_factor_strategy.py:100",
+              "quantflow/strategy/templates/ai_factor_strategy.py:164",
+              "quantflow/strategy/templates/ai_factor_strategy.py:181",
+              "quantflow/strategy/templates/ai_factor_strategy.py:196"
+            ],
+            "detail": "_instantiate_model constructs a brand-new unfitted sklearn estimator (RandomForestClassifier/LogisticRegression/GradientBoostingClassifier) without loading weights. Every call to self._model.predict_proba(features) at L181 raises NotFittedError, caught at L163-166 to silently degrade to plain SMA momentum crossover.",
+            "goal_baseline_clause": "Layer 1B (ML Silent Failure Prevention) & Layer 1C (Honest AI Capability Boundaries)",
+            "id": "ML-02",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "AIFactorStrategy._load_model / _instantiate_model / _predict_up"
+          },
+          {
+            "anchors": [
+              "quantflow/strategy/ai_training.py:51",
+              "quantflow/strategy/ai_training.py:59",
+              "quantflow/strategy/ai_training.py:150",
+              "quantflow/strategy/ai_training.py:151",
+              "quantflow/strategy/ai_training.py:154",
+              "quantflow/strategy/ai_training.py:164"
+            ],
+            "detail": "Fits on X[:split] (70% train) at L151 then calls predict_proba(X) on full X at L154 — leaking 70% in-sample predictions into validation_gate (L168). Trailing NaN forward returns are coerced to 0 at L150; _signals_from_probability(threshold=0.5) at L59 never emits 0 so exits at L164 are always all-zero; single-class fallback returns np.ones regardless of class; _features_hash at L51 hashes features.shape (row count); trained model weights are discarded instead of saved.",
+            "goal_baseline_clause": "Baseline 1 & 4 (Zero Lookahead Leakage & Reproducible Model Artifacts)",
+            "id": "ML-03",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "AITrainingPipeline.run / _features_hash / _signals_from_probability"
+          },
+          {
+            "anchors": [
+              "quantflow/cli/main.py:1448",
+              "quantflow/cli/main.py:1450",
+              "quantflow/cli/main.py:1457"
+            ],
+            "detail": "Resolves resolved_ml = store.resolve_symbol(symbol) at L1448 but passes unresolved symbol to fs.compute_features at L1450; L1457 checks `if 'timestamp' in features.columns and 'close' not in features.columns:` — because 'close' IS present, non-numeric columns (symbol, timeframe, datetime, data_source) remain and crash sklearn .fit(); omits MetaFeatureEngine injection.",
+            "goal_baseline_clause": "Layer 1B (ML Infra Automation & Testability)",
+            "id": "ML-04",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "cli/main.py ai_train"
+          },
+          {
+            "anchors": [
+              "quantflow/strategy/templates/ml_ensemble.py:29",
+              "quantflow/strategy/templates/ml_ensemble.py:45",
+              "quantflow/strategy/templates/ml_ensemble.py:94",
+              "quantflow/strategy/templates/ml_ensemble.py:271",
+              "quantflow/strategy/templates/ml_ensemble.py:310",
+              "quantflow/strategy/templates/ml_ensemble.py:401",
+              "quantflow/config/strategies/ml_ensemble.yaml:12",
+              "quantflow/strategy/ai_factors.py:34",
+              "quantflow/strategy/ai_factors.py:79",
+              "quantflow/strategy/ai_factors.py:166"
+            ],
+            "detail": "compute_meta_labels writes meta.iloc[i] = 1 if ret > 0 else 0 at the EXIT bar i (L310) instead of the entry bar; _time_series_splits (L29) has no purge/embargo; _safe_sharpe (L45) hardcodes sqrt(252) despite 4h crypto timeframe in ml_ensemble.yaml:12; cv_accuracy_std is hardcoded 0.0 (L271); _retrain_interval (L94) is dead code; raw joblib.load (L401) lacks SHA-256 and feature-schema hash verification (unsafe deserialization). AIFactorEngine.meta_label (L79) similarly lacks purge/embargo and predicts on full X including train fold; compute_factor (L166) ignores its lookahead argument.",
+            "goal_baseline_clause": "Layer 0 (Security Hygiene) & Layer 1B (ML Model/Data Integrity)",
+            "id": "ML-05",
+            "severity": "P0",
+            "status": "[DEFECT/BUG]",
+            "symbol": "MLEnsembleStrategy.compute_meta_labels / _load_model & AIFactorEngine.meta_label / compute_factor"
+          },
+          {
+            "anchors": [
+              "quantflow/strategy/templates/ml_ensemble.py:94",
+              "quantflow/strategy/model_registry.py:85",
+              "quantflow/common/monitoring_sink.py:36"
+            ],
+            "detail": "Full-repository audit confirms zero statistical drift detectors (PSI, KS, Wasserstein, label-shift rate, rolling realized IC/Brier/Page-Hinkley concept drift) and zero automatic de-risking or deterministic-strategy fallback controller anywhere in quantflow/. Weakest-link Google ML Test Score is ~0.5/7.0 (Monitor pillar bottleneck).",
+            "goal_baseline_clause": "Layer 1B (Google ML Test Score >3.0 & Differentiated Drift Auto De-Risking)",
+            "id": "ML-06",
+            "severity": "P0",
+            "status": "[MISSING-GAP]",
+            "symbol": "Absence of PSI/KS/Wasserstein, Label-Shift, Concept-Drift & Auto De-Risking"
+          },
+          {
+            "anchors": [
+              "quantflow/strategy/rd_agent.py:46",
+              "quantflow/strategy/rd_agent.py:307",
+              "quantflow/strategy/rd_agent.py:399",
+              "quantflow/strategy/sentiment.py:22",
+              "quantflow/strategy/sentiment.py:125",
+              "quantflow/strategy/sentiment.py:154",
+              "quantflow/strategy/sentiment.py:253",
+              "quantflow/strategy/sentiment.py:297",
+              "quantflow/strategy/model_registry.py:160",
+              "quantflow/strategy/ai_validation_bypass.py:98",
+              "quantflow/strategy/ai_validation_bypass.py:198",
+              "quantflow/strategy/auto_loop.py:141"
+            ],
+            "detail": "RDAgentRunner shares non-reentrant data/rdagent_work (L307) and _evaluate_alpha158_factors (L399) evaluates full df violating TRAIN_FRACTION=0.7 (L46) without qlib or Trial Ledger logging. SentimentAnalyzer hardcodes FinBERT labels order ignoring id2label (L125), uses GPT-2 pad_token_id=50256 (L154), runs blocking feedparser.parse inside async def (L253), and aggregates by calendar .dt.date causing intraday lookahead (L297) (unwired; NaN _ERROR_SENTINEL at L22 is [VERIFIED-OK]). ModelRegistry.promote_to_live (L160) permanently marks models STATUS_REJECTED on mid-soak PaperReadinessError; ai_validation_bypass deterministic model_id (L198) collides on re-register (assert_ai_live_not_wired at L98 is [VERIFIED-OK]); AutoResearchLoop appends JSONL unlocked (L141).",
+            "goal_baseline_clause": "Layer 1B (ML Infra Reproducibility & Determinism)",
+            "id": "ML-07",
+            "severity": "P1",
+            "status": "[DEFECT/BUG]",
+            "symbol": "RDAgentRunner, SentimentAnalyzer, ModelRegistry, ai_validation_bypass, AutoResearchLoop"
+          },
+          {
+            "anchors": [
+              "quantflow/indicators/engine.py:126",
+              "quantflow/indicators/engine.py:217",
+              "quantflow/strategy/ai_validation_bypass.py:98",
+              "quantflow/strategy/sentiment.py:22",
+              "quantflow/common/indicator_protocol.py:23"
+            ],
+            "detail": "Solid foundations to build upon: IndicatorEngine provides 47 vectorized indicators decoupled via common/indicator_protocol.py; assert_ai_live_not_wired enforces the non-goal boundary preventing unguarded AI live wiring; SentimentAnalyzer._ERROR_SENTINEL preserves fail-closed NaN semantics on errors.",
+            "goal_baseline_clause": "Section 1 (No Unguarded AI Orders) & Layer 1B (Protocol Decoupling)",
+            "id": "ML-08",
+            "severity": "P2",
+            "status": "[VERIFIED-OK]",
+            "symbol": "IndicatorEngine, IndicatorComputer Protocol, assert_ai_live_not_wired, _ERROR_SENTINEL"
+          }
+        ]
+      },
+      "google_ml_test_score_audit": {
+        "current_scores": {
+          "data_pillar": 1.5,
+          "infra_pillar": 1.0,
+          "model_pillar": 1.5,
+          "monitor_pillar": 0.5,
+          "weakest_link_total": 0.5
+        },
+        "pillar_breakdown": {
+          "data_1_to_7": [
+            {
+              "current": 0.5,
+              "evidence": "quantflow/data/store.py:63 (meta cols only; no FeatureSpec schema)",
+              "item": "Data 1: Feature expectations captured in schema",
+              "remediation": "Introduce FeatureSpec dataclass + CanonicalFeaturePipeline schema contract validated at compute/serve boundaries.",
+              "target": 1.0
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/strategy/research/iaf_prune_cpcv.py:166 (leaky pre-split prune + key mismatch)",
+              "item": "Data 2: All features beneficial (ablation/importance)",
+              "remediation": "Move feature ablation strictly inside CPCV training folds and persist feature_importance in TrialLedger.",
+              "target": 0.5
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/strategy/templates/ml_ensemble.py:315 (recomputes full rolling DF per bar)",
+              "item": "Data 3: No feature cost too much (latency/compute budget)",
+              "remediation": "Enforce per-bar CanonicalFeaturePipeline p99 latency benchmark gate in quantflow benchmark + CI.",
+              "target": 0.5
+            },
+            {
+              "current": 0.5,
+              "evidence": "quantflow/strategy/kol_signals/chart_ocr.py:58 (SSRF/OOM); redact_secrets exists",
+              "item": "Data 4: Features do not violate privacy/security controls",
+              "remediation": "Enforce HTTPS+Discord CDN host allowlist + 10MB cap in chart_ocr and verify no secret/PII leakage in feature tables.",
+              "target": 1.0
+            },
+            {
+              "current": 0.0,
+              "evidence": "6 disconnected feature pipelines (ML-01)",
+              "item": "Data 5: New features can be added quickly via single DAG",
+              "remediation": "Single CanonicalFeaturePipeline DAG with declarative FeatureSpec registry (OHLCV + Meta + CVD + sandboxed RD-Agent expressions).",
+              "target": 1.0
+            },
+            {
+              "current": 0.5,
+              "evidence": "pyproject.toml:160 (line cov 100%, branch not enabled; ml_ensemble/ai_factor bypass IndicatorEngine)",
+              "item": "Data 6: All input feature code is tested",
+              "remediation": "Enable branch=true coverage gate + unified offline/online parity unit tests across every registered FeatureSpec.",
+              "target": 1.0
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/data/feature_store.py:75, cleaner.py:191, mtf_aligner.py:130",
+              "item": "Data 7: Data/feature invariance & PIT causality enforced",
+              "remediation": "Enforce automated causal truncation invariance test (truncate at T -> bit-identical features <= T) in pit_audit & CI.",
+              "target": 1.0
+            }
+          ],
+          "infra_1_to_7": [
+            {
+              "current": 0.0,
+              "evidence": "quantflow/strategy/ai_training.py:51 (shape hash), rd_agent.py:307 (shared dir)",
+              "item": "Infra 1: Training is reproducible (seeded + pinned data/DAG hash)",
+              "remediation": "Pin dataset content SHA-256 + pipeline_dag_hash + RNG seed + library versions in ModelArtifactManifest.",
+              "target": 1.0
+            },
+            {
+              "current": 0.5,
+              "evidence": "quantflow/cli/main.py:1457 (untested CLI train crash), ai_factor_strategy.py:100 (unfitted)",
+              "item": "Infra 2: Model specification code is unit tested",
+              "remediation": "Add end-to-end deterministic train -> serialize -> verify checksum -> reload -> identical predict_proba test.",
+              "target": 1.0
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/strategy/research/elliott_paper_replay_smoke.py:72 (0 fills pass!)",
+              "item": "Infra 3: Full ML pipeline integration tested",
+              "remediation": "Enforce non-zero fill/signal invariant and offline-vs-online prediction bit-equivalence test in CI.",
+              "target": 1.0
+            },
+            {
+              "current": 0.5,
+              "evidence": "quantflow/strategy/model_registry.py:85 (no weights/checksum/stage FSM)",
+              "item": "Infra 4: Model quality validated BEFORE serving",
+              "remediation": "Block serving load unless ModelArtifactManifest SHA-256, pipeline_dag_hash, and PromotionStage >= SHADOW pass.",
+              "target": 1.0
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/strategy/templates/ml_ensemble.py:401 (raw joblib.load), ai_factor_strategy.py:100 (unfitted)",
+              "item": "Infra 5: Single model serving path / safe artifact loading",
+              "remediation": "Unified ModelArtifactLoader verifying SHA-256 + schema hash (prefer ONNX/safetensors or HMAC-signed joblib with allowlisted classes).",
+              "target": 0.5
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/strategy/model_registry.py:160 (rejects mid-soak paper model permanently)",
+              "item": "Infra 6: Models tested via shadow/canary before live",
+              "remediation": "Enforce PromotionGateFSM Stage 2 (4-8w shadow soak) -> Stage 3 (notional-capped canary) keeping mid-soak models in STAGE_2_SHADOW.",
+              "target": 0.5
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/strategy/templates/ai_factor_strategy.py:164 (uncontrolled silent fallback)",
+              "item": "Infra 7: Fast, safe rollback to previous model or deterministic baseline",
+              "remediation": "Explicit Blue/Green + deterministic fallback via DriftMonitor/PromotionGateFSM with audited event & alert (no silent degradation).",
+              "target": 0.5
+            }
+          ],
+          "model_1_to_7": [
+            {
+              "current": 0.5,
+              "evidence": "quantflow/config/strategies/ml_ensemble.yaml:12 (YAML exists, retrain_interval dead)",
+              "item": "Model 1: Model specs reviewed and submitted (Data/Config as Code)",
+              "remediation": "Version-controlled ModelSpec + pipeline_dag_hash checked in CI; delete dead toggles.",
+              "target": 1.0
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/strategy/ai_training.py:154 (70% IS leak) & backtest.py:147 (no MtM/IS)",
+              "item": "Model 2: Offline/online proxy metrics correlated",
+              "remediation": "Eliminate IS leakage; correlate offline MtM+IS Sharpe against Shadow-Mode live realized Sharpe & IS.",
+              "target": 0.5
+            },
+            {
+              "current": 0.5,
+              "evidence": "quantflow/strategy/research/optimizer.py:73 (unseeded, no TrialLedger)",
+              "item": "Model 3: All hyperparameters tuned & logged honestly",
+              "remediation": "Mandatory seeded Optuna + SQLiteTrialLedger recording every evaluated/discarded trial.",
+              "target": 1.0
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/strategy/templates/ml_ensemble.py:94 (_retrain_interval unused)",
+              "item": "Model 4: Model staleness impact known",
+              "remediation": "Run scheduled age-decay study in WFO/Shadow and trigger alert/throttle on age > max_model_age_bars.",
+              "target": 0.5
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/strategy/research/benchmark_excess.py:80 (unwired from gate/registry)",
+              "item": "Model 5: Simpler model is NOT better (Baseline Beat)",
+              "remediation": "Wire Model5BaselineGate into validation_gate & ModelRegistry: complex ML must beat simple SMA/HODL net of compute/latency/IS.",
+              "target": 1.0
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/strategy/validation/gate.py:109 (no bull/bear/high-vol/funding-extreme slice check)",
+              "item": "Model 6: Model quality verified across important data slices (regimes)",
+              "remediation": "Add regime-sliced OOS Sharpe/DD/IS breakdown (vol quartiles, funding extremes) to validation_gate report.",
+              "target": 0.5
+            },
+            {
+              "current": 0.5,
+              "evidence": "quantflow/strategy/ai_training.py:59 (threshold=0.5 dead exits, no Brier/ECE)",
+              "item": "Model 7: Model tested for calibration / non-degenerate probabilities",
+              "remediation": "Add Brier score + Expected Calibration Error (ECE) + probability band thresholds to AITrainingPipeline.",
+              "target": 0.5
+            }
+          ],
+          "monitor_1_to_7": [
+            {
+              "current": 0.5,
+              "evidence": "quantflow/data/dq_monitor.py:502,554 (stale alert exists, misses future-ts/unit drift)",
+              "item": "Monitor 1: Dependency changes trigger notification (upstream feeds/contracts)",
+              "remediation": "Strict feed schema/unit/future-ts assertions in DQMonitor + MonitoringSink alerts.",
+              "target": 1.0
+            },
+            {
+              "current": 0.0,
+              "evidence": "Zero PSI/KS/Wasserstein anywhere in quantflow/",
+              "item": "Monitor 2: Data invariants hold in training & serving (Covariate Shift PSI/KS/Wasserstein)",
+              "remediation": "Wire DriftMonitor.evaluate_covariate_shift (PSI <0.10 / 0.10-0.20 / >=0.20 + KS + Wasserstein) on bar cadence.",
+              "target": 1.0
+            },
+            {
+              "current": 0.0,
+              "evidence": "6 disconnected feature pipelines (ML-01)",
+              "item": "Monitor 3: Training & serving features compute identical values (Skew monitor)",
+              "remediation": "Single CanonicalFeaturePipeline + periodic online-vs-offline parity spot-check (<1e-9 abs diff) via MonitoringSink.",
+              "target": 1.0
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/strategy/templates/ml_ensemble.py:94 (dead retrain_interval)",
+              "item": "Monitor 4: Models are not too stale",
+              "remediation": "Track model_age_hours gauge in MonitoringSink; warn at soft TTL, de-risk at hard TTL.",
+              "target": 0.5
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/strategy/ai_training.py:155 (silent np.ones fallback)",
+              "item": "Monitor 5: Models are numerically stable (NaN/Inf/degenerate proba)",
+              "remediation": "Fail-closed guard on NaN/Inf/constant-entropy predictions triggering DriftMonitor FallbackAction.",
+              "target": 0.5
+            },
+            {
+              "current": 0.0,
+              "evidence": "quantflow/common/monitoring_sink.py:56 (signal latency exists; no ML inference SLO/IS budget)",
+              "item": "Monitor 6: Compute/inference latency within SLO",
+              "remediation": "Emit ml_inference_seconds & is_total_bps gauges via MonitoringSink with p99 SLO alerts.",
+              "target": 0.5
+            },
+            {
+              "current": 0.0,
+              "evidence": "Zero label-shift or concept-drift monitor/fallback in quantflow/",
+              "item": "Monitor 7: Predictive quality / Concept Drift monitored & auto de-risked",
+              "remediation": "Rolling realized IC / Brier / Page-Hinkley concept-drift detector coupled to automatic throttle -> deterministic fallback (never blind retrain).",
+              "target": 1.0
+            }
+          ]
+        },
+        "scoring_method": "Breck et al. (Google ML Test Score): 28 items across 4 pillars (7 items each; 0.0=absent, 0.5=manual/partial, 1.0=automated+CI-enforced). Overall system score = min(Data, Model, Infra, Monitor). Target: weakest-link > 3.0 (each pillar >= 3.5/7.0).",
+        "target_scores_post_refactor": {
+          "data_pillar": 6.0,
+          "infra_pillar": 5.5,
+          "model_pillar": 5.0,
+          "monitor_pillar": 5.5,
+          "weakest_link_total": 5.0
+        }
+      },
+      "verification_and_100pct_coverage_test_specs": [
+        {
+          "cases": [
+            "Assert offline batch compute(df) and online incremental bar-by-bar compute(df[:t]) match within 1e-9 on every registered FeatureSpec.",
+            "Assert truncating future bars df[:T] produces bit-identical features at t<=T (zero lookahead).",
+            "Assert FeatureStore with co-resident 1h and 4h parquet rows computes strictly single-TF features and preserves both OHLCV and CVD feature groups.",
+            "Assert MetaFeatureEngine NaNs funding/OI beyond meta_staleness_ms and populates meta_max_funding_ts/meta_max_oi_ts."
+          ],
+          "covers": "SEAM-01 (Single-DAG parity, PIT truncation invariance, multi-TF FeatureStore isolation, MetaFeatureEngine staleness tolerance & meta_max_*_ts)",
+          "test_file": "tests/unit/test_canonical_feature_pipeline.py"
+        },
+        {
+          "cases": [
+            "Assert OKX live, OKX history, and Bybit history all map to consistent (oi_contracts, oi_base_ccy, oi_usd) and yield consistent oi_usd_ratio.",
+            "Assert Bybit mark-price kline fetches multi-page history backwards without truncation; Binance CSV parser handles header & headerless files and raises DataError on BadZipFile.",
+            "Assert cleaner.py MAD filter at bar t is invariant to injecting extreme spike at bar t+1 and raises on <=0 close.",
+            "Assert chart_ocr rejects file://, http://, non-Discord hosts, and >10MB streams; parser.py ignores 'consolidate'/'solution' and parses CJK/ticker symbols; aggregator.py rejects low-confidence LONG."
+          ],
+          "covers": "SEAM-02 (OpenInterestRecord 3-way unit normalization, Bybit reverse pagination, Binance header+funding cols, causal MAD cleaner, MTF minor non-shift, KOL SSRF/parser/aggregator)",
+          "test_file": "tests/unit/test_multi_source_and_kol_contracts.py"
+        },
+        {
+          "cases": [
+            "Assert ModelArtifactLoader rejects tampered SHA-256, mismatched pipeline_dag_hash, or expired max_age_hours fail-closed.",
+            "Assert synthetic covariate shift drives PSI<0.10 (ACTIVE) -> 0.15 (THROTTLE_50) -> 0.25 (DETERMINISTIC_FALLBACK); concept drift (inverted label outcomes) triggers Page-Hinkley -> DETERMINISTIC_FALLBACK without invoking fit().",
+            "Assert AITrainingPipeline passes only purged OOS slice to validation_gate, emits non-zero exits, and persists signed weights loaded cleanly by AIFactorStrategy.",
+            "Assert MLEnsembleStrategy.compute_meta_labels marks label at entry index (not exit index) for both profitable and losing trades."
+          ],
+          "covers": "SEAM-03 (ModelArtifactManifest checksum/DAG hash, PSI/KS/Wasserstein/Label/Concept drift tiers, FallbackAction FSM, AITrainingPipeline OOS-only gate, MLEnsemble entry-bar meta-label)",
+          "test_file": "tests/unit/test_drift_monitor_and_artifacts.py"
+        },
+        {
+          "cases": [
+            "Assert FundingRateStrategy live on_bar and backtest generate_signals emit identical entries/exits/directions on identical bar+meta feed; benign symbol poll never clears breached symbol's funding risk pause.",
+            "Assert run_elliott_paper_replay_smoke yields n_fills > 0 on synthetic wave data and Rule-4 accepts valid non-overlapping bullish W4 (W4 low > W1 high).",
+            "Assert BacktestEngine computes continuous MtM equity, respects SHORT direction=-1, and classifies 4-component IS into GOOD_LT_25 / TUNE_EXEC_25_50 / HALT_RD_GT_50.",
+            "Assert AST scan of quantflow/strategy/ finds zero imports from quantflow.{signal,execution,reconciliation,monitoring} and zero imports from scripts.* across all of quantflow/."
+          ],
+          "covers": "SEAM-04 (FundingRateStrategy [-n:] & per-symbol risk pause, Elliott non-zero fills & Rule-4, BacktestEngine MtM + 4-component IS, AST 6-layer & wheel-import check)",
+          "test_file": "tests/unit/test_parity_is_and_layer_arch.py"
+        },
+        {
+          "cases": [
+            "Assert SQLiteTrialLedger counts completed+pruned+failed trials, detects row tampering via verify_chain()==False, and feeds exact (N_trials, sr_var) into DSR.",
+            "Assert DSR matches reference Bailey & Lopez de Prado formula across N=1, N=10, N=1000 and non-normal skew/excess-kurtosis; MinTRL rejects short tracks.",
+            "Assert multi-strategy CSCV PBO outputs PBO in [0,1] (high PBO on overfit noise matrix, low PBO on true signal); WFO applies best_params OOS and returns NO-GO when is_mean<=0.",
+            "Assert PromotionGateFSM enforces Stage 0 (DSR+PBO+MinTRL+Model-5) -> Stage 1 (ML Test Score >3.0) -> Stage 2 (mid-soak PaperReadinessError preserves STAGE_2_SHADOW) -> Stage 3 (requires explicit human_approver)."
+          ],
+          "covers": "SEAM-05 (SQLiteTrialLedger hash chain, DSR/MinTRL/CSCV-PBO/WFO mathematical correctness, Model-5 baseline beat, PromotionGateFSM)",
+          "test_file": "tests/unit/test_trial_ledger_stat_gates_fsm.py"
+        }
+      ],
+      "verification_commands": [
+        "ruff check . && ruff format --check .",
+        "mypy quantflow/",
+        "pytest tests/unit/test_canonical_feature_pipeline.py tests/unit/test_multi_source_and_kol_contracts.py tests/unit/test_drift_monitor_and_artifacts.py tests/unit/test_parity_is_and_layer_arch.py tests/unit/test_trial_ledger_stat_gates_fsm.py -v",
+        "pytest tests/ --cov=quantflow --cov-branch --cov-fail-under=100"
+      ]
+    },
+    "summary": "Evidence-grounded L1-L5 crypto/ML audit and conflict-free P0/P1/P2 refactoring blueprint unifying 6 feature pipelines into a Single-DAG CanonicalFeaturePipeline, raising Google ML Test Score weakest-link from 0.5 to >3.0, adding PSI/KS/Wasserstein + Concept-Drift auto de-risking/fallback, fixing multi-source funding/OI/Elliott/KOL/parity bugs, sealing an honest SQLite Trial Ledger + DSR/MinTRL/CSCV-PBO + 4-component IS + Model-5 baseline beat + 4-stage Promotion Gate while preserving strict 100% line+branch coverage and 6-layer unidirectional imports.",
+    "type": "object"
+  },
+  "evidence": [
+    "quantflow/data/feature_store.py:52",
+    "quantflow/data/feature_store.py:75",
+    "quantflow/data/feature_store.py:111",
+    "quantflow/data/feature_store.py:153",
+    "quantflow/indicators/engine.py:126",
+    "quantflow/indicators/engine.py:217",
+    "quantflow/indicators/meta_features.py:88",
+    "quantflow/indicators/meta_features.py:127",
+    "quantflow/indicators/meta_features.py:135",
+    "quantflow/indicators/elliott_wave.py:56",
+    "quantflow/indicators/elliott_wave.py:194",
+    "quantflow/indicators/elliott_wave.py:258",
+    "quantflow/strategy/templates/ml_ensemble.py:29",
+    "quantflow/strategy/templates/ml_ensemble.py:45",
+    "quantflow/strategy/templates/ml_ensemble.py:94",
+    "quantflow/strategy/templates/ml_ensemble.py:271",
+    "quantflow/strategy/templates/ml_ensemble.py:310",
+    "quantflow/strategy/templates/ml_ensemble.py:315",
+    "quantflow/strategy/templates/ml_ensemble.py:329",
+    "quantflow/strategy/templates/ml_ensemble.py:344",
+    "quantflow/strategy/templates/ml_ensemble.py:357",
+    "quantflow/strategy/templates/ml_ensemble.py:401",
+    "quantflow/strategy/templates/ai_factor_strategy.py:100",
+    "quantflow/strategy/templates/ai_factor_strategy.py:164",
+    "quantflow/strategy/templates/ai_factor_strategy.py:181",
+    "quantflow/strategy/templates/ai_factor_strategy.py:186",
+    "quantflow/strategy/templates/ai_factor_strategy.py:196",
+    "quantflow/strategy/ai_training.py:51",
+    "quantflow/strategy/ai_training.py:59",
+    "quantflow/strategy/ai_training.py:150",
+    "quantflow/strategy/ai_training.py:151",
+    "quantflow/strategy/ai_training.py:154",
+    "quantflow/strategy/ai_training.py:164",
+    "quantflow/strategy/ai_factors.py:34",
+    "quantflow/strategy/ai_factors.py:79",
+    "quantflow/strategy/ai_factors.py:166",
+    "quantflow/strategy/rd_agent.py:46",
+    "quantflow/strategy/rd_agent.py:307",
+    "quantflow/strategy/rd_agent.py:399",
+    "quantflow/strategy/rd_agent.py:518",
+    "quantflow/strategy/sentiment.py:22",
+    "quantflow/strategy/sentiment.py:125",
+    "quantflow/strategy/sentiment.py:154",
+    "quantflow/strategy/sentiment.py:253",
+    "quantflow/strategy/sentiment.py:297",
+    "quantflow/strategy/model_registry.py:85",
+    "quantflow/strategy/model_registry.py:160",
+    "quantflow/strategy/ai_validation_bypass.py:98",
+    "quantflow/strategy/ai_validation_bypass.py:198",
+    "quantflow/strategy/auto_loop.py:141",
+    "quantflow/cli/main.py:1448",
+    "quantflow/cli/main.py:1450",
+    "quantflow/cli/main.py:1457",
+    "quantflow/cli/main.py:1686",
+    "quantflow/cli/main.py:1717",
+    "quantflow/cli/main.py:1753",
+    "quantflow/cli/main.py:1813",
+    "quantflow/data/store.py:63",
+    "quantflow/data/store.py:181",
+    "quantflow/data/store.py:196",
+    "quantflow/data/store.py:272",
+    "quantflow/data/market_meta_fetcher.py:156",
+    "quantflow/data/market_meta_fetcher.py:331",
+    "quantflow/data/market_meta_fetcher.py:338",
+    "quantflow/data/market_meta_fetcher.py:391",
+    "quantflow/data/bybit_meta_fetcher.py:251",
+    "quantflow/data/bybit_meta_fetcher.py:314",
+    "quantflow/data/bybit_meta_fetcher.py:378",
+    "quantflow/data/bybit_meta_fetcher.py:398",
+    "quantflow/data/bybit_fetcher.py:125",
+    "quantflow/data/binance_fetcher.py:140",
+    "quantflow/data/binance_fetcher.py:204",
+    "quantflow/data/binance_fetcher.py:262",
+    "quantflow/data/cleaner.py:67",
+    "quantflow/data/cleaner.py:71",
+    "quantflow/data/cleaner.py:191",
+    "quantflow/data/mtf_aligner.py:20",
+    "quantflow/data/mtf_aligner.py:130",
+    "quantflow/data/mtf_aligner.py:153",
+    "quantflow/data/mtf_aligner.py:213",
+    "quantflow/data/pit_audit.py:117",
+    "quantflow/data/pit_audit.py:144",
+    "quantflow/data/dq_monitor.py:502",
+    "quantflow/data/dq_monitor.py:554",
+    "quantflow/data/trades_store.py:154",
+    "quantflow/data/trades_store.py:185",
+    "quantflow/strategy/kol_signals/chart_ocr.py:35",
+    "quantflow/strategy/kol_signals/chart_ocr.py:58",
+    "quantflow/strategy/kol_signals/parser.py:35",
+    "quantflow/strategy/kol_signals/parser.py:68",
+    "quantflow/strategy/kol_signals/aggregator.py:75",
+    "quantflow/strategy/kol_signals/reference_weight.py:299",
+    "quantflow/strategy/kol_signals/store.py:22",
+    "quantflow/strategy/templates/funding_rate.py:48",
+    "quantflow/strategy/templates/funding_rate.py:116",
+    "quantflow/strategy/templates/funding_rate.py:128",
+    "quantflow/strategy/templates/funding_rate.py:193",
+    "quantflow/strategy/templates/funding_rate.py:240",
+    "quantflow/strategy/templates/funding_rate.py:247",
+    "quantflow/strategy/templates/elliott_wave.py:27",
+    "quantflow/strategy/templates/elliott_wave.py:43",
+    "quantflow/strategy/templates/elliott_wave.py:60",
+    "quantflow/strategy/templates/elliott_wave.py:131",
+    "quantflow/strategy/elliott_wave_strategy.py:28",
+    "quantflow/strategy/elliott_wave_strategy.py:148",
+    "quantflow/strategy/elliott_wave_strategy.py:175",
+    "quantflow/strategy/elliott_wave_strategy.py:486",
+    "quantflow/strategy/engine.py:33",
+    "quantflow/strategy/engine.py:195",
+    "quantflow/strategy/engine.py:1123",
+    "quantflow/strategy/engine.py:1363",
+    "quantflow/strategy/engine.py:1405",
+    "quantflow/strategy/engine.py:1431",
+    "quantflow/strategy/engine.py:1461",
+    "quantflow/strategy/research/backtest.py:66",
+    "quantflow/strategy/research/backtest.py:96",
+    "quantflow/strategy/research/backtest.py:144",
+    "quantflow/strategy/research/backtest.py:147",
+    "quantflow/strategy/research/paper_replay.py:36",
+    "quantflow/strategy/research/paper_replay.py:178",
+    "quantflow/strategy/research/paper_replay.py:407",
+    "quantflow/strategy/research/paper_replay.py:496",
+    "quantflow/strategy/research/multi_symbol_dual_path.py:47",
+    "quantflow/strategy/research/elliott_paper_replay_smoke.py:72",
+    "quantflow/strategy/research/elliott_paper_replay_contract.py:130",
+    "quantflow/strategy/research/elliott_cost_grid_contract.py:163",
+    "quantflow/strategy/research/n_trials_budget.py:13",
+    "quantflow/strategy/research/optimizer.py:73",
+    "quantflow/strategy/research/iaf_prune_cpcv.py:166",
+    "quantflow/strategy/research/benchmark_excess.py:80",
+    "quantflow/strategy/validation/dsr.py:24",
+    "quantflow/strategy/validation/dsr.py:45",
+    "quantflow/strategy/validation/dsr.py:49",
+    "quantflow/strategy/validation/dsr.py:91",
+    "quantflow/strategy/validation/barriers.py:18",
+    "quantflow/strategy/validation/barriers.py:68",
+    "quantflow/strategy/validation/barriers.py:86",
+    "quantflow/strategy/validation/gate.py:98",
+    "quantflow/strategy/validation/gate.py:109",
+    "quantflow/strategy/validation/cpcv.py:122",
+    "quantflow/strategy/validation/cpcv.py:335",
+    "quantflow/strategy/validation/pbo.py:106",
+    "quantflow/strategy/validation/wfo.py:136",
+    "quantflow/strategy/validation/wfo.py:254",
+    "quantflow/strategy/validation/wfo.py:437",
+    "quantflow/strategy/validation/wfo.py:475",
+    "quantflow/common/monitoring_sink.py:36",
+    "quantflow/common/indicator_protocol.py:23",
+    "quantflow/config/strategies/ml_ensemble.yaml:12",
+    "pyproject.toml:90",
+    "pyproject.toml:160"
+  ],
+  "iteration": 3,
+  "path": [
+    "ml_tech_debt_drift",
+    "data_pit_contracts",
+    "backtest_live_parity",
+    "anti_overfit_stat_gates"
+  ],
+  "score": 0.95,
+  "self_score": 0.89,
+  "updated_at": 1798188716.4351451
+}

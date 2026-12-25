@@ -15,6 +15,7 @@ No network / no real IO — every external seam is mocked.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -91,17 +92,54 @@ async def test_sink_send_alert_without_and_with_manager() -> None:
     sink = sink_mod.DefaultMonitoringSink()
     assert await sink.send_alert("hello") == {}  # 185-186
 
+    class _FakeDedup:
+        def __init__(self) -> None:
+            self.suppressed_count = 0
+
     class _FakeAlertMgr:
-        async def send(
-            self, message: str, level: Any, extra: dict[str, Any] | None
+        def __init__(self) -> None:
+            self.deduplicator = _FakeDedup()
+            self.calls = 0
+
+        async def send_routed(
+            self,
+            message: str,
+            *,
+            category: Any,
+            priority: Any,
+            symbol: str = "",
+            level: Any = None,
+            extra: dict[str, Any] | None = None,
         ) -> dict[str, bool]:
+            self.calls += 1
+            if message == "dup":
+                self.deduplicator.suppressed_count += 1
+                return {}
+            if message == "partial_fail":
+                return {"telegram": False}
             return {"telegram": True}
 
     sink._alert_mgr = _FakeAlertMgr()  # type: ignore[assignment]
-    result = await sink.send_alert("hello", level="info", extra={"a": 1})  # 187-191
+    result = await sink.send_alert("hello", level="info", extra={"a": 1})
     assert result == {"telegram": True}
-    # unknown level falls back to WARNING via _LEVEL_MAP default
-    assert await sink.send_alert("hi", level="bogus") == {"telegram": True}
+    # explicit valid & invalid category/priority strings
+    assert await sink.send_alert(
+        "hi",
+        level="bogus",
+        extra={
+            "category": "reconciliation_drift",
+            "priority": "p0_emergency",
+            "symbol": "BTC/USDT",
+        },
+    ) == {"telegram": True}
+    assert await sink.send_alert(
+        "bad-meta",
+        level="warning",
+        extra={"category": "not_a_category", "priority": "not_a_priority"},
+    ) == {"telegram": True}
+    # suppressed path + failed delivery path
+    assert await sink.send_alert("dup", level="warning") == {}
+    assert await sink.send_alert("partial_fail", level="critical") == {"telegram": False}
 
 
 def test_sink_factory() -> None:
@@ -168,24 +206,24 @@ def _panel_payload() -> dict[str, Any]:
     }
 
 
-def test_load_panel_relative_path_resolves_to_repo_root(tmp_path: pytest.TempPathFactory) -> None:
+def test_load_panel_relative_path_resolves_to_repo_root(tmp_path: Path) -> None:
     # Relative path is resolved against REPO_ROOT (141) and fails is_file (no write).
     assert load_research_go_panel("no/such/panel.json") is None
 
 
-def test_load_panel_non_dict_payload(tmp_path: pytest.TempPathFactory) -> None:
+def test_load_panel_non_dict_payload(tmp_path: Path) -> None:
     p = tmp_path / "panel.json"
     p.write_text(json.dumps([1, 2, 3]), encoding="utf-8")
     assert load_research_go_panel(p) is None  # 158-161
 
 
-def test_load_panel_missing_decision_primary_mode(tmp_path: pytest.TempPathFactory) -> None:
+def test_load_panel_missing_decision_primary_mode(tmp_path: Path) -> None:
     p = tmp_path / "panel.json"
     p.write_text(json.dumps({"baseline0_gate": {"metrics": {}}}), encoding="utf-8")
     assert load_research_go_panel(p) is None  # 174-178
 
 
-def test_load_panel_path_semantics_keys_missing(tmp_path: pytest.TempPathFactory) -> None:
+def test_load_panel_path_semantics_keys_missing(tmp_path: Path) -> None:
     payload = _panel_payload()
     payload["path_semantics"] = {"other_key": 1}  # none of the tracked keys → 196->195
     p = tmp_path / "panel.json"
@@ -354,7 +392,9 @@ def test_sink_empty_yaml_token_falls_back_to_env(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "env-token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "env-chat")
     channel = SimpleNamespace(token="", chat_id="")
-    config = SimpleNamespace(monitoring=SimpleNamespace(prometheus_port=9999, alert_channels=[channel]))
+    config = SimpleNamespace(
+        monitoring=SimpleNamespace(prometheus_port=9999, alert_channels=[channel])
+    )
 
     sink = sink_mod.DefaultMonitoringSink()
     sink.start(config)

@@ -15,7 +15,7 @@ from quantflow.strategy.templates.volatility_breakout import VolatilityBreakoutS
 
 def _make_ohlcv(n: int = 200, seed: int = 42) -> pd.DataFrame:
     np.random.seed(seed)
-    close = 100 + np.random.randn(n).cumsum()
+    close = 100 + np.cumsum(np.random.randn(n))
     close = np.maximum(close, 1)
     return pd.DataFrame(
         {

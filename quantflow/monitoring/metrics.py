@@ -221,8 +221,107 @@ SIGNAL_PROCESSING_LATENCY = Histogram(
     buckets=[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0],
 )
 
+# Data Quality (W1-PR2: migrated from L1 dq_monitor.py into L6 monitoring)
+DQ_VIOLATIONS = Counter(
+    "quantflow_dq_violations_total",
+    "Count of data quality violations by type",
+    ["violation_type", "symbol"],
+)
 
-def start_metrics_server(port: int = 9090) -> None:
+DQ_DATA_STALENESS = Gauge(
+    "quantflow_dq_data_staleness_seconds",
+    "Seconds since last valid bar update",
+    ["symbol"],
+)
+
+DQ_QUALITY_SCORE = Histogram(
+    "quantflow_dq_quality_score",
+    "Data quality score distribution",
+    ["symbol"],
+    buckets=[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
+)
+
+# Operational Integrity, Kill Switch State, Alerts & Degradation (W1-PR5: 1:1 PromQL parity)
+RECONCILIATION_DRIFT_BPS = Gauge(
+    "quantflow_reconciliation_drift_bps",
+    "Maximum position drift in basis points detected during reconciliation",
+)
+
+RECONCILIATION_ORPHAN_ORDERS = Counter(
+    "quantflow_reconciliation_orphan_orders_total",
+    "Orphan orders detected on exchange during reconciliation",
+    ["symbol"],
+)
+
+RECONCILIATION_LAST_RUN_TIMESTAMP = Gauge(
+    "quantflow_reconciliation_last_run_timestamp_seconds",
+    "Unix timestamp (seconds) of the last reconciliation run",
+)
+
+RECONCILIATION_LAST_RUN_OK = Gauge(
+    "quantflow_reconciliation_last_run_ok",
+    "Last reconciliation run outcome (1=clean/ok, 0=drift or error)",
+)
+
+KILL_SWITCH_ACTIVE = Gauge(
+    "quantflow_kill_switch_active",
+    "Current kill switch state (1=active, 0=idle)",
+)
+
+ALERTS_SENT = Counter(
+    "quantflow_alerts_sent_total",
+    "Total alerts delivered by channel and category",
+    ["channel", "category"],
+)
+
+ALERTS_SUPPRESSED = Counter(
+    "quantflow_alerts_suppressed_total",
+    "Total duplicate alerts suppressed by deduplicator",
+    ["category"],
+)
+
+DEGRADATION_TIER = Gauge(
+    "quantflow_degradation_tier",
+    "Active 4-tier degradation level (0=normal, 1=shed_aux, 2=cancel_only, 3=hard_stop)",
+)
+
+IMPLEMENTATION_SHORTFALL_BPS = Gauge(
+    "quantflow_implementation_shortfall_bps",
+    "Perold 4-component Implementation Shortfall in basis points",
+    ["symbol", "component"],
+)
+
+ML_COVARIATE_PSI = Gauge(
+    "quantflow_ml_covariate_psi",
+    "Maximum covariate Population Stability Index (PSI) by model",
+    ["model_id"],
+)
+
+ML_CONCEPT_BRIER_DELTA = Gauge(
+    "quantflow_ml_concept_brier_delta",
+    "Concept drift Brier score delta over training baseline by model",
+    ["model_id"],
+)
+
+ML_DRIFT_ACTIONS = Counter(
+    "quantflow_ml_drift_actions_total",
+    "Differentiated ML drift mitigation actions triggered by model",
+    ["model_id", "severity", "action"],
+)
+
+HUMAN_OVERRIDE_RATE = Gauge(
+    "quantflow_human_override_rate",
+    "Rolling human override rate (0..1) over the operator governance window",
+)
+
+HUMAN_OVERRIDES_TOTAL = Counter(
+    "quantflow_human_overrides_total",
+    "Human override governance decisions recorded by decision and state",
+    ["decision", "governance_state"],
+)
+
+
+def start_metrics_server(port: int = 8000) -> None:
     """Start Prometheus metrics HTTP server (idempotent per port).
 
     A repeated call on a port that already started is a no-op rather than
@@ -420,3 +519,74 @@ def update_session_health(
     SESSION_BARS_PROCESSED.labels(mode=m, strategy_id=sid).set(float(bars_processed))
     SESSION_LAST_BAR_AGE_SECONDS.labels(mode=m, strategy_id=sid).set(float(last_bar_age_seconds))
     SESSION_OPEN_ORDERS.labels(mode=m, strategy_id=sid).set(float(open_orders))
+
+
+def update_reconciliation_metrics(
+    *,
+    drift_bps: float,
+    orphan_symbols: list[str],
+    timestamp_seconds: float,
+    ok: bool,
+) -> None:
+    """Update canonical L6 reconciliation gauges and orphan counters (W1-PR5)."""
+    RECONCILIATION_DRIFT_BPS.set(float(drift_bps))
+    RECONCILIATION_LAST_RUN_TIMESTAMP.set(float(timestamp_seconds))
+    RECONCILIATION_LAST_RUN_OK.set(1.0 if ok else 0.0)
+    for sym in orphan_symbols:
+        RECONCILIATION_ORPHAN_ORDERS.labels(symbol=str(sym)).inc()
+
+
+def update_implementation_shortfall_metrics(
+    *,
+    symbol: str,
+    total_is_bps: float,
+    explicit_bps: float,
+    delay_bps: float,
+    impact_bps: float,
+    opportunity_bps: float,
+) -> None:
+    """Update Perold 4-component Implementation Shortfall gauges in bps (W2-PR1)."""
+    sym = str(symbol or "PORTFOLIO")
+    IMPLEMENTATION_SHORTFALL_BPS.labels(symbol=sym, component="total").set(float(total_is_bps))
+    IMPLEMENTATION_SHORTFALL_BPS.labels(symbol=sym, component="explicit").set(float(explicit_bps))
+    IMPLEMENTATION_SHORTFALL_BPS.labels(symbol=sym, component="delay").set(float(delay_bps))
+    IMPLEMENTATION_SHORTFALL_BPS.labels(symbol=sym, component="impact").set(float(impact_bps))
+    IMPLEMENTATION_SHORTFALL_BPS.labels(symbol=sym, component="opportunity").set(
+        float(opportunity_bps)
+    )
+
+
+def update_drift_metrics(
+    *,
+    model_id: str,
+    max_psi: float,
+    severity: str,
+    action: str,
+    concept_brier_delta: float = 0.0,
+) -> None:
+    """Update ML drift gauges and action counters (W3-PR1)."""
+    mid = str(model_id or "unknown")
+    if math.isfinite(max_psi):
+        ML_COVARIATE_PSI.labels(model_id=mid).set(float(max_psi))
+    if math.isfinite(concept_brier_delta):
+        ML_CONCEPT_BRIER_DELTA.labels(model_id=mid).set(float(concept_brier_delta))
+    ML_DRIFT_ACTIONS.labels(
+        model_id=mid,
+        severity=str(severity or "ok"),
+        action=str(action or "active"),
+    ).inc()
+
+
+def update_override_metrics(
+    *,
+    decision: str,
+    override_rate: float,
+    governance_state: str,
+) -> None:
+    """Update rolling human override governance rate gauge and decision counter (W3-PR5)."""
+    if math.isfinite(override_rate):
+        HUMAN_OVERRIDE_RATE.set(float(override_rate))
+    HUMAN_OVERRIDES_TOTAL.labels(
+        decision=str(decision or "unknown"),
+        governance_state=str(governance_state or "NORMAL"),
+    ).inc()

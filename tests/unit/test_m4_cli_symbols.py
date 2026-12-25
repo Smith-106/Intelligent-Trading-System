@@ -38,6 +38,7 @@ def _make_fake_session() -> tuple[type, dict[str, dict[str, Any]]]:
             self,
             config: Any,
             strategies: Any,
+            initial_capital: float = 100000.0,
             monitoring_sink: Any = None,
         ) -> None:
             self._running = True
@@ -79,7 +80,7 @@ class TestCLISymbols:
     def test_multi_symbols_passed_to_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """--symbols "BTC/USDT,ETH/USDT" → start.symbols and loop.symbols are the 2-entry list."""
         fake_cls, captures = _make_fake_session()
-        monkeypatch.setattr("quantflow.strategy.engine.TradingSession", fake_cls)
+        monkeypatch.setattr("quantflow.trading.session.TradingSession", fake_cls)
         result = runner.invoke(
             app,
             ["run", "--mode", "paper", "--symbols", "BTC/USDT,ETH/USDT"],
@@ -92,7 +93,7 @@ class TestCLISymbols:
     def test_empty_symbols_falls_back_to_symbol(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Empty --symbols + --symbol "BTC/USDT" → symbol_list == ["BTC/USDT"]."""
         fake_cls, captures = _make_fake_session()
-        monkeypatch.setattr("quantflow.strategy.engine.TradingSession", fake_cls)
+        monkeypatch.setattr("quantflow.trading.session.TradingSession", fake_cls)
         result = runner.invoke(
             app,
             ["run", "--mode", "paper", "--symbol", "BTC/USDT"],
@@ -104,7 +105,7 @@ class TestCLISymbols:
     def test_symbols_strips_whitespace(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """--symbols with surrounding spaces → stripped entries."""
         fake_cls, captures = _make_fake_session()
-        monkeypatch.setattr("quantflow.strategy.engine.TradingSession", fake_cls)
+        monkeypatch.setattr("quantflow.trading.session.TradingSession", fake_cls)
         result = runner.invoke(
             app,
             ["run", "--mode", "paper", "--symbols", "BTC/USDT, ETH/USDT , SOL/USDT"],
@@ -116,7 +117,7 @@ class TestCLISymbols:
     def test_single_symbol_via_symbols(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Single --symbols "BTC/USDT" → ["BTC/USDT"]."""
         fake_cls, captures = _make_fake_session()
-        monkeypatch.setattr("quantflow.strategy.engine.TradingSession", fake_cls)
+        monkeypatch.setattr("quantflow.trading.session.TradingSession", fake_cls)
         result = runner.invoke(
             app,
             ["run", "--mode", "paper", "--symbols", "BTC/USDT"],

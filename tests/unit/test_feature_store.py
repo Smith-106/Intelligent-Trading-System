@@ -39,10 +39,10 @@ class TestIndicatorEngineAPI:
         dates = pd.date_range("2024-01-01", periods=100, freq="D")
         df = pd.DataFrame(
             {
-                "open": np.random.randn(100).cumsum() + 100,
-                "high": np.random.randn(100).cumsum() + 101,
-                "low": np.random.randn(100).cumsum() + 99,
-                "close": np.random.randn(100).cumsum() + 100,
+                "open": np.cumsum(np.random.randn(100)) + 100,
+                "high": np.cumsum(np.random.randn(100)) + 101,
+                "low": np.cumsum(np.random.randn(100)) + 99,
+                "close": np.cumsum(np.random.randn(100)) + 100,
                 "volume": np.random.randint(100, 10000, 100),
             },
             index=dates,
@@ -56,10 +56,10 @@ class TestIndicatorEngineAPI:
         dates = pd.date_range("2024-01-01", periods=100, freq="D")
         df = pd.DataFrame(
             {
-                "open": np.random.randn(100).cumsum() + 100,
-                "high": np.random.randn(100).cumsum() + 101,
-                "low": np.random.randn(100).cumsum() + 99,
-                "close": np.random.randn(100).cumsum() + 100,
+                "open": np.cumsum(np.random.randn(100)) + 100,
+                "high": np.cumsum(np.random.randn(100)) + 101,
+                "low": np.cumsum(np.random.randn(100)) + 99,
+                "close": np.cumsum(np.random.randn(100)) + 100,
                 "volume": np.random.randint(100, 10000, 100),
             },
             index=dates,
@@ -85,10 +85,10 @@ class TestFeatureStore:
         df = pd.DataFrame(
             {
                 "timestamp": [int(d.timestamp() * 1000) for d in dates],
-                "open": np.random.randn(200).cumsum() + 50000,
-                "high": np.random.randn(200).cumsum() + 50100,
-                "low": np.random.randn(200).cumsum() + 49900,
-                "close": np.random.randn(200).cumsum() + 50000,
+                "open": np.cumsum(np.random.randn(200)) + 50000,
+                "high": np.cumsum(np.random.randn(200)) + 50100,
+                "low": np.cumsum(np.random.randn(200)) + 49900,
+                "close": np.cumsum(np.random.randn(200)) + 50000,
                 "volume": np.random.randint(100, 10000, 200),
             }
         )

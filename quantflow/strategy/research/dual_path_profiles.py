@@ -6,7 +6,7 @@ Research-only. Does not change live/paper strategy defaults or freeze contracts.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import yaml
 
@@ -83,7 +83,7 @@ def path_b_profile(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
 def assert_aligned_with_primary(path_a: dict[str, Any] | None = None) -> None:
     """Ensure Path A numeric keys match PRIMARY primary_w30."""
     a = path_a if path_a is not None else path_a_profile()
-    checks = {
+    checks: dict[str, Any] = {
         "overlay_weight": float(PRIMARY["overlay_weight"]),
         "fast": int(PRIMARY["fast"]),
         "slow": int(PRIMARY["slow"]),
@@ -94,7 +94,7 @@ def assert_aligned_with_primary(path_a: dict[str, Any] | None = None) -> None:
     for k, expected in checks.items():
         got = a.get(k)
         if k in ("overlay_weight", "fee", "slip"):
-            if abs(float(got) - float(expected)) > 1e-12:
+            if abs(float(cast(Any, got)) - float(expected)) > 1e-12:
                 raise AssertionError(f"path_a.{k}={got!r} != PRIMARY {expected!r}")
         else:
             if got != expected and str(got) != str(expected):

@@ -101,7 +101,7 @@ class TestB5ContractArtifacts:
         assert "use_rate_ema" not in b4  # B4 never set ablation knobs
 
     def test_runner_refuses_baseline3_4_paths(self) -> None:
-        import scripts.run_baseline5_ablation_oos as b5
+        import scripts.research.run_baseline5_ablation_oos as b5
 
         with pytest.raises(SystemExit):
             b5._assert_path(Path("data/paper_replay/baseline3/x"))

@@ -8,7 +8,7 @@ from typing import Any
 
 import pandas as pd
 
-from quantflow.common.models import Bar, Direction, Signal
+from quantflow.common.models import Bar, Direction, FactorAttribution, Signal
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,12 @@ class StrategyContext:
         strength: float = 1.0,
         price: float = 0.0,
         strategy_id: str = "",
+        *,
+        correlation_id: str = "",
+        confidence_interval: tuple[float, float] | None = None,
+        top_attributions: tuple[FactorAttribution, ...] = (),
+        model_version: str = "",
+        ai_lane: str | None = None,
     ) -> None:
         """Queue a signal for processing."""
         self._signals.append(
@@ -41,6 +47,11 @@ class StrategyContext:
                 strength=max(0.0, min(strength, 1.0)),
                 price=price,
                 strategy_id=strategy_id,
+                correlation_id=correlation_id,
+                confidence_interval=confidence_interval,
+                top_attributions=top_attributions,
+                model_version=model_version,
+                ai_lane=ai_lane,
             )
         )
 

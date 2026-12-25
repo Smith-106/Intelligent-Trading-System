@@ -22,8 +22,10 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+from filelock import FileLock
 
 from quantflow.common.config import AutoLoopConfigModel
+from quantflow.common.trial_ledger import TrialLedger, TrialStatus
 
 logger = logging.getLogger(__name__)
 
@@ -70,10 +72,17 @@ class AutoResearchLoop:
         registry: Any,
         config: AutoLoopConfigModel | None = None,
         training_pipeline: Any | None = None,
+        *,
+        trial_ledger: TrialLedger | None = None,
+        strategy_id: str = "auto_loop",
+        symbol: str = "UNKNOWN",
     ) -> None:
         self._registry = registry
         self._config = config or AutoLoopConfigModel()
         self._pipeline = training_pipeline
+        self._trial_ledger = trial_ledger
+        self._strategy_id = strategy_id
+        self._symbol = symbol
 
     def run_once(
         self,
@@ -126,6 +135,21 @@ class AutoResearchLoop:
             decided_at=self._now(),
         )
         self._append_log(decision)
+        if self._trial_ledger is not None:
+            self._trial_ledger.record_trial(
+                strategy_id=self._strategy_id,
+                symbol=self._symbol,
+                source="auto_loop",
+                status=TrialStatus.COMPLETED if is_go else TrialStatus.PRUNED,
+                params={
+                    "model_id": report.model_id,
+                    "model_cls": report.model_cls,
+                    "features_hash": report.features_hash,
+                },
+                sharpe_ratio=None,
+                objective_value=1.0 if is_go else 0.0,
+                metadata={"decision": decision.decision, "reason": decision.reason},
+            )
         logger.info(
             "auto_loop: model=%s decision=%s (%s)",
             report.model_id,
@@ -135,10 +159,11 @@ class AutoResearchLoop:
         return decision
 
     def _append_log(self, decision: AutoLoopDecision) -> None:
-        """Append one decision record to the JSONL log (append-only, atomic-ish)."""
+        """Append one decision record to the JSONL log under a cross-process FileLock."""
         path = Path(self._config.log_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as f:
+        lock = FileLock(f"{path}.lock", timeout=30.0)
+        with lock, path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(decision.to_dict(), ensure_ascii=False) + "\n")
 
     @staticmethod

@@ -11,7 +11,7 @@ from quantflow.common.config import AppConfig
 from quantflow.common.models import Bar
 from quantflow.signal.optimizer import MeanVarianceOptimizer, RiskParityOptimizer
 from quantflow.strategy.base import StrategyBase, StrategyContext
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 
 
 class _NoopStrategy(StrategyBase):

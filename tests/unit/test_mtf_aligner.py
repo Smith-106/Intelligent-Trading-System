@@ -71,7 +71,7 @@ def test_fetch_timeframe_returns_none_without_fetcher() -> None:
 
 def test_fetch_timeframe_maps_timeframe_and_logs_failures(caplog: pytest.LogCaptureFixture) -> None:
     fetcher = _FakeFetcher(
-        {"7D": RuntimeError("boom"), "4h": _make_frame("2024-01-01", 2, "4h", tz="UTC")}
+        {"1w": RuntimeError("boom"), "4h": _make_frame("2024-01-01", 2, "4h", tz="UTC")}
     )
     aligner = MTFAligner(fetcher=cast(DataFetcher, fetcher))
 
@@ -82,7 +82,7 @@ def test_fetch_timeframe_maps_timeframe_and_logs_failures(caplog: pytest.LogCapt
     assert ok is not None
     assert failed is None
     assert fetcher.calls[0] == ("BTC/USDT", "4h", "2024-01-01", "2024-01-10")
-    assert fetcher.calls[1] == ("BTC/USDT", "7D", "2024-01-01", "2024-01-10")
+    assert fetcher.calls[1] == ("BTC/USDT", "1w", "2024-01-01", "2024-01-10")
     assert "Failed to fetch BTC/USDT 1W data" in caplog.text
 
 
@@ -170,7 +170,7 @@ def test_align_reindexes_all_three_timeframes() -> None:
     weekly = _make_frame("2024-01-01", 2, "7D", tz=None)
     four_hour = _make_frame("2024-01-01", 4, "4h", tz="UTC")
     hourly = _make_frame("2024-01-01", 6, "1h", tz=None)
-    fetcher = _FakeFetcher({"7D": weekly, "4h": four_hour, "1h": hourly})
+    fetcher = _FakeFetcher({"1w": weekly, "4h": four_hour, "1h": hourly})
 
     aligned = MTFAligner(fetcher=cast(DataFetcher, fetcher)).align(
         "BTC/USDT",
@@ -184,12 +184,14 @@ def test_align_reindexes_all_three_timeframes() -> None:
     assert list(aligned.primary.index) == list(aligned.aligned_index)
     assert list(aligned.intermediate.index) == list(aligned.aligned_index)
     assert list(aligned.minor.index) == list(aligned.aligned_index)
+    # W1-PR2: minor is NOT shifted — bar 0 close is visible at bar 0!
+    assert aligned.minor.iloc[0]["close"] == hourly.iloc[0]["close"]
 
 
 def test_align_falls_back_when_fewer_than_three_frames_available() -> None:
     weekly = _make_frame("2024-01-01", 2, "7D", tz="UTC")
     hourly = _make_frame("2024-01-01", 6, "1h", tz="UTC")
-    fetcher = _FakeFetcher({"7D": weekly, "4h": pd.DataFrame(), "1h": hourly})
+    fetcher = _FakeFetcher({"1w": weekly, "4h": pd.DataFrame(), "1h": hourly})
 
     aligned = MTFAligner(fetcher=cast(DataFetcher, fetcher)).align(
         "BTC/USDT", timeframes=["1W", "4H", "1H"]
@@ -239,7 +241,7 @@ def test_mtf_does_not_expose_unclosed_htf_bar_close_to_minor() -> None:
     # INSIDE the unclosed 1H bar B (opens 10:00, closes 11:00).
     minor = _make_frame("2024-01-01 09:00", 8, "15min", tz="UTC")
     primary = _make_frame("2024-01-01", 2, "7D", tz="UTC")
-    fetcher = _FakeFetcher({"7D": primary, "4h": intermediate, "15min": minor})
+    fetcher = _FakeFetcher({"1w": primary, "4h": intermediate, "15m": minor})
     # timeframes: primary=1W, intermediate=4H(mapped->4h fetch), minor=15m.
     aligned = MTFAligner(fetcher=cast(DataFetcher, fetcher)).align(
         "BTC/USDT", timeframes=["1W", "4H", "15m"]

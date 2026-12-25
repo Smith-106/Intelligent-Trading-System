@@ -10,7 +10,7 @@ from quantflow.indicators.critical_level import (
     CriticalLevelType,
 )
 from quantflow.indicators.wave_models import WaveCount, WavePattern
-from quantflow.signal.wave_signal_generator import (
+from quantflow.strategy.wave_signal_generator import (
     InvalidationSeverity,
     WaveInvalidationChecker,
     WaveSignalGenerator,

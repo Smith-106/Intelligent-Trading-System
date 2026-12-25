@@ -144,7 +144,7 @@ class TestRunTail2:
         fake_session.run_data_loop = AsyncMock(side_effect=KeyboardInterrupt())
         fake_session.stop = AsyncMock()
         with (
-            patch("quantflow.strategy.engine.TradingSession", return_value=fake_session),
+            patch("quantflow.trading.session.TradingSession", return_value=fake_session),
             patch("quantflow.monitoring.sink.create_default_sink", return_value=MagicMock()),
         ):
             result = runner.invoke(app, ["run", "--mode", "paper", "--strategy", "trend_following"])
@@ -243,7 +243,7 @@ class TestAiActionsTail:
         assert result.exit_code == 0
         assert "No data" in result.output
 
-    def test_ai_train_from_csv(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_ai_train_from_csv(self, tmp_path: Path) -> None:
         feat = tmp_path / "feat.csv"
         close = tmp_path / "close.csv"
         pd.DataFrame({"f1": [1.0, 2.0, 3.0, 4.0, 5.0]}).to_csv(feat, index=False)
@@ -279,7 +279,7 @@ class TestAiActionsTail:
         assert result.exit_code == 0
         assert "Validation gate" in result.output
 
-    def test_ai_train_from_factors_json(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_ai_train_from_factors_json(self, tmp_path: Path) -> None:
         """L1277-1321: factors_json materialization path."""
         fj = tmp_path / "factors.json"
         fj.write_text(json.dumps({"factors": [{"name": "f1", "formula": "x"}]}), encoding="utf-8")
@@ -324,7 +324,7 @@ class TestAiActionsTail:
         assert result.exit_code == 0
         assert "Training from discovered factors" in result.output
 
-    def test_ai_train_factors_not_materializable(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_ai_train_factors_not_materializable(self, tmp_path: Path) -> None:
         """L1305-1321: factors not materializable → FeatureStore fallback."""
         fj = tmp_path / "factors.json"
         fj.write_text(json.dumps({"factors": [{"name": "f1", "formula": "x"}]}), encoding="utf-8")
@@ -383,15 +383,13 @@ class TestAiActionsTail:
         assert result.exit_code == 0
         assert "--model-id is required" in result.output
 
-    def test_ai_register_no_report(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_ai_register_no_report(self, tmp_path: Path) -> None:
         with patch("pathlib.Path.exists", return_value=False):
             result = runner.invoke(app, ["ai", "register", "--model-id", "m1"])
         assert result.exit_code == 0
         assert "No training report" in result.output
 
-    def test_ai_register_happy(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_ai_register_happy(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         report_dir = tmp_path / "data" / "ai_reports"
         report_dir.mkdir(parents=True)
         (report_dir / "model-abc.json").write_text(

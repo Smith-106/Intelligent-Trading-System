@@ -10,11 +10,19 @@ import hashlib
 import hmac
 import json
 import logging
-from datetime import datetime
+import os
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from quantflow.common.clock import Clock, SystemClock
+
 logger = logging.getLogger(__name__)
+
+
+def _to_utc(dt: datetime) -> datetime:
+    """Normalize naive datetimes to UTC so aware/naive comparisons never raise."""
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 class AuditLogger:
@@ -40,6 +48,7 @@ class AuditLogger:
         secret_key: str,
         log_dir: str | Path = "logs/audit",
         enable_file_logging: bool = True,
+        clock: Clock | None = None,
     ) -> None:
         """Initialize audit logger.
 
@@ -47,10 +56,12 @@ class AuditLogger:
             secret_key: HMAC secret key for signing log entries
             log_dir: Directory for audit log files
             enable_file_logging: Whether to write logs to disk (disable for tests)
+            clock: Optional deterministic clock (defaults to SystemClock)
         """
         self._secret_key = secret_key.encode("utf-8")
         self._log_dir = Path(log_dir)
         self._enable_file_logging = enable_file_logging
+        self._clock: Clock = clock or SystemClock()
         self._sequence_number = 0
 
         if self._enable_file_logging:
@@ -87,7 +98,7 @@ class AuditLogger:
 
         entry = {
             "sequence": self._sequence_number,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": self._clock.now_utc().isoformat(),
             "event_type": event_type,
             "severity": severity,
             "details": details,
@@ -153,11 +164,13 @@ class AuditLogger:
             entry: Log entry to write
         """
         try:
-            date_str = datetime.utcnow().strftime("%Y-%m-%d")
+            date_str = self._clock.now_utc().strftime("%Y-%m-%d")
             log_file = self._log_dir / f"audit-{date_str}.jsonl"
 
             with open(log_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, default=str) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
         except Exception as e:
             logger.error("Failed to write audit log: %s", e)
 
@@ -173,17 +186,10 @@ class AuditLogger:
         if "hmac_signature" not in entry:
             return False
 
-        # Extract signature and remove it for verification
-        signature = entry.pop("hmac_signature")
-
-        # Recompute signature
-        canonical = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+        signature = str(entry["hmac_signature"])
+        payload = {k: v for k, v in entry.items() if k != "hmac_signature"}
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         expected_signature = self._compute_hmac(canonical)
-
-        # Restore signature
-        entry["hmac_signature"] = signature
-
-        # Constant-time comparison to prevent timing attacks
         return hmac.compare_digest(signature, expected_signature)
 
     async def query_events(
@@ -228,10 +234,10 @@ class AuditLogger:
                         if severity and entry.get("severity") != severity:
                             continue
 
-                        entry_time = datetime.fromisoformat(entry["timestamp"])
-                        if start_time and entry_time < start_time:
+                        entry_time = _to_utc(datetime.fromisoformat(entry["timestamp"]))
+                        if start_time and entry_time < _to_utc(start_time):
                             continue
-                        if end_time and entry_time > end_time:
+                        if end_time and entry_time > _to_utc(end_time):
                             continue
 
                         results.append(entry)

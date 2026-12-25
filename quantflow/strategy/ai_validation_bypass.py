@@ -98,7 +98,8 @@ def stamp_ai_bypass_report(report: dict[str, Any]) -> dict[str, Any]:
 def assert_ai_live_not_wired(entry_or_report: dict[str, Any] | None) -> None:
     """Fail closed if an AI bypass artifact is used for live promotion."""
     raw = entry_or_report or {}
-    validation = raw.get("validation") if isinstance(raw.get("validation"), dict) else {}
+    raw_val = raw.get("validation")
+    validation: dict[str, Any] = raw_val if isinstance(raw_val, dict) else {}
     if (
         raw.get("ai_lane") == AI_LANE
         or raw.get("ai_live_blocked") is True

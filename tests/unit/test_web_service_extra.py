@@ -415,6 +415,7 @@ class TestMonitoringSnapshotPrometheusStates:
                 "quantflow.web.service.metrics_server_status",
                 return_value={"attempted": False, "started": False},
             ),
+            patch("quantflow.web.service._port_reachable", return_value=False),
         ):
             result = service.monitoring_snapshot(
                 session_snapshot=None,

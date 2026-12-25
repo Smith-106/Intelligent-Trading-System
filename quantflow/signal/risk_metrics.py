@@ -16,13 +16,13 @@ _MIN_RETURNS_FOR_VAR = 10
 
 
 def _clean_returns(returns: pd.Series | np.ndarray) -> np.ndarray:
-    """Coerce returns to a 1-D float ndarray with NaNs stripped.
+    """Coerce returns to a 1-D float ndarray with non-finite values stripped.
 
     Returns an empty array if fewer than ``_MIN_RETURNS_FOR_VAR`` samples
     remain — callers treat this as "not enough data" (return 0.0).
     """
     r = np.asarray(returns, dtype=float)
-    r = r[~np.isnan(r)]
+    r = r[np.isfinite(r)]
     return np.asarray(r, dtype=float)
 
 
@@ -84,14 +84,16 @@ def value_at_risk(
 def conditional_var(returns: pd.Series | np.ndarray, confidence: float = 0.95) -> float:
     """Calculate Conditional VaR (Expected Shortfall).
 
-    Average loss in the worst (1-confidence)% of cases.
+    Average return in the worst (1-confidence)% of cases. Returned with the
+    same signed convention as ``value_at_risk`` and ``RiskEngine.calculate_cvar``
+    (negative fraction for tail losses, e.g. -0.05 = 5% expected tail loss).
     """
     r = _clean_returns(returns)
     if len(r) < _MIN_RETURNS_FOR_VAR:
         return 0.0
 
     var = _historical_var_percentile(r, confidence)
-    cvar = -np.mean(r[r <= var])
+    cvar = np.mean(r[r <= var])
     return float(cvar)
 
 
@@ -113,9 +115,10 @@ def bootstrap_cvar(
     trusting it; a narrow interval on the safe side means the gate is sound.
 
     Returns a dict with the point estimate and the lower/upper bounds of the
-    CVaR confidence interval. Values follow ``conditional_var``'s convention:
-    a positive loss MAGNITUDE (e.g. 0.05 = 5% expected tail loss). ``ci_low``
-    is the milder (smaller) bound, ``ci_high`` the more severe (larger).
+    CVaR confidence interval. Values follow ``conditional_var``'s signed
+    convention (negative for tail losses, e.g. -0.05 = 5% expected tail loss).
+    ``ci_low`` is the more severe (more negative) bound, ``ci_high`` the milder
+    bound.
 
     Anti-pattern avoided (per claude delegate): a Monte-Carlo / parametric
     CVaR replacing the historical main gate. Parametric CVaR violates the
@@ -134,7 +137,7 @@ def bootstrap_cvar(
         idx = rng.integers(0, n, size=n)
         resample = r[idx]
         var = np.percentile(resample, (1 - confidence) * 100)
-        samples[i] = -np.mean(resample[resample <= var])
+        samples[i] = np.mean(resample[resample <= var])
     alpha = (1 - ci) / 2
     ci_low = float(np.percentile(samples, alpha * 100))
     ci_high = float(np.percentile(samples, (1 - alpha) * 100))
@@ -169,7 +172,7 @@ def sharpe_ratio(
 ) -> float:
     """Annualized Sharpe ratio."""
     r = np.asarray(returns, dtype=float)
-    r = r[~np.isnan(r)]
+    r = r[np.isfinite(r)]
     if len(r) < 2:
         return 0.0
 
@@ -183,18 +186,24 @@ def sharpe_ratio(
 def sortino_ratio(
     returns: pd.Series | np.ndarray, risk_free: float = 0.0, periods_per_year: int = 365
 ) -> float:
-    """Annualized Sortino ratio (downside deviation only)."""
+    """Annualized Sortino ratio using target downside deviation (W0-PR3).
+
+    Uses full-sample target downside deviation
+    ``sqrt(mean(min(r - target, 0) ** 2))`` (Sortino & van der Meer 1991)
+    rather than sample std over the negative subset.
+    """
     r = np.asarray(returns, dtype=float)
-    r = r[~np.isnan(r)]
+    r = r[np.isfinite(r)]
     if len(r) < 2:
         return 0.0
 
     target = risk_free / periods_per_year
-    downside = r[r < target] - target
-    if len(downside) == 0 or np.std(downside, ddof=1) == 0:
+    downside_diff = np.minimum(r - target, 0.0)
+    downside_dev = float(np.sqrt(np.mean(downside_diff**2)))
+    if downside_dev == 0.0:
         return 0.0
 
-    return float(np.mean(r - target) / np.std(downside, ddof=1) * np.sqrt(periods_per_year))
+    return float(np.mean(r - target) / downside_dev * np.sqrt(periods_per_year))
 
 
 def calmar_ratio(
@@ -204,7 +213,7 @@ def calmar_ratio(
 ) -> float:
     """Calmar ratio: annualized return / max drawdown."""
     r = np.asarray(returns, dtype=float)
-    r = r[~np.isnan(r)]
+    r = r[np.isfinite(r)]
     if len(r) < 2:
         return 0.0
 

@@ -1,63 +1,47 @@
 """Real-time data quality monitor — prevent stale/corrupt data feeds.
 
-G4 Implementation: Deploys runtime data validation to prevent silent acceptance
-of stale or corrupt market data that could lead to incorrect trading decisions.
-
-Features:
-- Real-time bar validation before publishing
-- Freshness checks (staleness detection)
-- Price continuity validation (spike detection)
-- Volume anomaly detection
-- Prometheus metrics and alarms
-- Data quality scoring (0-1 scale)
-
-Architecture:
-    WebSocket Feed → DataQualityMonitor.validate_bar() → EventBus.publish()
-                              ↓
-                    Prometheus Metrics (dq_monitor_violations_total)
-                              ↓
-                    Alert Classification (G5) → Notification Channels
-
-Usage:
-    monitor = DataQualityMonitor(redis_cache=redis)
-
-    async def on_bar(bar: Bar):
-        result = await monitor.validate_bar(bar)
-        if result.valid:
-            await event_bus.publish(EventType.BAR, bar)
-        else:
-            logger.warning("Bar rejected: %s", result.violations)
+G4 / W1-PR2 Implementation:
+- Real-time bar validation before publishing (freshness, price continuity, volume)
+- Wall-clock + inter-bar freshness via injected ``Clock`` (handles epoch ms & s)
+- Zero L1->L6 coupling: ALL telemetry routes through ``MonitoringSink``
+  (no ``prometheus_client`` imports anywhere in L1 ``quantflow/data/``)
+- Fail-closed funding-rate & open-interest freshness validators
 """
 
 from __future__ import annotations
 
 import logging
-import time
+import math
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
+from quantflow.common.clock import Clock, SystemClock
 from quantflow.common.monitoring_sink import MonitoringSink, NullMonitoringSink
 from quantflow.data.market_meta_fetcher import FUNDING_MAX_AGE_FACTOR, OI_MAX_AGE_S
 
 logger = logging.getLogger(__name__)
 
 
+def _to_epoch_seconds(ts: float | int) -> float:
+    """Normalize an epoch timestamp (seconds or milliseconds) to float seconds."""
+    val = float(ts)
+    if abs(val) >= 1e11:
+        return val / 1000.0
+    return val
+
+
 @dataclass
 class DataQualityScore:
-    """Composite data quality score (0-1 scale).
-
-    Higher scores indicate better data quality.
-    """
+    """Composite data quality score (0-1 scale)."""
 
     freshness_score: float = 1.0  # 0-1 based on staleness
-    continuity_score: float = 1.0  # 0-1 based on gap detection
-    anomaly_score: float = 1.0  # 0-1 (inverted) based on spike detection
+    continuity_score: float = 1.0  # 0-1 based on gap/spike detection
+    anomaly_score: float = 1.0  # 0-1 (inverted) based on volume spike detection
     overall_score: float = 1.0  # weighted average
 
     def __post_init__(self) -> None:
         """Calculate overall score as weighted average."""
-        # Weights: freshness 40%, continuity 30%, anomaly 30%
         self.overall_score = (
             self.freshness_score * 0.4 + self.continuity_score * 0.3 + self.anomaly_score * 0.3
         )
@@ -65,20 +49,17 @@ class DataQualityScore:
     @property
     def is_acceptable(self) -> bool:
         """Check if quality score meets minimum threshold."""
-        return self.overall_score >= 0.7  # 70% minimum quality
+        return self.overall_score >= 0.7
 
 
 @dataclass
 class ValidationResult:
-    """Result of bar validation.
-
-    Contains pass/fail status, violations, and quality score.
-    """
+    """Result of bar or meta-feed validation."""
 
     valid: bool
     violations: list[dict[str, Any]] = field(default_factory=list)
     score: DataQualityScore = field(default_factory=DataQualityScore)
-    validated_at: datetime = field(default_factory=datetime.utcnow)
+    validated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
@@ -96,16 +77,7 @@ class ValidationResult:
 
 
 class InMemoryStateStore:
-    """In-memory fallback state store when Redis is unavailable.
-
-    ISS-20260802-010: Provides graceful degradation for DataQualityMonitor
-    when Redis connection is lost. State is process-local and non-persistent,
-    but prevents complete DQ monitoring failure.
-
-    Thread Safety:
-    - Single-process only (no cross-process consistency)
-    - Async-safe (no concurrent write protection needed for dict ops in CPython)
-    """
+    """In-memory state store for per-symbol DQ tracking."""
 
     def __init__(self) -> None:
         self._store: dict[str, str] = {}
@@ -129,100 +101,63 @@ class InMemoryStateStore:
 
 
 class DataQualityMonitor:
-    """Real-time data quality monitoring and validation.
+    """Real-time data quality monitoring and validation (L1, sink-only metrics)."""
 
-    This monitor addresses the gap identified in swarm exploration:
-    - Batch-only cleaning in cleaner.py (no runtime validation)
-    - Silent acceptance of stale/corrupt data feeds
-    - No freshness checks or anomaly detection
-
-    Thread Safety:
-    - All operations are async
-    - Uses Redis for shared state across processes
-    - Falls back to in-memory store when Redis unavailable (ISS-20260802-010)
-    """
-
-    # Configuration constants
     MAX_STALENESS_SECONDS = 60.0  # 1 minute max staleness
+    MAX_FUTURE_DRIFT_SECONDS = 300.0  # Reject timestamps >5 min in the future
     PRICE_SPIKE_THRESHOLD = 0.05  # 5% price change threshold
     VOLUME_MULTIPLIER = 10.0  # 10x average volume threshold
     MIN_QUALITY_SCORE = 0.7  # 70% minimum quality
 
     def __init__(
         self,
-        redis_cache: Any | None = None,  # RedisCache from quantflow.data (optional)
+        redis_cache: Any | None = None,
         enable_prometheus: bool = True,
         use_in_memory_fallback: bool = True,
         monitoring_sink: MonitoringSink | None = None,
+        *,
+        clock: Clock | None = None,
     ) -> None:
         """Initialize data quality monitor.
 
-        Args:
-            redis_cache: Redis cache for storing last bar timestamps.
-                         If None and use_in_memory_fallback=True, uses in-memory store.
-            enable_prometheus: Whether to export Prometheus metrics
-            use_in_memory_fallback: If True, gracefully degrade to in-memory
-                                    state when Redis is unavailable (ISS-20260802-010)
-            monitoring_sink: T-s2-04 — optional L6 observability seam
-                             (common/ Protocol). Meta-feed validators record
-                             violations via record_risk_event; default Null.
+        ``enable_prometheus`` is retained only for call-site backward
+        compatibility; all telemetry is routed through ``monitoring_sink`` so
+        L1 ``data/`` never imports ``prometheus_client``.
         """
-        self._redis = redis_cache
-        self._enable_prometheus = enable_prometheus
+        self._redis: Any | None = redis_cache
+        self._enable_prometheus = bool(enable_prometheus)
         self._use_in_memory_fallback = use_in_memory_fallback
         self._fallback_store = InMemoryStateStore() if use_in_memory_fallback else None
         self._redis_available = redis_cache is not None
-        self._degraded_mode = False  # True when operating on fallback
+        self._degraded_mode = False
         self._sink: MonitoringSink = monitoring_sink or NullMonitoringSink()
+        self._clock: Clock = clock or SystemClock()
 
-        # Initialize Prometheus metrics if enabled
-        if self._enable_prometheus:
-            self._init_prometheus_metrics()
-
-    def _init_prometheus_metrics(self) -> None:
-        """Initialize Prometheus metrics for data quality monitoring."""
+    def _emit_dq_violation(self, violation_type: str, symbol: str) -> None:
         try:
-            from prometheus_client import Counter, Gauge, Histogram
+            self._sink.record_dq_violation(violation_type, symbol)
+        except Exception as exc:
+            logger.debug("dq sink record_dq_violation failed: %s", exc)
 
-            self.dq_counter = Counter(
-                "dq_monitor_violations_total",
-                "Count of data quality violations by type",
-                ["violation_type", "symbol"],
-            )
+    def _emit_dq_staleness(self, symbol: str, seconds: float) -> None:
+        try:
+            self._sink.record_dq_staleness(symbol, seconds)
+        except Exception as exc:
+            logger.debug("dq sink record_dq_staleness failed: %s", exc)
 
-            self.staleness_gauge = Gauge(
-                "dq_data_staleness_seconds", "Seconds since last valid bar update", ["symbol"]
-            )
-
-            self.quality_histogram = Histogram(
-                "dq_quality_score",
-                "Data quality score distribution",
-                ["symbol"],
-                buckets=[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
-            )
-
-            logger.info("Prometheus metrics initialized for DataQualityMonitor")
-
-        except ImportError:
-            logger.warning("prometheus_client not available, metrics disabled")
-            self._enable_prometheus = False
+    def _emit_dq_score(self, symbol: str, score: float) -> None:
+        try:
+            self._sink.record_dq_score(symbol, score)
+        except Exception as exc:
+            logger.debug("dq sink record_dq_score failed: %s", exc)
 
     async def validate_bar(self, bar: Any) -> ValidationResult:
-        """Validate incoming bar before publishing.
+        """Validate incoming bar before publishing."""
+        violations: list[dict[str, Any]] = []
 
-        This is the main entry point for real-time data quality checks.
-
-        Args:
-            bar: Bar object with symbol, timestamp, open, high, low, close, volume
-
-        Returns:
-            ValidationResult with pass/fail status and violations
-        """
-        violations = []
-
-        # 1. Freshness check
+        # 1. Freshness check (wall clock + inter-bar gap)
         freshness_score = await self._check_freshness(bar)
-        if freshness_score < 0.5:  # Very stale
+        if freshness_score < 0.5:
             violations.append(
                 {
                     "type": "staleness_exceeded",
@@ -234,13 +169,11 @@ class DataQualityMonitor:
                     },
                 }
             )
-
-            if self._enable_prometheus:
-                self.dq_counter.labels(violation_type="staleness", symbol=bar.symbol).inc()
+            self._emit_dq_violation("staleness", bar.symbol)
 
         # 2. Price continuity check
         continuity_score = await self._check_price_continuity(bar)
-        if continuity_score < 0.5:  # Large spike
+        if continuity_score < 0.5:
             violations.append(
                 {
                     "type": "price_spike_anomaly",
@@ -252,13 +185,11 @@ class DataQualityMonitor:
                     },
                 }
             )
-
-            if self._enable_prometheus:
-                self.dq_counter.labels(violation_type="price_spike", symbol=bar.symbol).inc()
+            self._emit_dq_violation("price_spike", bar.symbol)
 
         # 3. Volume sanity check
         anomaly_score = await self._check_volume_anomaly(bar)
-        if anomaly_score < 0.5:  # Volume anomaly
+        if anomaly_score < 0.5:
             violations.append(
                 {
                     "type": "volume_anomaly",
@@ -270,28 +201,21 @@ class DataQualityMonitor:
                     },
                 }
             )
+            self._emit_dq_violation("volume_anomaly", bar.symbol)
 
-            if self._enable_prometheus:
-                self.dq_counter.labels(violation_type="volume_anomaly", symbol=bar.symbol).inc()
-
-        # Calculate overall quality score
         score = DataQualityScore(
             freshness_score=freshness_score,
             continuity_score=continuity_score,
             anomaly_score=anomaly_score,
         )
+        self._emit_dq_score(bar.symbol, score.overall_score)
 
-        # Update Prometheus metrics
-        if self._enable_prometheus:
-            self.quality_histogram.labels(symbol=bar.symbol).observe(score.overall_score)
-
-        # Determine validity
         valid = len(violations) == 0 and score.is_acceptable
-
         result = ValidationResult(
             valid=valid,
             violations=violations,
             score=score,
+            validated_at=datetime.fromtimestamp(self._clock.now_s(), tz=UTC),
         )
 
         if not valid:
@@ -305,14 +229,11 @@ class DataQualityMonitor:
         return result
 
     async def _state_get(self, key: str) -> str | None:
-        """Get state value with Redis-first, in-memory fallback.
-
-        ISS-20260802-010: Transparently falls back to in-memory store
-        when Redis operations fail, logging degradation once.
-        """
-        if self._redis_available and not self._degraded_mode:
+        """Get state value with optional external cache + in-memory fallback."""
+        if self._redis_available and not self._degraded_mode and self._redis is not None:
             try:
-                return await self._redis.get(key)
+                raw_val = await self._redis.get(key)
+                return None if raw_val is None else str(raw_val)
             except Exception as e:
                 self._enter_degraded_mode(f"Redis GET failed: {e}")
 
@@ -321,12 +242,8 @@ class DataQualityMonitor:
         return None
 
     async def _state_set(self, key: str, value: Any) -> None:
-        """Set state value with Redis-first, in-memory fallback.
-
-        ISS-20260802-010: Transparently falls back to in-memory store
-        when Redis operations fail.
-        """
-        if self._redis_available and not self._degraded_mode:
+        """Set state value with optional external cache + in-memory fallback."""
+        if self._redis_available and not self._degraded_mode and self._redis is not None:
             try:
                 await self._redis.set(key, value)
                 return
@@ -337,11 +254,7 @@ class DataQualityMonitor:
             await self._fallback_store.set(key, value)
 
     def _enter_degraded_mode(self, reason: str) -> None:
-        """Switch to degraded (in-memory) mode and log once.
-
-        ISS-20260802-010: Logs the degradation event only once to avoid
-        log flooding during sustained Redis outages.
-        """
+        """Switch to degraded (in-memory) mode and log once."""
         if not self._degraded_mode:
             self._degraded_mode = True
             logger.warning(
@@ -356,177 +269,138 @@ class DataQualityMonitor:
         return self._degraded_mode
 
     async def _check_freshness(self, bar: Any) -> float:
-        """Check data freshness (staleness detection).
-
-        Args:
-            bar: Bar object
-
-        Returns:
-            Freshness score (0-1, higher is better)
-        """
+        """Check wall-clock and inter-bar freshness (seconds, ms/s normalized)."""
         try:
-            # Get last bar timestamp from state store
             last_bar_key = f"dq:last_bar:{bar.symbol}"
             last_timestamp = await self._state_get(last_bar_key)
 
+            now_s = self._clock.now_s()
+            raw_ts = bar.timestamp if hasattr(bar, "timestamp") else now_s
+            current_ts_s = _to_epoch_seconds(raw_ts)
+            if not math.isfinite(current_ts_s):
+                return 0.0
+
+            # Future timestamp guard (clock skew / lookahead corruption)
+            if current_ts_s - now_s > self.MAX_FUTURE_DRIFT_SECONDS:
+                self._emit_dq_staleness(bar.symbol, current_ts_s - now_s)
+                return 0.0
+
+            wall_age_s = max(0.0, now_s - current_ts_s)
             if last_timestamp is None:
-                # First bar for this symbol - assume fresh
-                await self._state_set(last_bar_key, bar.timestamp)
-                return 1.0
+                await self._state_set(last_bar_key, current_ts_s)
+                self._emit_dq_staleness(bar.symbol, wall_age_s)
+                if wall_age_s <= 0.0:
+                    return 1.0
+                if wall_age_s <= self.MAX_STALENESS_SECONDS:
+                    return 1.0 - (wall_age_s / self.MAX_STALENESS_SECONDS)
+                return 0.0
 
-            # Calculate staleness
-            last_ts = float(last_timestamp)
-            current_ts = bar.timestamp if hasattr(bar, "timestamp") else time.time()
-            staleness = current_ts - last_ts
+            last_ts_s = _to_epoch_seconds(float(last_timestamp))
+            gap_s = max(0.0, current_ts_s - last_ts_s)
+            staleness = max(wall_age_s, gap_s)
+            self._emit_dq_staleness(bar.symbol, staleness)
 
-            # Update Prometheus gauge
-            if self._enable_prometheus:
-                self.staleness_gauge.labels(symbol=bar.symbol).set(staleness)
-
-            # Calculate freshness score (exponential decay)
-            if staleness <= 0:
+            if staleness <= 0.0:
                 freshness = 1.0
             elif staleness <= self.MAX_STALENESS_SECONDS:
                 freshness = 1.0 - (staleness / self.MAX_STALENESS_SECONDS)
             else:
                 freshness = 0.0
 
-            # Update last bar timestamp
-            await self._state_set(last_bar_key, current_ts)
-
+            await self._state_set(last_bar_key, current_ts_s)
             return freshness
 
         except Exception as e:
             logger.error("Freshness check failed: %s", e)
-            return 0.5  # Neutral score on error
+            return 0.5
 
     async def _check_price_continuity(self, bar: Any) -> float:
-        """Check price continuity (spike detection).
-
-        Args:
-            bar: Bar object
-
-        Returns:
-            Continuity score (0-1, higher is better)
-        """
+        """Check price continuity (spike and non-finite/non-positive guard)."""
         try:
-            # Get last close price from state store
-            last_close_key = f"dq:last_close:{bar.symbol}"
-            last_close = await self._state_get(last_close_key)
+            close_val = float(bar.close)
+            if not math.isfinite(close_val) or close_val <= 0.0:
+                return 0.0
 
-            if last_close is None:
-                # First bar - assume continuous
-                await self._state_set(last_close_key, bar.close)
+            last_close_key = f"dq:last_close:{bar.symbol}"
+            last_close_raw = await self._state_get(last_close_key)
+
+            if last_close_raw is None:
+                await self._state_set(last_close_key, close_val)
                 return 1.0
 
-            last_close = float(last_close)
+            last_close_val = float(last_close_raw)
+            if not math.isfinite(last_close_val) or last_close_val <= 0.0:
+                return 0.0
 
-            # Calculate price change percentage
-            if last_close == 0:
-                return 0.0  # Invalid last close
+            price_change_pct = abs(close_val - last_close_val) / last_close_val
+            await self._state_set(last_close_key, close_val)
 
-            price_change_pct = abs(bar.close - last_close) / last_close
-
-            # Update last close
-            await self._state_set(last_close_key, bar.close)
-
-            # Calculate continuity score
             if price_change_pct <= self.PRICE_SPIKE_THRESHOLD:
-                continuity = 1.0
-            elif price_change_pct <= self.PRICE_SPIKE_THRESHOLD * 2:
-                continuity = 1.0 - (
+                return 1.0
+            if price_change_pct <= self.PRICE_SPIKE_THRESHOLD * 2:
+                return 1.0 - (
                     (price_change_pct - self.PRICE_SPIKE_THRESHOLD) / self.PRICE_SPIKE_THRESHOLD
                 )
-            else:
-                continuity = 0.0
-
-            return continuity
+            return 0.0
 
         except Exception as e:
             logger.error("Price continuity check failed: %s", e)
             return 0.5
 
     async def _check_volume_anomaly(self, bar: Any) -> float:
-        """Check volume anomaly (unusual volume detection).
-
-        Args:
-            bar: Bar object
-
-        Returns:
-            Anomaly score (0-1, higher is better / less anomalous)
-        """
+        """Check volume anomaly (unusual volume and non-finite/negative guard)."""
         try:
-            # Get average volume from state store (20-day window)
-            avg_volume_key = f"dq:avg_volume:{bar.symbol}"
-            avg_volume = await self._state_get(avg_volume_key)
+            vol_val = float(bar.volume)
+            if not math.isfinite(vol_val) or vol_val < 0.0:
+                return 0.0
 
-            if avg_volume is None:
-                # Initialize with current volume
-                await self._state_set(avg_volume_key, bar.volume)
+            avg_volume_key = f"dq:avg_volume:{bar.symbol}"
+            avg_volume_raw = await self._state_get(avg_volume_key)
+
+            if avg_volume_raw is None:
+                await self._state_set(avg_volume_key, vol_val)
                 return 1.0
 
-            avg_volume = float(avg_volume)
+            avg_volume_val = float(avg_volume_raw)
+            if avg_volume_val == 0.0:
+                return 1.0 if vol_val == 0.0 else 0.0
 
-            if avg_volume == 0:
-                return 1.0 if bar.volume == 0 else 0.0
-
-            # Calculate volume ratio
-            volume_ratio = bar.volume / avg_volume
-
-            # Update average volume (exponential moving average)
-            alpha = 0.05  # 5% weight for new observation
-            new_avg = avg_volume * (1 - alpha) + bar.volume * alpha
+            volume_ratio = vol_val / avg_volume_val
+            alpha = 0.05
+            new_avg = avg_volume_val * (1.0 - alpha) + vol_val * alpha
             await self._state_set(avg_volume_key, new_avg)
 
-            # Calculate anomaly score
             if volume_ratio <= self.VOLUME_MULTIPLIER:
-                anomaly_score = 1.0
-            elif volume_ratio <= self.VOLUME_MULTIPLIER * 2:
-                anomaly_score = 1.0 - (
-                    (volume_ratio - self.VOLUME_MULTIPLIER) / self.VOLUME_MULTIPLIER
-                )
-            else:
-                anomaly_score = 0.0
-
-            return anomaly_score
+                return 1.0
+            if volume_ratio <= self.VOLUME_MULTIPLIER * 2:
+                return 1.0 - ((volume_ratio - self.VOLUME_MULTIPLIER) / self.VOLUME_MULTIPLIER)
+            return 0.0
 
         except Exception as e:
             logger.error("Volume anomaly check failed: %s", e)
             return 0.5
 
-    # ------------------------------------------------------------------ #
-    # T-s2-04: meta-feed (funding rate / open interest) validators.
-    # Fail-closed freshness gates for FundingRateStrategy's live feed:
-    # stale data must block NEW entries upstream (analyze F4 contract).
-    # ------------------------------------------------------------------ #
     def validate_funding_rate(self, snapshot: dict[str, Any]) -> ValidationResult:
-        """Validate a funding-rate snapshot for freshness.
-
-        Args:
-            snapshot: keys ``symbol``, ``fetched_at_ms`` and
-                ``settled_interval_ms`` (runtime-derived settlement period —
-                never hardcoded 8h; analyze D-lock C3).
-
-        Returns:
-            ValidationResult(valid=False, violations=[{type:'stale_funding'}])
-            when age > FUNDING_MAX_AGE_FACTOR x settlement interval, or when
-            required fields are missing/non-finite (fail-closed).
-        """
+        """Validate a funding-rate snapshot for freshness and finiteness."""
         violations: list[dict[str, Any]] = []
         symbol = str(snapshot.get("symbol", ""))
         fetched_at = snapshot.get("fetched_at_ms")
         interval = snapshot.get("settled_interval_ms")
+        raw_rate = snapshot.get("funding_rate")
         try:
             fetched_at_ms = float(fetched_at) if fetched_at is not None else float("nan")
             interval_ms = float(interval) if interval is not None else float("nan")
+            rate_ok = raw_rate is None or math.isfinite(float(raw_rate))
         except (TypeError, ValueError):
             fetched_at_ms = float("nan")
             interval_ms = float("nan")
+            rate_ok = False
 
         if (
-            fetched_at_ms != fetched_at_ms  # NaN guard
-            or interval_ms != interval_ms  # NaN guard
-            or interval_ms <= 0
+            not math.isfinite(fetched_at_ms)
+            or not math.isfinite(interval_ms)
+            or interval_ms <= 0.0
+            or not rate_ok
         ):
             violations.append(
                 {
@@ -537,9 +411,9 @@ class DataQualityMonitor:
                 }
             )
         else:
-            age_ms = time.time() * 1000.0 - fetched_at_ms
+            age_ms = self._clock.now_s() * 1000.0 - fetched_at_ms
             max_age_ms = FUNDING_MAX_AGE_FACTOR * interval_ms
-            if age_ms > max_age_ms:
+            if age_ms > max_age_ms or age_ms < -self.MAX_FUTURE_DRIFT_SECONDS * 1000.0:
                 violations.append(
                     {
                         "type": "stale_funding",
@@ -552,24 +426,19 @@ class DataQualityMonitor:
         return self._finish_meta_validation(violations, "stale_funding", symbol)
 
     def validate_open_interest(self, snapshot: dict[str, Any]) -> ValidationResult:
-        """Validate an open-interest snapshot for freshness.
-
-        Args:
-            snapshot: keys ``symbol`` and ``fetched_at_ms``.
-
-        Returns:
-            ValidationResult(valid=False, violations=[{type:'stale_oi'}]) when
-            age > OI_MAX_AGE_S (600 s; OI is REST-only, no WS feed).
-        """
+        """Validate an open-interest snapshot for freshness and finiteness."""
         violations: list[dict[str, Any]] = []
         symbol = str(snapshot.get("symbol", ""))
         fetched_at = snapshot.get("fetched_at_ms")
+        raw_oi = snapshot.get("open_interest")
         try:
             fetched_at_ms = float(fetched_at) if fetched_at is not None else float("nan")
+            oi_ok = raw_oi is None or (math.isfinite(float(raw_oi)) and float(raw_oi) >= 0.0)
         except (TypeError, ValueError):
             fetched_at_ms = float("nan")
+            oi_ok = False
 
-        if fetched_at_ms != fetched_at_ms:
+        if not math.isfinite(fetched_at_ms) or not oi_ok:
             violations.append(
                 {
                     "type": "stale_oi",
@@ -579,8 +448,8 @@ class DataQualityMonitor:
                 }
             )
         else:
-            age_s = (time.time() * 1000.0 - fetched_at_ms) / 1000.0
-            if age_s > OI_MAX_AGE_S:
+            age_s = (self._clock.now_s() * 1000.0 - fetched_at_ms) / 1000.0
+            if age_s > OI_MAX_AGE_S or age_s < -self.MAX_FUTURE_DRIFT_SECONDS:
                 violations.append(
                     {
                         "type": "stale_oi",
@@ -595,13 +464,12 @@ class DataQualityMonitor:
     def _finish_meta_validation(
         self, violations: list[dict[str, Any]], violation_type: str, symbol: str
     ) -> ValidationResult:
-        """Count violations (dq_monitor_violations_total) + sink alert."""
+        """Emit violations through MonitoringSink (never raises)."""
         if violations:
-            if self._enable_prometheus:
-                self.dq_counter.labels(violation_type=violation_type, symbol=symbol).inc()
+            self._emit_dq_violation(violation_type, symbol)
             try:
                 self._sink.record_risk_event(f"dq_{violation_type}", "warning")
-            except Exception as e:  # monitoring must never raise
+            except Exception as e:
                 logger.debug("dq sink record_risk_event failed: %s", e)
             logger.warning(
                 "Meta feed DQ violation (%s) for %s: %s",
@@ -609,19 +477,15 @@ class DataQualityMonitor:
                 symbol,
                 violations[0].get("details"),
             )
-        return ValidationResult(valid=not violations, violations=violations)
+        return ValidationResult(
+            valid=not violations,
+            violations=violations,
+            validated_at=datetime.fromtimestamp(self._clock.now_s(), tz=UTC),
+        )
 
     async def get_quality_report(self, symbol: str) -> dict[str, Any]:
-        """Get current data quality report for a symbol.
-
-        Args:
-            symbol: Trading pair symbol
-
-        Returns:
-            Dictionary with quality metrics
-        """
+        """Get current data quality report for a symbol."""
         try:
-            # Get metrics from state store (Redis or fallback)
             last_bar = await self._state_get(f"dq:last_bar:{symbol}")
             last_close = await self._state_get(f"dq:last_close:{symbol}")
             avg_volume = await self._state_get(f"dq:avg_volume:{symbol}")
@@ -632,7 +496,9 @@ class DataQualityMonitor:
                 "last_close_price": last_close,
                 "average_volume": avg_volume,
                 "degraded_mode": self._degraded_mode,
-                "report_generated_at": datetime.utcnow().isoformat(),
+                "report_generated_at": datetime.fromtimestamp(
+                    self._clock.now_s(), tz=UTC
+                ).isoformat(),
             }
         except Exception as e:
             logger.error("Failed to get quality report: %s", e)

@@ -27,8 +27,8 @@ MODULES = [
     ROOT / "quantflow" / "strategy" / "research" / "dual_path_profiles.py",
     ROOT / "quantflow" / "strategy" / "research" / "n_trials_budget.py",
     ROOT / "quantflow" / "strategy" / "research" / "tpsl_validation_report.py",
-    ROOT / "scripts" / "run_dual_path_report.py",
-    ROOT / "scripts" / "run_dual_path_research_os.py",
+    ROOT / "scripts" / "research" / "run_dual_path_report.py",
+    ROOT / "scripts" / "research" / "run_dual_path_research_os.py",
 ]
 
 

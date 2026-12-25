@@ -27,16 +27,24 @@ Design follows the same lazy-import + graceful-degradation pattern as
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pandas as pd
+
+from quantflow.common.trial_ledger import TrialLedger, TrialStatus
+from quantflow.indicators.canonical_pipeline import (
+    DefaultCanonicalFeaturePipeline,
+    evaluate_safe_formula,
+)
 
 if TYPE_CHECKING:
     from quantflow.common.schema_exposure import DatasetSchema
@@ -69,8 +77,14 @@ class DiscoveredFactor:
 
     @classmethod
     def from_dict(cls, item: dict[str, object]) -> DiscoveredFactor:
-        ic = float(item.get("ic", 0.0) or 0.0)
-        rank_ic = float(item.get("rank_ic", 0.0) or 0.0)
+        raw_ic = item.get("ic", 0.0)
+        raw_rank_ic = item.get("rank_ic", 0.0)
+        ic = float(raw_ic) if isinstance(raw_ic, (int, float, str)) and raw_ic != "" else 0.0
+        rank_ic = (
+            float(raw_rank_ic)
+            if isinstance(raw_rank_ic, (int, float, str)) and raw_rank_ic != ""
+            else 0.0
+        )
         return cls(
             name=str(item.get("name", "")),
             formula=str(item.get("formula", "")),
@@ -108,6 +122,7 @@ class RDAgentConfig:
     llm_api_base: str = ""
     llm_timeout_seconds: float = 300.0
     cli_timeout_seconds: float = 600.0
+    workdir: str = ""  # empty → isolated TemporaryDirectory per run (W2-PR2)
 
 
 class QlibNotAvailableError(RuntimeError):
@@ -142,8 +157,33 @@ class RDAgentRunner:
     #: Environment variables consumed for LLM credentials (never logged).
     LLM_ENV_KEYS = ("OPENAI_API_KEY", "LITELLM_API_KEY", "CHAT_MODEL", "OPENAI_API_BASE")
 
-    def __init__(self, config: RDAgentConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: RDAgentConfig | None = None,
+        *,
+        trial_ledger: TrialLedger | None = None,
+        strategy_id: str = "rd_agent",
+        symbol: str = "UNKNOWN",
+    ) -> None:
         self.config = config or RDAgentConfig()
+        self._trial_ledger = trial_ledger
+        self._strategy_id = strategy_id
+        self._symbol = symbol
+
+    def _record_factors(self, factors: list[DiscoveredFactor], *, source: str) -> None:
+        if self._trial_ledger is None:
+            return
+        for f in factors:
+            self._trial_ledger.record_trial(
+                strategy_id=self._strategy_id,
+                symbol=self._symbol,
+                source=source,
+                status=TrialStatus.COMPLETED,
+                params={"factor": f.name, "formula": f.formula},
+                sharpe_ratio=None,
+                objective_value=f.ic,
+                metadata={"rank_ic": f.rank_ic, "selected": f.selected},
+            )
 
     @staticmethod
     def check_available() -> tuple[bool, str]:
@@ -236,6 +276,7 @@ class RDAgentRunner:
                 cli_factors = self._run_rdagent_cli(df, schema)
                 if cli_factors:
                     logger.info("RD-Agent CLI factor search returned %d factors", len(cli_factors))
+                    self._record_factors(cli_factors, source="rd_agent:cli")
                     return cli_factors
             except RDAgentCliUnavailableError as e:
                 logger.warning("RD-Agent CLI unavailable, degrading to baseline: %s", e)
@@ -259,8 +300,10 @@ class RDAgentRunner:
                 "using built-in baseline evaluation"
             )
 
-        # Baseline path: evaluate Alpha158-style / pandas factors (no LLM contact).
-        return self._evaluate_alpha158_factors(df)
+        # Baseline path: evaluate Alpha158-style / pandas factors on strict 70/30 OOS.
+        baseline_factors = self._evaluate_alpha158_factors(df)
+        self._record_factors(baseline_factors, source="rd_agent:baseline")
+        return baseline_factors
 
     def _run_rdagent_cli(
         self, df: pd.DataFrame, schema: DatasetSchema | None = None
@@ -301,82 +344,80 @@ class RDAgentRunner:
                 "No LLM credentials in environment (OPENAI_API_KEY/LITELLM_API_KEY)"
             )
 
-        # Write OHLCV to a temp CSV for the CLI (data hand-off boundary).
-        # P2.1: with a schema, only the TRAIN slice leaves the process — the
-        # LLM-driven pipeline must never see val/test bars.
-        workdir = Path("data/rdagent_work")
-        workdir.mkdir(parents=True, exist_ok=True)
-        data_path = workdir / "ohlcv_input.csv"
-        out_path = workdir / "factors_output.json"
-        if schema is not None:
-            # P2.1.2 train-only hand-off: the CLI may only see the train
-            # segment (explicit when schema.splits is set, else the legacy
-            # TRAIN_FRACTION threshold); val/test bars stay in-process.
-            train_n = next(
-                (s.n_bars for s in schema.splits if s.segment == "train"),
-                round(len(df) * TRAIN_FRACTION),
+        # W2-PR2: run each CLI invocation in an isolated working directory
+        # (explicit config.workdir or auto-cleaned TemporaryDirectory).
+        with contextlib.ExitStack() as stack:
+            if self.config.workdir:
+                workdir = Path(self.config.workdir)
+                workdir.mkdir(parents=True, exist_ok=True)
+            else:
+                workdir = Path(
+                    stack.enter_context(tempfile.TemporaryDirectory(prefix="quantflow_rdagent_"))
+                )
+            data_path = workdir / "ohlcv_input.csv"
+            out_path = workdir / "factors_output.json"
+            if schema is not None:
+                # P2.1.2 train-only hand-off: the CLI may only see the train
+                # segment (explicit when schema.splits is set, else the legacy
+                # TRAIN_FRACTION threshold); val/test bars stay in-process.
+                train_n = next(
+                    (s.n_bars for s in schema.splits if s.segment == "train"),
+                    round(len(df) * TRAIN_FRACTION),
+                )
+                df.iloc[:train_n].to_csv(data_path)
+                schema_path = workdir / "schema.json"
+                schema_path.write_text(
+                    json.dumps(schema.to_dict(), ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            else:
+                df.to_csv(data_path)
+
+            # SEC-REV010-6: pass a whitelist env to the third-party rdagent CLI.
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "VIRTUAL_ENV": os.environ.get("VIRTUAL_ENV", ""),
+                "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
+                "LLM_BACKEND": llm_cfg["backend"],
+            }
+            if llm_cfg["model"]:
+                env["CHAT_MODEL"] = llm_cfg["model"]
+            if llm_cfg["api_base"]:
+                env["OPENAI_API_BASE"] = llm_cfg["api_base"]
+            for key in self.LLM_ENV_KEYS:
+                if key in os.environ:
+                    env[key] = os.environ[key]
+
+            cmd = [
+                cli_path,
+                "factor",
+                "--data",
+                str(data_path),
+                "--output",
+                str(out_path),
+                "--horizon",
+                str(self.config.forecast_horizon),
+                "--ic-threshold",
+                str(self.config.ic_threshold),
+            ]
+            # TimeoutExpired propagates to discover_factors (degrade to baseline).
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=self.config.cli_timeout_seconds,
+                env=env,
+                check=False,
             )
-            df.iloc[:train_n].to_csv(data_path)
-            # Audit file: what the LLM was told to design against. Never fed
-            # to the CLI as an argument (unknown external contract) — written
-            # alongside for humans/agents inspecting the run.
-            schema_path = workdir / "schema.json"
-            schema_path.write_text(
-                json.dumps(schema.to_dict(), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        else:
-            df.to_csv(data_path)
 
-        # SEC-REV010-6: pass a whitelist env to the third-party rdagent CLI
-        # instead of inheriting the full process env (which carries OKX keys,
-        # alert tokens, redis password). Only PATH plus the LLM_* keys the CLI
-        # actually consumes are forwarded; PATH is minimal so the venv python
-        # still resolves.
-        env = {
-            "PATH": os.environ.get("PATH", ""),
-            "VIRTUAL_ENV": os.environ.get("VIRTUAL_ENV", ""),
-            "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
-            "LLM_BACKEND": llm_cfg["backend"],
-        }
-        if llm_cfg["model"]:
-            env["CHAT_MODEL"] = llm_cfg["model"]
-        if llm_cfg["api_base"]:
-            env["OPENAI_API_BASE"] = llm_cfg["api_base"]
-        for key in self.LLM_ENV_KEYS:
-            if key in os.environ:
-                env[key] = os.environ[key]
+            if result.returncode != 0:
+                stderr_tail = (result.stderr or "").strip()[-500:]
+                raise ValueError(f"rdagent CLI exited {result.returncode}: {stderr_tail}")
 
-        cmd = [
-            cli_path,
-            "factor",
-            "--data",
-            str(data_path),
-            "--output",
-            str(out_path),
-            "--horizon",
-            str(self.config.forecast_horizon),
-            "--ic-threshold",
-            str(self.config.ic_threshold),
-        ]
-        # TimeoutExpired propagates to discover_factors (degrade to baseline).
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=self.config.cli_timeout_seconds,
-            env=env,
-            check=False,
-        )
-
-        if result.returncode != 0:
-            stderr_tail = (result.stderr or "").strip()[-500:]
-            raise ValueError(f"rdagent CLI exited {result.returncode}: {stderr_tail}")
-
-        try:
-            payload = json.loads(out_path.read_text(encoding="utf-8") or "[]")
-        except (json.JSONDecodeError, FileNotFoundError) as e:
-            raise ValueError(f"rdagent CLI output unreadable: {e}") from e
+            try:
+                payload = json.loads(out_path.read_text(encoding="utf-8") or "[]")
+            except (json.JSONDecodeError, FileNotFoundError) as e:
+                raise ValueError(f"rdagent CLI output unreadable: {e}") from e
 
         factors: list[DiscoveredFactor] = []
         for item in payload if isinstance(payload, list) else []:
@@ -397,11 +438,12 @@ class RDAgentRunner:
         return factors
 
     def _evaluate_alpha158_factors(self, df: pd.DataFrame) -> list[DiscoveredFactor]:
-        """Evaluate a baseline factor set against forward returns.
+        """Evaluate baseline causal factors strictly on the 70/30 chronological OOS slice.
 
-        Uses qlib's Alpha158 handler when available; falls back to a small
-        built-in factor set (returns/range/volatility) computed in pandas so
-        the method is unit-testable without a full qlib data environment.
+        Causal features are computed across the full history so rolling warmup
+        bars in the first 70% initialize the indicators cleanly, while IC /
+        rank-IC selection is measured exclusively on the held-out final 30%
+        OOS segment (W2-PR2 anti-leakage).
         """
         forward_returns = (
             df["close"]
@@ -409,18 +451,16 @@ class RDAgentRunner:
             .shift(-self.config.forecast_horizon)
         )
 
+        baseline_df = DefaultCanonicalFeaturePipeline().compute_preset(df, "rd_agent_baseline").df
+        oos_start = int(len(df) * TRAIN_FRACTION)
+        oos_fwd = forward_returns.iloc[oos_start:]
         candidates: dict[str, pd.Series] = {
-            "momentum_5": df["close"].pct_change(5),
-            "momentum_20": df["close"].pct_change(20),
-            "volatility_20": df["close"].pct_change().rolling(20).std(),
-            "range_20": (df["close"].rolling(20).max() - df["close"].rolling(20).min())
-            / df["close"].rolling(20).mean(),
-            "return_skew_20": df["close"].pct_change().rolling(20).skew(),
+            str(col): baseline_df[col].iloc[oos_start:] for col in baseline_df.columns
         }
 
         results: list[DiscoveredFactor] = []
         for name, factor in candidates.items():
-            aligned = pd.concat([factor, forward_returns], axis=1).dropna()
+            aligned = pd.concat([factor, oos_fwd], axis=1).dropna()
             if len(aligned) < 30:
                 results.append(DiscoveredFactor(name=name, formula=f"pandas:{name}"))
                 continue
@@ -438,7 +478,7 @@ class RDAgentRunner:
 
         selected = [f for f in results if f.selected]
         logger.info(
-            "RD-Agent baseline factor evaluation: %d/%d factors passed IC>%.3f gate",
+            "RD-Agent baseline OOS factor evaluation: %d/%d factors passed IC>%.3f gate",
             len(selected),
             len(results),
             self.config.ic_threshold,
@@ -521,45 +561,51 @@ def materialize_factor_frame(
     *,
     selected_only: bool = True,
 ) -> pd.DataFrame:
-    """Build a feature matrix from discovered baseline factor formulas.
+    """Build a feature matrix via Single-DAG CanonicalFeaturePipeline & AST allowlist.
 
-    Only the built-in ``pandas:<name>`` baseline set is materializable without
-    an external RD-Agent code emitter. Unknown formulas are skipped with a
-    warning so train can still fall back to IndicatorEngine features.
+    Materializes built-in ``pandas:<name>`` baseline factors and safe causal
+    AST-allowlisted expressions (no ``eval``/``exec``). Non-materializable or
+    unsafe expressions are skipped with a warning.
     """
     if df.empty or "close" not in df.columns:
         return pd.DataFrame()
 
-    catalog: dict[str, pd.Series] = {
-        "momentum_5": df["close"].pct_change(5),
-        "momentum_20": df["close"].pct_change(20),
-        "volatility_20": df["close"].pct_change().rolling(20).std(),
-        "range_20": (df["close"].rolling(20).max() - df["close"].rolling(20).min())
-        / df["close"].rolling(20).mean(),
-        "return_skew_20": df["close"].pct_change().rolling(20).skew(),
-    }
+    baseline_df = DefaultCanonicalFeaturePipeline().compute_preset(df, "rd_agent_baseline").df
+    catalog: dict[str, pd.Series] = {str(col): baseline_df[col] for col in baseline_df.columns}
 
     if factors is None:
-        names = list(catalog.keys())
-    else:
-        names = []
-        for f in factors:
-            if selected_only and not f.selected:
+        return baseline_df.dropna(how="all")
+
+    materialized: dict[str, pd.Series] = {}
+    for f in factors:
+        if selected_only and not f.selected:
+            continue
+        key = f.name
+        if f.formula.startswith("pandas:"):
+            key = f.formula.split("pandas:", 1)[1]
+        if key in catalog:
+            materialized[key] = catalog[key]
+            continue
+        if f.formula:
+            try:
+                materialized[f.name] = evaluate_safe_formula(f.formula, df)
                 continue
-            key = f.name
-            if f.formula.startswith("pandas:"):
-                key = f.formula.split("pandas:", 1)[1]
-            if key not in catalog:
+            except ValueError as exc:
                 logger.warning(
-                    "materialize_factor_frame: skip non-materializable factor %s (%s)",
+                    "materialize_factor_frame: skip non-materializable factor %s (%s): %s",
                     f.name,
                     f.formula,
+                    exc,
                 )
                 continue
-            names.append(key)
+        logger.warning(
+            "materialize_factor_frame: skip non-materializable factor %s (%s)",
+            f.name,
+            f.formula,
+        )
 
-    if not names:
+    if not materialized:
         return pd.DataFrame(index=df.index)
 
-    frame = pd.DataFrame({n: catalog[n] for n in names}, index=df.index)
+    frame = pd.DataFrame(materialized, index=df.index)
     return frame.dropna(how="all")

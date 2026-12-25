@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import threading
@@ -10,6 +12,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+from quantflow.signal.risk_engine import classify_override_governance
 
 # Cap each JSONL category file so it does not grow unbounded across a
 # long-running station session (events are appended per SIGNAL/ORDER/FILL/RISK).
@@ -30,8 +34,11 @@ _VALID_CATEGORIES: frozenset[str] = frozenset(
         "validation_runs",
         "session_events",
         "session_snapshots",
+        "human_overrides",
     }
 )
+
+GENESIS_OVERRIDE_HASH = "GENESIS"
 
 
 def _utc_now() -> str:
@@ -141,6 +148,130 @@ class StationHistoryStore:
 
     def list_session_snapshots(self, limit: int = 12) -> list[dict[str, Any]]:
         return self._list("session_snapshots", limit=limit, dedupe_key="session_id")
+
+    @staticmethod
+    def _compute_override_hash(record: dict[str, Any]) -> str:
+        """Compute deterministic SHA-256 hash over canonical override fields."""
+        canonical = {k: v for k, v in record.items() if k != "entry_hash"}
+        encoded = json.dumps(
+            canonical,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def verify_human_override_chain(self) -> tuple[bool, list[dict[str, Any]]]:
+        """Verify the append-only SHA-256 hash chain of ``human_overrides.jsonl``."""
+        path = self.base_dir / "human_overrides.jsonl"
+        with self._io_lock:
+            if not path.exists():
+                return True, []
+            lines = path.read_text(encoding="utf-8").splitlines()
+
+        records: list[dict[str, Any]] = []
+        expected_prev = GENESIS_OVERRIDE_HASH
+        for raw_line in lines:
+            if not raw_line.strip():
+                continue
+            try:
+                entry = json.loads(raw_line)
+            except json.JSONDecodeError:
+                return False, records
+            if not isinstance(entry, dict):
+                return False, records
+            if entry.get("prev_hash") != expected_prev:
+                return False, records
+            stored_hash = str(entry.get("entry_hash", ""))
+            computed_hash = self._compute_override_hash(entry)
+            if not stored_hash or not hmac.compare_digest(stored_hash, computed_hash):
+                return False, records
+            records.append(entry)
+            expected_prev = stored_hash
+        return True, records
+
+    def human_override_summary(self, *, window: int = 100) -> dict[str, Any]:
+        """Return rolling override rate, governance state (NORMAL/LIMIT/BLOCK), and chain validity."""
+        chain_valid, records = self.verify_human_override_chain()
+        recent = records[-window:] if window > 0 else records
+        sample_count = len(recent)
+        override_count = sum(
+            1
+            for item in recent
+            if str(item.get("decision", "")).lower() in {"overridden", "rejected"}
+        )
+        override_rate = override_count / sample_count if sample_count > 0 else 0.0
+        governance_state = classify_override_governance(override_rate, sample_count)
+        last = records[-1] if records else None
+        return {
+            "entry_hash": str(last["entry_hash"]) if last else GENESIS_OVERRIDE_HASH,
+            "prev_hash": str(last["prev_hash"]) if last else GENESIS_OVERRIDE_HASH,
+            "override_rate": round(override_rate, 6),
+            "governance_state": governance_state,
+            "sample_count": sample_count,
+            "override_count": override_count,
+            "chain_valid": chain_valid,
+            "server_time_utc": _utc_now(),
+        }
+
+    def append_human_override(
+        self,
+        *,
+        decision: str,
+        strategy_id: str,
+        symbol: str,
+        reason: str,
+        signal_id: str | None = None,
+        emergency: bool = False,
+        operator_id: str | None = None,
+        window: int = 100,
+    ) -> dict[str, Any]:
+        """Append a hash-chained human override audit record and return updated summary."""
+        path = self.base_dir / "human_overrides.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self._io_lock:
+            chain_valid, existing = self.verify_human_override_chain()
+            prev_hash = str(existing[-1]["entry_hash"]) if existing else GENESIS_OVERRIDE_HASH
+            record: dict[str, Any] = {
+                "record_id": f"override-{uuid4().hex[:12]}",
+                "created_at": _utc_now(),
+                "decision": decision,
+                "signal_id": signal_id,
+                "strategy_id": strategy_id,
+                "symbol": symbol,
+                "reason": reason[:256],
+                "emergency": bool(emergency),
+                "operator_id": operator_id,
+                "prev_hash": prev_hash,
+            }
+            record["entry_hash"] = self._compute_override_hash(record)
+            line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+            records = [*existing, record]
+
+        recent = records[-window:] if window > 0 else records
+        sample_count = len(recent)
+        override_count = sum(
+            1
+            for item in recent
+            if str(item.get("decision", "")).lower() in {"overridden", "rejected"}
+        )
+        override_rate = override_count / sample_count if sample_count > 0 else 0.0
+        governance_state = classify_override_governance(override_rate, sample_count)
+        return {
+            "entry_hash": record["entry_hash"],
+            "prev_hash": record["prev_hash"],
+            "override_rate": round(override_rate, 6),
+            "governance_state": governance_state,
+            "sample_count": sample_count,
+            "override_count": override_count,
+            "chain_valid": chain_valid,
+            "server_time_utc": record["created_at"],
+        }
+
+    def list_human_overrides(self, limit: int = 50) -> list[dict[str, Any]]:
+        return self._list("human_overrides", limit=limit)
 
     def save_workbench_state(self, payload: dict[str, Any]) -> dict[str, Any]:
         record = dict(payload)

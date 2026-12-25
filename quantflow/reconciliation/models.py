@@ -7,9 +7,13 @@ discrepancy detection, and reconciliation reporting.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 class DiscrepancyType(Enum):
@@ -31,7 +35,7 @@ class PositionSnapshot:
     """
 
     positions: dict[str, Any] = field(default_factory=dict)
-    timestamp: datetime = field(default_factory=datetime.utcnow)
+    timestamp: datetime = field(default_factory=_utc_now)
     source: str = "unknown"  # "local" or "exchange"
 
     def to_dict(self) -> dict[str, Any]:
@@ -64,7 +68,7 @@ class Discrepancy:
     local_value: float | None = None
     exchange_value: float | None = None
     details: dict[str, Any] = field(default_factory=dict)
-    detected_at: datetime = field(default_factory=datetime.utcnow)
+    detected_at: datetime = field(default_factory=_utc_now)
 
     @property
     def severity_score(self) -> float:
@@ -140,7 +144,7 @@ class DailyReconReport:
     local_snapshot: PositionSnapshot
     exchange_snapshot: PositionSnapshot
     discrepancies: DiscrepancySet
-    reconciled_at: datetime = field(default_factory=datetime.utcnow)
+    reconciled_at: datetime = field(default_factory=_utc_now)
     reconciliation_id: str = ""
     duration_seconds: float = 0.0
     status: str = "completed"  # "completed", "failed", "partial"

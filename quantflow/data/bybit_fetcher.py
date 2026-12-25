@@ -119,11 +119,8 @@ class BybitFetcher:
             raise DataError(f"Invalid timeframe: {timeframe}.")
 
         cat = category or self._category
-        # RV-007-004: set unconditionally — a conditional write left the shared
-        # exchange stuck on the last non-default category (silent cross-market
-        # data), and concurrent multi-category calls would race on this dict.
-        self._exchange.options["defaultType"] = cat
-
+        # W1-PR2: pass per-call category via params instead of mutating shared
+        # self._exchange.options["defaultType"], eliminating concurrent races.
         from quantflow.data.fetcher import fetch_ohlcv_paginated
 
         return await fetch_ohlcv_paginated(
@@ -135,4 +132,5 @@ class BybitFetcher:
             limit,
             page_max=BYBIT_KLINE_PAGE_MAX,
             log_prefix="Bybit fetched",
+            params={"category": cat},
         )

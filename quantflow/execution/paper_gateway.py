@@ -1,4 +1,4 @@
-"""Paper Gateway — local simulated exchange for paper trading."""
+"""Paper Gateway — conservative local simulated exchange for paper trading (W2-PR1)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import asyncio
 import contextlib
 import inspect
 import logging
-import time
 from typing import Any
 
+from quantflow.common.clock import Clock, SystemClock
 from quantflow.common.models import Order, OrderStatus, Position
 from quantflow.common.validators import POSITION_EPSILON, validate_quantity, validate_symbol
 from quantflow.execution.gateway_base import GatewayBase, OpenOrder
@@ -17,34 +17,35 @@ logger = logging.getLogger(__name__)
 
 
 class PaperGateway(GatewayBase):
-    """Simulated gateway for paper trading with slippage and fees.
+    """Conservative simulated gateway for paper trading with slippage, fees, and limit book.
 
-    Orders are filled immediately at the current price plus slippage.
-    Suitable for strategy validation before going live.
+    W2-PR1 fidelity upgrades:
+    - ``reduceOnly`` rejects both flat accounts and same-direction position increases.
+    - ``partial_fill_ratio`` is applied *before* updating local ``_positions`` so the
+      gateway view never overstates filled quantity.
+    - Limit orders check price crossing against known market price/BBO, rest in
+      ``_open_orders`` (``OrderStatus.ACCEPTED``) when not triggered, and charge
+      ``_maker_fee`` instead of ``_taker_fee``.
+    - ``query_open_orders`` returns resting/partially-filled orders; ``cancel_order``
+      and ``cancel_all_orders`` remove them cleanly.
     """
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any] | None = None,
+        *,
+        clock: Clock | None = None,
+    ) -> None:
         cfg = config or {}
-        # Clamp config-driven rates to a sane non-negative range so a malformed
-        # config (negative fee / slippage > 1) cannot inflate equity or invert
-        # fill direction (SEC-L3). These are simulator parameters, not user
-        # input, but defense-in-depth: never trust a raw dict value.
+        self._clock: Clock = clock or SystemClock()
         self._slippage = max(0.0, min(float(cfg.get("slippage", 0.001)), 0.5))
         self._maker_fee = max(0.0, float(cfg.get("maker_fee", 0.0008)))
         self._taker_fee = max(0.0, float(cfg.get("taker_fee", 0.001)))
         self._initial_capital = float(cfg.get("initial_capital", 1_000_000.0))
-        # M4-5.15: opt-in partial fill simulation for limit orders. When set
-        # (e.g. 0.3), limit orders fill only that fraction on first submission,
-        # returning PARTIAL status. Default None = all orders fill completely
-        # (existing behavior, byte-for-byte baseline preserved).
         raw_ratio = cfg.get("partial_fill_ratio")
         self._partial_fill_ratio: float | None = (
             max(0.01, min(float(raw_ratio), 0.99)) if raw_ratio is not None else None
         )
-        # W16: opt-in BBO (bid/ask) fill model. Default OFF preserves last-price
-        # + flat slippage (byte-stable for B0 paper / existing tests).
-        # When enabled, market buys fill at ask and sells at bid (optional extra
-        # slip still applied). Missing BBO falls back to legacy last-price path.
         ob = cfg.get("orderbook_fill")
         if not isinstance(ob, dict):
             ob = {}
@@ -55,38 +56,35 @@ class PaperGateway(GatewayBase):
             0.0,
             min(float(ob.get("extra_slippage", cfg.get("orderbook_extra_slippage", 0.0))), 0.5),
         )
-        # OSS uplift: BBO max age (seconds). 0 = no age gate (default).
-        # When orderbook_fill is on and max_age > 0, stale BBO rejects the fill
-        # (binance-deribit market_ready pattern) instead of using rotten touch.
         self._bbo_max_age_sec = max(
             0.0,
             float(ob.get("bbo_max_age_sec", cfg.get("bbo_max_age_sec", 0.0)) or 0.0),
         )
-        # ISS-20260720-004 Wave 2: PaperGateway no longer keeps a cash ledger.
-        # _positions remains as the gateway's local exchange view (query_positions
-        # / reduceOnly caps); cash is owned solely by L4 PortfolioManager.
         self._positions: dict[str, Position] = {}
+        self._open_orders: dict[str, tuple[Order, float, float]] = {}  # oid -> (order, rem, ts)
         self._order_counter = 0
-        self._prices: dict[str, float] = {}  # symbol → last known price
-        # symbol → (bid, ask) when orderbook fill is used
+        self._prices: dict[str, float] = {}
         self._bbo: dict[str, tuple[float, float]] = {}
-        self._bbo_ts: dict[str, float] = {}  # monotonic seconds at last update
-        # ISS-003: mock WebSocket subscription task (paper mode simulates a
-        # push feed by periodically emitting local position state).
+        self._bbo_ts: dict[str, float] = {}
         self._ws_task: asyncio.Task[Any] | None = None
+
+    def set_clock(self, clock: Clock) -> None:
+        """Bind a deterministic or custom clock after construction."""
+        self._clock = clock
 
     async def connect(self, config: dict[str, Any] | None = None) -> None:
         self._positions.clear()
+        self._open_orders.clear()
         logger.info(
-            "PaperGateway connected: slippage=%.4f, taker_fee=%.4f, orderbook_fill=%s",
+            "PaperGateway connected: slippage=%.4f, taker_fee=%.4f, maker_fee=%.4f, "
+            "orderbook_fill=%s",
             self._slippage,
             self._taker_fee,
+            self._maker_fee,
             self._orderbook_fill_enabled,
         )
 
     async def disconnect(self) -> None:
-        # ISS-003: cancel any active mock WebSocket loop before tearing down
-        # so no orphaned task keeps emitting after the session ends.
         if self._ws_task is not None and not self._ws_task.done():
             self._ws_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -95,32 +93,18 @@ class PaperGateway(GatewayBase):
         logger.info("PaperGateway disconnected. Open positions: %d", len(self._positions))
 
     async def send_order(self, order: Order) -> str:
-        """Simulate order fill with slippage and fees."""
-        # Symmetric choke point with OKXGateway (odyssey-review SEC finding):
-        # validate quantity/symbol here too so a NaN/malformed value from the
-        # paper signal path cannot reach fill math (notional = price * quantity)
-        # and propagate NaN equity into the snapshot/JSONL persistence path.
+        """Simulate conservative order execution with slippage, fees, and limit resting."""
         validate_quantity(order.quantity)
         validate_symbol(order.symbol)
         self._order_counter += 1
         order_id = f"paper-{self._order_counter}"
+        order.order_id = order_id
 
         symbol = order.symbol
         side = order.side.value
         quantity = order.quantity
         price = order.price
-
-        fill_price = self._resolve_fill_price(symbol, side, order_price=price)
-        if fill_price <= 0:
-            # No reference price: reject explicitly and log so the dropped order
-            # is visible (CORR-L3 — the previous path set REJECTED silently,
-            # making a stream of failed fills look like inactivity).
-            logger.warning(
-                "Paper order REJECTED: no fill price for %s (order_id=%s)", symbol, order_id
-            )
-            order.status = OrderStatus.REJECTED
-            order.order_id = order_id
-            return order_id
+        is_limit = order.order_type == "limit"
 
         if self._orderbook_fill_enabled and self._bbo_stale(symbol):
             logger.warning(
@@ -130,16 +114,9 @@ class PaperGateway(GatewayBase):
                 order_id,
             )
             order.status = OrderStatus.REJECTED
-            order.order_id = order_id
             return order_id
 
-        # ISS-021 (parity): honor reduceOnly so paper matches live exchange
-        # semantics. A reduceOnly SELL may only flatten an existing long (never
-        # flip into a new short); a reduceOnly BUY may only flatten a short.
-        # Without this, paper _update_position would flip the position while a
-        # live OKX reduceOnly order is rejected at the exchange — paper showed a
-        # phantom short that live never opened. Cap the fill to |held|; if there
-        # is no position to reduce, reject (the exchange would).
+        # W2-PR1 conservative reduceOnly: reject flat AND same-direction increases.
         if order.params.get("reduceOnly"):
             held = self._positions.get(symbol)
             held_qty = held.quantity if held is not None else 0.0
@@ -150,126 +127,207 @@ class PaperGateway(GatewayBase):
                     order_id,
                 )
                 order.status = OrderStatus.REJECTED
-                order.order_id = order_id
                 return order_id
-            if side == "buy" and held_qty < 0:
-                quantity = min(quantity, abs(held_qty))
-            elif side == "sell" and held_qty > 0:
-                quantity = min(quantity, held_qty)
-            # else: same-direction reduceOnly is a no-op-ish case (e.g. SELL on a
-            # short); leave quantity unchanged — _update_position handles it.
+            if (side == "buy" and held_qty > 0) or (side == "sell" and held_qty < 0):
+                logger.warning(
+                    "Paper reduceOnly order REJECTED: same-direction increase %s on held=%.6f "
+                    "for %s (order_id=%s)",
+                    side,
+                    held_qty,
+                    symbol,
+                    order_id,
+                )
+                order.status = OrderStatus.REJECTED
+                return order_id
+            quantity = min(quantity, abs(held_qty))
 
-        # Slippage: legacy path applies flat slip on last/mid; orderbook path
-        # already used bid/ask as the touch — only optional extra_slip applies.
-        if self._orderbook_fill_enabled and symbol in self._bbo:
-            extra = self._orderbook_extra_slip
-            if extra > 0:
-                slip_mult = 1 + extra if side == "buy" else 1 - extra
-                fill_price *= slip_mult
+        if is_limit:
+            market_ref = self._market_reference_price(symbol, side)
+            if price is not None and float(price) > 0:
+                limit_px = float(price)
+                if market_ref > 0:
+                    triggered = (side == "buy" and market_ref <= limit_px) or (
+                        side == "sell" and market_ref >= limit_px
+                    )
+                    if not triggered:
+                        order.status = OrderStatus.ACCEPTED
+                        order.filled_quantity = 0.0
+                        order.filled_price = 0.0
+                        order.fee = 0.0
+                        self._open_orders[order_id] = (order, quantity, self._clock.now_s())
+                        logger.info(
+                            "Paper limit order resting OPEN: %s %s %.6f @ %.2f (mkt=%.2f)",
+                            side,
+                            symbol,
+                            quantity,
+                            limit_px,
+                            market_ref,
+                        )
+                        return order_id
+                    fill_price = (
+                        min(market_ref, limit_px) if side == "buy" else max(market_ref, limit_px)
+                    )
+                else:
+                    fill_price = limit_px
+            else:
+                fill_price = market_ref
+            if fill_price <= 0:
+                logger.warning(
+                    "Paper order REJECTED: no fill price for %s (order_id=%s)", symbol, order_id
+                )
+                order.status = OrderStatus.REJECTED
+                return order_id
+            fee_rate = self._maker_fee
         else:
-            slip_mult = 1 + self._slippage if side == "buy" else 1 - self._slippage
-            fill_price *= slip_mult
+            fill_price = self._resolve_fill_price(symbol, side, order_price=price)
+            if fill_price <= 0:
+                logger.warning(
+                    "Paper order REJECTED: no fill price for %s (order_id=%s)", symbol, order_id
+                )
+                order.status = OrderStatus.REJECTED
+                return order_id
+            if self._orderbook_fill_enabled and symbol in self._bbo:
+                extra = self._orderbook_extra_slip
+                if extra > 0:
+                    slip_mult = 1 + extra if side == "buy" else 1 - extra
+                    fill_price *= slip_mult
+            else:
+                slip_mult = 1 + self._slippage if side == "buy" else 1 - self._slippage
+                fill_price *= slip_mult
+            fee_rate = self._taker_fee
 
-        # Calculate fees
-        notional = fill_price * quantity
-        fee = notional * self._taker_fee
+        # W2-PR1: compute partial fill quantity BEFORE updating local _positions!
+        is_partial = is_limit and self._partial_fill_ratio is not None
+        fill_qty = (
+            quantity * self._partial_fill_ratio
+            if is_partial and self._partial_fill_ratio is not None
+            else quantity
+        )
+        fee = fill_price * fill_qty * fee_rate
 
-        # ISS-20260720-004 Wave 2: PaperGateway no longer maintains a cash book.
-        # L4 PortfolioManager (the authoritative book) is updated once by
-        # ExecutionEngine.submit (fee included), so fee is not double-counted and
-        # there is no third cash ledger to drift. PaperGateway retains a local
-        # _positions view only for the gateway contract (query_positions /
-        # reduceOnly caps) — mirroring how OKXGateway exposes the exchange's
-        # position view without owning the L4 book.
-
-        # Update the gateway's local position view (reduceOnly caps + query_positions).
         self._update_position(
             symbol,
-            quantity if side == "buy" else -quantity,
+            fill_qty if side == "buy" else -fill_qty,
             fill_price,
             strategy_id=order.strategy_id,
         )
         self._prices[symbol] = fill_price
 
         logger.info(
-            "Paper fill: %s %s %.6f @ %.2f (fee=%.2f)", side, symbol, quantity, fill_price, fee
+            "Paper fill: %s %s %.6f/%.6f @ %.2f (fee=%.4f, type=%s)",
+            side,
+            symbol,
+            fill_qty,
+            quantity,
+            fill_price,
+            fee,
+            order.order_type,
         )
 
-        order.order_id = order_id
-        # M4-5.15: simulate partial fill for limit orders when configured.
-        if self._partial_fill_ratio is not None and order.order_type == "limit":
-            fill_qty = quantity * self._partial_fill_ratio
-            order.status = OrderStatus.PARTIAL
-            order.filled_quantity = fill_qty
-            order.filled_price = fill_price
-            order.fee = fill_qty * fill_price * self._taker_fee
-            return order_id
-        order.status = OrderStatus.FILLED
-        order.filled_quantity = quantity
+        order.filled_quantity = fill_qty
         order.filled_price = fill_price
         order.fee = fee
+        if is_partial:
+            order.status = OrderStatus.PARTIAL
+            remaining = max(0.0, quantity - fill_qty)
+            self._open_orders[order_id] = (order, remaining, self._clock.now_s())
+            return order_id
+
+        order.status = OrderStatus.FILLED
         return order_id
 
+    def match_open_orders(self, symbol: str, market_price: float) -> list[Order]:
+        """Match and fill resting limit orders for ``symbol`` triggered by ``market_price``."""
+        filled: list[Order] = []
+        for oid, (order, remaining, _ts) in list(self._open_orders.items()):
+            if order.symbol != symbol or order.price is None:
+                continue
+            limit_px = float(order.price)
+            side = order.side.value
+            triggered = (side == "buy" and market_price <= limit_px) or (
+                side == "sell" and market_price >= limit_px
+            )
+            if not triggered:
+                continue
+            exec_px = min(market_price, limit_px) if side == "buy" else max(market_price, limit_px)
+            add_fee = remaining * exec_px * self._maker_fee
+            self._update_position(
+                symbol,
+                remaining if side == "buy" else -remaining,
+                exec_px,
+                strategy_id=order.strategy_id,
+            )
+            self._prices[symbol] = exec_px
+            prev_qty = order.filled_quantity
+            total_qty = prev_qty + remaining
+            order.filled_price = (
+                (order.filled_price * prev_qty + exec_px * remaining) / total_qty
+                if prev_qty > 0
+                else exec_px
+            )
+            order.filled_quantity = total_qty
+            order.fee += add_fee
+            order.status = OrderStatus.FILLED
+            del self._open_orders[oid]
+            filled.append(order)
+        return filled
+
     async def cancel_order(self, order_id: str, symbol: str = "") -> bool:
-        # ISS-042 (RP4): validate at every gateway entry, symmetric with
-        # send_order — even though paper cancel is a no-op, keeping the choke
-        # point on every method prevents a future regression if cancel grows
-        # logic. Mirror okx_gateway.cancel_order.
         if symbol:
             validate_symbol(symbol)
-        # Paper orders fill instantly — nothing to cancel
-        logger.debug("Paper cancel: %s (orders fill instantly, nothing to cancel)", order_id)
+        entry = self._open_orders.pop(order_id, None)
+        if entry is not None:
+            entry[0].status = OrderStatus.CANCELLED
+            logger.info("Paper cancel: cancelled resting order %s", order_id)
+        else:
+            logger.debug("Paper cancel: %s (not in open book)", order_id)
         return True
 
     async def cancel_all_orders(self, symbol: str | None = None) -> list[bool]:
-        # ISS-042 (RP4): symmetric validate_symbol on the cancel path.
         if symbol is not None:
             validate_symbol(symbol)
-        return []
+        results: list[bool] = []
+        for oid, (order, _rem, _ts) in list(self._open_orders.items()):
+            if symbol is None or order.symbol == symbol:
+                order.status = OrderStatus.CANCELLED
+                del self._open_orders[oid]
+                results.append(True)
+        return results
 
     async def query_positions(self) -> list[Position]:
         return list(self._positions.values())
 
     async def query_open_orders(self, symbol: str) -> list[OpenOrder]:
-        """Query open orders from paper exchange.
-
-        ISS-20260720-004 (Reconciliation): Paper orders fill instantly on
-        submission, so there are never any open orders in paper mode.
-        Returns empty list — symmetric with OKXGateway.fetch_open_orders()
-        which returns exchange-side open orders.
-
-        When partial_fill_ratio is configured (M4-5.15), partially filled
-        limit orders could theoretically remain open, but the current
-        implementation does not track them as persistent open orders.
-        """
-        return []
+        """Return resting/partially-filled open limit orders for ``symbol``."""
+        if symbol:
+            validate_symbol(symbol)
+        open_list: list[OpenOrder] = []
+        for oid, (order, _rem, ts) in self._open_orders.items():
+            if not symbol or order.symbol == symbol:
+                open_list.append(
+                    OpenOrder(
+                        id=oid,
+                        symbol=order.symbol,
+                        side=order.side.value,
+                        order_type=order.order_type,
+                        price=float(order.price or 0.0),
+                        filled_amount=float(order.filled_quantity),
+                        status="open",
+                        timestamp=ts,
+                    )
+                )
+        return open_list
 
     async def subscribe(self, channel: str, callback: Any = None) -> None:
-        """Mock WebSocket subscription — pushes local book data periodically.
-
-        For paper trading: simulates a WebSocket feed by emitting the current
-        local position state to *callback* every second.  Works without
-        ccxt.pro (paper mode has no real exchange connection).
-
-        Supported channels: ``'ohlcv'``.  Any other channel is a silent no-op
-        so callers can issue speculative subscribes without error handling.
-        """
         if channel == "ohlcv" and callback is not None:
             self._ws_task = asyncio.create_task(self._mock_ohlcv_loop(callback))
         else:
             logger.debug("PaperGateway.subscribe('%s'): no-op (channel or callback)", channel)
 
     async def _mock_ohlcv_loop(self, callback: Any) -> None:
-        """Push synthetic OHLCV bars derived from local position prices.
-
-        Each tick emits one bar per tracked symbol using the last known price
-        as all four OHLC fields — enough for downstream consumers that only
-        read ``close`` (most indicators / signal generators) while making the
-        bar structurally valid for any OHLCV-aware pipeline.
-        """
         while True:
             await asyncio.sleep(1.0)
-            ts = int(asyncio.get_event_loop().time() * 1000)
+            ts = self._clock.now_ms()
             for _symbol, pos in list(self._positions.items()):
                 price = pos.current_price
                 bar = [[ts, price, price, price, price, 0.0]]
@@ -279,18 +337,10 @@ class PaperGateway(GatewayBase):
                     callback(bar)
 
     def update_market_price(self, symbol: str, price: float) -> None:
-        """Update last known price for a symbol (called by data feed).
-
-        Overrides the GatewayBase no-op (odyssey-improve ARCH-M2) so
-        ExecutionEngine.update_market_price calls a declared method instead
-        of duck-typing ``update_price`` past the interface.
-        """
+        """Update last known price for a symbol (called by data feed)."""
         self._prices[symbol] = price
         pos = self._positions.get(symbol)
         if pos is not None:
-            # ISS-20260723-002: route through Position.with_current_price —
-            # the unrealized-PnL formula now has a single owner
-            # (common/models.py), shared with PortfolioManager.
             self._positions[symbol] = pos.with_current_price(price)
 
     def update_orderbook(
@@ -301,11 +351,7 @@ class PaperGateway(GatewayBase):
         *,
         mid_to_last: bool = True,
     ) -> None:
-        """Push best bid/ask for optional orderbook fill (W16).
-
-        No-op effect on fills unless ``orderbook_fill.enabled`` is true.
-        Invalid/crossed books are ignored (keep previous BBO).
-        """
+        """Push best bid/ask for optional orderbook fill (W16)."""
         try:
             b = float(bid)
             a = float(ask)
@@ -320,19 +366,27 @@ class PaperGateway(GatewayBase):
             )
             return
         self._bbo[symbol] = (b, a)
-        self._bbo_ts[symbol] = time.monotonic()
+        self._bbo_ts[symbol] = self._clock.monotonic_s()
         if mid_to_last:
             mid = (b + a) / 2.0
             self.update_market_price(symbol, mid)
 
     def _bbo_stale(self, symbol: str) -> bool:
-        """True when orderbook fill is on, max_age>0, and BBO too old or missing."""
         if not self._orderbook_fill_enabled or self._bbo_max_age_sec <= 0:
             return False
         if symbol not in self._bbo:
             return True
-        age = time.monotonic() - float(self._bbo_ts.get(symbol, 0.0))
+        age = self._clock.monotonic_s() - float(self._bbo_ts.get(symbol, 0.0))
         return age > self._bbo_max_age_sec
+
+    def _market_reference_price(self, symbol: str, side: str) -> float:
+        """Current known market touch/last price (0.0 if none observed yet)."""
+        if self._orderbook_fill_enabled:
+            bbo = self._bbo.get(symbol)
+            if bbo is not None:
+                bid, ask = bbo
+                return float(ask) if side == "buy" else float(bid)
+        return float(self._prices.get(symbol, 0.0) or 0.0)
 
     def _resolve_fill_price(
         self,
@@ -375,13 +429,10 @@ class PaperGateway(GatewayBase):
             del self._positions[symbol]
             return
 
-        # Update average entry price (when adding to position)
         if (quantity > 0 and existing.quantity > 0) or (quantity < 0 and existing.quantity < 0):
             total_cost = existing.entry_price * abs(existing.quantity) + price * abs(quantity)
             avg_price = total_cost / abs(new_qty)
         elif existing.quantity * new_qty < 0:
-            # Position flipped direction — new leg starts at the fill price so
-            # P&L is not inverted on the new short/long.
             avg_price = price
         else:
             avg_price = existing.entry_price

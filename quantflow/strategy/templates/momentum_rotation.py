@@ -62,6 +62,8 @@ class MomentumRotationStrategy(StrategyBase):
             return
 
         if self._bar_count % self._rebalance_interval != 0:
+            if self._in_position:
+                self._check_position_exits(ctx, bar)
             return
 
         df = self._bars_to_df()
@@ -74,6 +76,7 @@ class MomentumRotationStrategy(StrategyBase):
 
         last_idx = len(entries) - 1
         symbol = bar.symbol
+        entered_this_bar = False
 
         if entries.iloc[last_idx] and not self._in_position:
             ctx.emit_signal(
@@ -83,6 +86,7 @@ class MomentumRotationStrategy(StrategyBase):
             self._in_position = True
             self._entry_price = bar.close
             self._bars_since_entry = 0
+            entered_this_bar = True
         elif exits.iloc[last_idx] and self._in_position:
             ctx.emit_signal(
                 symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
@@ -90,8 +94,9 @@ class MomentumRotationStrategy(StrategyBase):
             self._current_positions.pop(symbol, None)
             self._in_position = False
 
-        # on_bar exit mechanisms
-        self._check_position_exits(ctx, bar)
+        # on_bar exit mechanisms (skip on the entry bar itself)
+        if self._in_position and not entered_this_bar:
+            self._check_position_exits(ctx, bar)
 
     def generate_signals(self, df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         if len(df) < self._lookback:
@@ -209,6 +214,7 @@ class MomentumRotationStrategy(StrategyBase):
                 ctx.emit_signal(
                     bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
                 )
+                self._current_positions.pop(bar.symbol, None)
                 self._in_position = False
                 return
 
@@ -218,6 +224,7 @@ class MomentumRotationStrategy(StrategyBase):
             ctx.emit_signal(
                 bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
             )
+            self._current_positions.pop(bar.symbol, None)
             self._in_position = False
             return
 
@@ -226,6 +233,7 @@ class MomentumRotationStrategy(StrategyBase):
             ctx.emit_signal(
                 bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
             )
+            self._current_positions.pop(bar.symbol, None)
             self._in_position = False
 
     def _bars_to_df(self) -> pd.DataFrame:

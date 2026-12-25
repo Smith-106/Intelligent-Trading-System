@@ -155,6 +155,7 @@ class TestCaptureTaskOutcome:
         runtime = MagicMock(spec=SessionRuntime)
         runtime.session_id = "test-session"
         runtime.last_error = None
+        runtime._crash_log_count = 0
 
         # Create a completed task with exception
         async def failing():
@@ -167,11 +168,13 @@ class TestCaptureTaskOutcome:
         finally:
             loop.close()
 
-        # _capture_task_outcome checks the result and records error
+        # _capture_task_outcome checks the result and records error (first 3 + repeat >3)
         with patch.object(manager, "_record_lifecycle_event") as mock_record:
-            manager._capture_task_outcome(task, runtime)
+            for _ in range(4):
+                manager._capture_task_outcome(task, runtime)
             assert runtime.last_error == "test error"
-            mock_record.assert_called_once()
+            assert runtime._crash_log_count == 4
+            assert mock_record.call_count == 4
 
 
 class TestSessionHistoryWithActiveRuntime:
@@ -321,7 +324,7 @@ class TestDashboardPayloadDegradedAndKillSwitch:
         runtime.last_error = "connection lost"
         runtime.started_at = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC).isoformat()
 
-        snapshot = {
+        snapshot: dict[str, object] = {
             "running": False,
             "last_error": "connection lost",
             "portfolio": {"equity": 100000, "cash": 50000, "market_value": 50000},
@@ -330,7 +333,7 @@ class TestDashboardPayloadDegradedAndKillSwitch:
             "positions": [],
             "open_orders": [],
         }
-        events = []
+        events: list[object] = []
 
         result = manager._dashboard_payload(runtime, snapshot, events)
         assert result["status_label"] == "Degraded"
@@ -353,7 +356,7 @@ class TestDashboardPayloadDegradedAndKillSwitch:
         runtime.last_error = None
         runtime.started_at = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC).isoformat()
 
-        snapshot = {
+        snapshot: dict[str, object] = {
             "running": False,
             "last_error": None,
             "portfolio": {"equity": 100000, "cash": 50000, "market_value": 50000},
@@ -362,7 +365,7 @@ class TestDashboardPayloadDegradedAndKillSwitch:
             "positions": [],
             "open_orders": [],
         }
-        events = []
+        events: list[object] = []
 
         result = manager._dashboard_payload(runtime, snapshot, events)
         assert result["status_label"] == "Kill Switch"

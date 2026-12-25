@@ -76,8 +76,16 @@ def test_default_path_points_to_sealed_sot() -> None:
     )
 
 
-def test_load_sealed_panel_happy_path() -> None:
+def test_load_sealed_panel_happy_path(
+    sealed_panel_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The real sealed SoT loads with PAPER-GO / shared_risk_parity mapping."""
+    if not DEFAULT_RESEARCH_GO_PANEL_PATH.exists():
+        monkeypatch.setattr(
+            "quantflow.monitoring.research_go_panel.DEFAULT_RESEARCH_GO_PANEL_PATH",
+            sealed_panel_file,
+        )
     snapshot = load_research_go_panel()
     assert snapshot is not None
     assert snapshot.decision == "PAPER-GO"

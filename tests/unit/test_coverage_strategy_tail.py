@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import types
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -100,12 +101,12 @@ class TestSentimentTail:
 
 # ------------------------------------------------------------ model_registry
 class TestModelRegistryTail:
-    def test_constructor_mapping_readiness(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_constructor_mapping_readiness(self, tmp_path: Path) -> None:
         """L69-71: Mapping branch → PaperReadinessConfig.from_mapping."""
         reg = ModelRegistry(tmp_path / "registry", paper_readiness={"min_paper_days": 7})
         assert reg._paper_readiness.min_paper_days == 7
 
-    def test_promote_to_live_with_evidence(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_promote_to_live_with_evidence(self, tmp_path: Path) -> None:
         """L225: evidence not None branch on promote_to_live."""
         reg = ModelRegistry(tmp_path / "registry")
         reg.register("m1", "ModelCls", "hash123", {"passed": True, "decision": "GO"})

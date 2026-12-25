@@ -102,7 +102,7 @@ class TestOptimizerStrategyInterface:
 
         np.random.seed(42)
         n = 300
-        close = pd.Series(42000 + np.random.normal(0, 500, n).cumsum())
+        close = pd.Series(42000 + np.cumsum(np.random.normal(0, 500, n)))
         df = pd.DataFrame(
             {
                 "open": close,

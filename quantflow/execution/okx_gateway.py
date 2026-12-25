@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import math
+from collections.abc import Callable
 from typing import Any
 
 from quantflow.common.models import Order, OrderSide, OrderStatus, Position
@@ -54,6 +55,7 @@ class OKXGateway(GatewayBase):
         market_type: str = "spot",
         monitoring_sink: MonitoringSink | None = None,
         health_monitor: Any | None = None,
+        on_reconnect: Callable[[], None] | None = None,
     ) -> None:
         """Initialize the OKX gateway.
 
@@ -82,6 +84,9 @@ class OKXGateway(GatewayBase):
         self._sink: MonitoringSink = monitoring_sink or NullMonitoringSink()
         # T-s1-04: exchange health monitor (duck-typed; None = disabled).
         self._health_monitor: Any | None = health_monitor
+        # W1-PR3: post-reconnect hook so ExecutionEngine freezes new entries
+        # (TIER_2_CANCEL_ONLY) until reconciliation verifies exchange truth.
+        self._on_reconnect: Callable[[], None] | None = on_reconnect
         self._exchange: Any = None
         self._connected = False
         # DEF-REV011-A: last config passed to connect(); reused by
@@ -96,6 +101,10 @@ class OKXGateway(GatewayBase):
         # each loop so disconnect() can drain them cleanly.
         self._ws_tasks: list[asyncio.Task[Any]] = []
         self._running: bool = True
+
+    def set_on_reconnect(self, callback: Callable[[], None] | None) -> None:
+        """Register or clear post-reconnect reconciliation trigger callback."""
+        self._on_reconnect = callback
 
     async def connect(self, config: dict[str, Any] | None = None) -> None:
         import ccxt.async_support as ccxt
@@ -174,6 +183,12 @@ class OKXGateway(GatewayBase):
                 # T-s1-04: a successful reconnect is a healthy exchange
                 # interaction — feeds the breaker's recovery streak.
                 self._health_record_success()
+                # W1-PR3: freeze new entries until post-reconnect reconciliation.
+                if self._on_reconnect is not None:
+                    try:
+                        self._on_reconnect()
+                    except Exception as cb_err:
+                        logger.error("OKX on_reconnect callback failed: %s", _safe_error(cb_err))
                 return
             except Exception as e:
                 last_err = e
@@ -211,11 +226,12 @@ class OKXGateway(GatewayBase):
         # fill to the held quantity and rejects when there is nothing to
         # reduce, matching live exchange semantics (paper/live parity closed).
         params: dict[str, Any] = dict(order.params) if order.params else {}
-        # Idempotency (odyssey-improve REL-C2/SEC-H3): inject a clientOrderId so
-        # a retried submit after a network ambiguity is deduped by the exchange
-        # rather than producing a second live order. order_id is the local id.
-        if order.order_id and "clientOrderId" not in params:
-            params["clientOrderId"] = order.order_id
+        # Idempotency (odyssey-improve REL-C2/SEC-H3, W0-PR2): inject a
+        # clientOrderId (prefer explicit client_order_id over order_id) so a
+        # retried submit after a network ambiguity is deduped by the exchange.
+        client_oid = order.client_order_id or order.order_id
+        if client_oid and "clientOrderId" not in params:
+            params["clientOrderId"] = client_oid
         try:
             result = await asyncio.wait_for(
                 self._exchange.create_order(
@@ -325,11 +341,13 @@ class OKXGateway(GatewayBase):
             logger.info("OKX cancel all: %d orders", len(ids))
             return [True] * len(ids)
         except TimeoutError as e:
+            self._record_disconnect("timeout")
             logger.error("OKX cancel all timed out")
             raise GatewayError("cancel_all_orders timed out") from e
         except Exception as e:
+            self._record_disconnect("error")
             logger.error("OKX cancel all failed: %s", _safe_error(e))
-            return []
+            raise GatewayError("cancel_all_orders failed") from e
 
     async def query_positions(self) -> list[Position]:
         """Query open positions from the exchange.
@@ -394,6 +412,11 @@ class OKXGateway(GatewayBase):
         orders: list[OpenOrder] = []
         for o in raw:
             try:
+                raw_ts = float(o.get("timestamp", 0) or 0)
+                # CCXT unified timestamps are epoch milliseconds; normalize to
+                # epoch seconds so ReconciliationEngine (time.time() - ts) uses
+                # matching units (W0-PR2).
+                ts_seconds = raw_ts / 1000.0 if raw_ts > 1e11 else raw_ts
                 orders.append(
                     OpenOrder(
                         id=str(o.get("id", "")),
@@ -403,7 +426,7 @@ class OKXGateway(GatewayBase):
                         price=float(o.get("price", 0) or 0),
                         filled_amount=float(o.get("filled", 0) or 0),
                         status=str(o.get("status", "open")),
-                        timestamp=float(o.get("timestamp", 0) or 0),
+                        timestamp=ts_seconds,
                     )
                 )
             except (TypeError, ValueError) as e:
@@ -501,14 +524,22 @@ class OKXGateway(GatewayBase):
             if not all(math.isfinite(v) for v in (qty, entry, mark, upnl)):
                 logger.warning("OKX skipping non-finite position row: %s", p.get("symbol"))
                 continue
-            # abs() preserves short positions (qty<0) instead of dropping them.
-            # The sign carries direction; Position.quantity is magnitude and
-            # direction is encoded in OrderSide at the close path. (REL-H7)
-            if abs(qty) > 0:
+            # Preserve signed quantity for short swap positions (W0-PR2):
+            # CCXT may report positive contracts with side="short" OR negative
+            # contracts. Retaining the sign ensures KillSwitch closes shorts
+            # with BUY rather than doubling them with SELL.
+            side_raw = str(p.get("side", "") or "").lower()
+            if side_raw == "short":
+                signed_qty = -abs(qty)
+            elif side_raw == "long":
+                signed_qty = abs(qty)
+            else:
+                signed_qty = qty
+            if abs(signed_qty) > 0:
                 positions.append(
                     Position(
                         symbol=p["symbol"],
-                        quantity=abs(qty),
+                        quantity=signed_qty,
                         entry_price=entry,
                         current_price=mark,
                         unrealized_pnl=upnl,

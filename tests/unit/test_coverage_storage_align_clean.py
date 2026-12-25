@@ -302,12 +302,24 @@ def test_clean_ohlcv_edge_columns_and_branches() -> None:
     out3 = clean_ohlcv(df3, validate_no_future_leak=False, remove_outliers=False)
     assert len(out3) == 2
 
-    # Unknown fill_method with NaN -> elif False edge (69->71... wait, line 69 branch).
+    # Unknown fill_method with NaN -> strict_prices=False preserves NaN, strict_prices=True raises.
     df4 = pd.DataFrame({"timestamp": [1, 2], "open": [1.0, None], "close": [1.0, 2.0]})
     out4 = clean_ohlcv(
-        df4, fill_method="weird", validate_no_future_leak=False, remove_outliers=False
+        df4,
+        fill_method="weird",
+        validate_no_future_leak=False,
+        remove_outliers=False,
+        strict_prices=False,
     )
     assert out4["open"].isna().sum() == 1
+    with pytest.raises(DataError, match="Residual NaN"):
+        clean_ohlcv(
+            df4,
+            fill_method="weird",
+            validate_no_future_leak=False,
+            remove_outliers=False,
+            strict_prices=True,
+        )
 
     # Duplicate + NaN fill + outlier + invalid OHLC exercised for good measure.
     df5 = pd.DataFrame(

@@ -72,7 +72,7 @@ def aggregate_consensus(
     for s in signals:
         if s.created_at_ms < start or s.created_at_ms > end:
             continue
-        if s.confidence < min_confidence and s.side == SignalSide.UNKNOWN:
+        if s.confidence < min_confidence or s.side == SignalSide.UNKNOWN:
             continue
         if not s.symbol:
             continue
@@ -90,7 +90,7 @@ def aggregate_consensus(
                 long_w += w
             elif s.side == SignalSide.SHORT:
                 short_w += w
-            elif s.side == SignalSide.FLAT:
+            else:
                 flat_w += w
             sources.add(s.source_id)
             ids.append(s.signal_id)

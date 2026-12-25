@@ -10,7 +10,7 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 import typer
 from rich.console import Console
@@ -91,6 +91,14 @@ def _make_console() -> Console:
 
 console = _make_console()
 DEFAULT_CONFIG_PATH = "quantflow/config/default.yaml"
+
+
+def _resolve_stored_symbol(store: Any, symbol: str) -> str:
+    """Resolve exchange-suffixed storage symbol and log when remapped."""
+    resolved = str(store.resolve_symbol(symbol))
+    if resolved != symbol:
+        console.print(f"[dim]Using stored symbol {resolved}[/]")
+    return resolved
 
 
 def _load(config_path: str) -> AppConfig:
@@ -217,8 +225,7 @@ def download(
             console.print(f"[red]ERR Error: {redact_secrets(str(e))}[/]")
             # P5-F5: a connect-level failure fails the whole batch — count
             # every requested symbol so the exit-code guard below fires.
-            if not failed:
-                failed.extend(symbol_list)
+            failed = list(symbol_list)
             console.print("  Check your internet connection and symbol name.")
         finally:
             await fetcher.disconnect()
@@ -645,9 +652,7 @@ def research(
         end_ts = _date_to_ms(end)
         # REV-024: resolve "-OKX"/"-BINANCE"/"-BYBIT" storage suffixes —
         # bare-symbol queries silently missed everything `download` wrote.
-        resolved = store.resolve_symbol(symbol)
-        if resolved != symbol:
-            console.print(f"[dim]Using stored symbol {resolved}[/]")
+        resolved = _resolve_stored_symbol(store, symbol)
         df = store.query(resolved, start=start_ts, end=end_ts, timeframe=timeframe)
         if df.empty:
             console.print(f"[red]No data for {resolved}. Run 'download' first.[/]")
@@ -666,7 +671,7 @@ def research(
             console.print(
                 f"[red]Unknown strategy: {strategy}. Available: {list(strategy_factories.keys())}[/]"
             )
-            return
+            raise typer.Exit(code=1)
 
         console.print(f"[bold blue]Running backtest: {strategy} on {symbol}[/]")
 
@@ -721,9 +726,7 @@ def optimize(
 
     start_ts = _date_to_ms(start)
     end_ts = _date_to_ms(end)
-    resolved = store.resolve_symbol(symbol)
-    if resolved != symbol:
-        console.print(f"[dim]Using stored symbol {resolved}[/]")
+    resolved = _resolve_stored_symbol(store, symbol)
     df = store.query(resolved, start=start_ts, end=end_ts, timeframe=timeframe)
     if df.empty:
         console.print(f"[red]No data for {resolved}. Run 'download' first.[/]")
@@ -738,7 +741,8 @@ def optimize(
 
     if strategy not in strategy_map:
         console.print(f"[red]Unknown strategy: {strategy}[/]")
-        return
+        store.close()
+        raise typer.Exit(code=1)
 
     strategy_cls, param_space = strategy_map[strategy]
 
@@ -841,7 +845,7 @@ def validate(
     strategy_spec = strategy_specs.get(strategy)
     if not strategy_spec:
         console.print(f"[red]Unknown strategy: {strategy}[/]")
-        return
+        raise typer.Exit(code=1)
 
     strategy_factory, param_space = strategy_spec
     strategy_instance = strategy_factory(None)
@@ -875,9 +879,7 @@ def validate(
     store = DataStore(cfg.data.parquet_dir, cfg.data.duckdb_path)
     start_ts = _date_to_ms(start)
     end_ts = _date_to_ms(end)
-    resolved = store.resolve_symbol(symbol)
-    if resolved != symbol:
-        console.print(f"[dim]Using stored symbol {resolved}[/]")
+    resolved = _resolve_stored_symbol(store, symbol)
     df = store.query(resolved, start=start_ts, end=end_ts, timeframe=timeframe)
     if df.empty:
         console.print(f"[red]No data for {resolved}. Run 'download' first.[/]")
@@ -1081,7 +1083,7 @@ def run(
         quantflow run --mode paper --symbols BTC/USDT,ETH/USDT
     """
     from quantflow.monitoring.sink import create_default_sink
-    from quantflow.strategy.engine import TradingSession
+    from quantflow.trading.session import TradingSession
 
     cfg = load_config(config)
     cfg.execution.mode = mode
@@ -1097,7 +1099,7 @@ def run(
             strategies.append(factory(None))
         else:
             console.print(f"[red]Unknown strategy: {name}[/]")
-            return
+            raise typer.Exit(code=1)
 
     console.print(f"[bold blue]Starting {mode} trading with {len(strategies)} strategy(ies)[/]")
 
@@ -1115,7 +1117,12 @@ def run(
             "  See docs/research/baseline0-paper-run-checklist.md §0."
         )
 
-    session = TradingSession(cfg, strategies, monitoring_sink=create_default_sink())
+    session = TradingSession(
+        cfg,
+        strategies,
+        initial_capital=capital,
+        monitoring_sink=create_default_sink(),
+    )
 
     async def _run_session() -> None:
         try:
@@ -1148,6 +1155,7 @@ def run(
             # two-layer scrubber — never print raw str(e).
             console.print(f"[red]ERR 运行失败：{redact_secrets(str(e))}[/]")
             console.print("  请检查 gateway 配置、API key 与 symbol。")
+            raise typer.Exit(code=1) from e
         finally:
             await session.stop()
             console.print("[green]Session stopped[/]")
@@ -1301,6 +1309,7 @@ def ai(
             f"[red]Unknown AI action: {action}. "
             "Available: rdagent, research, train, register, bypass[/]"
         )
+        raise typer.Exit(code=1)
 
 
 def _ai_factor_mining(action: str, symbol: str, config: str) -> None:
@@ -1321,9 +1330,7 @@ def _ai_factor_mining(action: str, symbol: str, config: str) -> None:
     from quantflow.data.store import store_scope
 
     with store_scope(cfg.data.parquet_dir, cfg.data.duckdb_path) as store:
-        resolved = store.resolve_symbol(symbol)
-        if resolved != symbol:
-            console.print(f"[dim]Using stored symbol {resolved}[/]")
+        resolved = _resolve_stored_symbol(store, symbol)
         df = store.query(resolved)
         if df.empty:
             console.print(f"[red]No data for {symbol}. Run 'download' first.[/]")
@@ -1402,9 +1409,7 @@ def _ai_train(
         from quantflow.indicators.engine import IndicatorEngine
 
         with store_scope(cfg.data.parquet_dir, cfg.data.duckdb_path) as store:
-            resolved = store.resolve_symbol(symbol)
-            if resolved != symbol:
-                console.print(f"[dim]Using stored symbol {resolved}[/]")
+            resolved = _resolve_stored_symbol(store, symbol)
             df = store.query(resolved)
             if df.empty:
                 console.print(f"[red]No data for {symbol}. Run 'download' first.[/]")
@@ -1447,15 +1452,15 @@ def _ai_train(
                 fs = FeatureStore(cfg.data.parquet_dir, indicator_computer=engine)
                 resolved_ml = store.resolve_symbol(symbol)
                 raw = store.query(resolved_ml)
-                features = fs.compute_features(symbol, int(raw["timestamp"].max()), [], store)
+                features = fs.compute_features(resolved_ml, int(raw["timestamp"].max()), [], store)
                 close = raw["close"]
                 console.print(
                     f"[bold blue]Training on IndicatorEngine features for {symbol} "
                     f"({len(features)} rows) — explicit fallback path[/]"
                 )
 
-    if "timestamp" in features.columns and "close" not in features.columns:
-        features = features.drop(columns=["timestamp", "symbol", "computed_at"], errors="ignore")
+    features = features.drop(columns=["timestamp", "symbol", "computed_at"], errors="ignore")
+    features = features.select_dtypes(include=["number", "bool"])
 
     pipe = AITrainingPipeline(
         validation_kwargs={"cpcv_groups": 4, "cpcv_test_groups": 1, "wfo_windows": 3}
@@ -1541,7 +1546,7 @@ def _ai_register(model_id: str, config: str, registry_dir: str = "") -> None:
     ic_block = validation_report.get("ic_metrics") or report.get("ic_metrics")
     if isinstance(ic_block, dict):
         try:
-            abs_ic = abs(float(ic_block.get("mean_ic", ic_block.get("ic", 0.0))))
+            abs_ic = abs(float(cast(Any, ic_block.get("mean_ic", ic_block.get("ic", 0.0)))))
             threshold = float(ic_block.get("threshold", 0.03))
             if abs_ic < threshold:
                 validation_report["decision"] = "NO-GO"
@@ -1585,9 +1590,7 @@ def _ai_validation_bypass(
     from quantflow.data.store import store_scope
 
     with store_scope(cfg.data.parquet_dir, cfg.data.duckdb_path) as store:
-        resolved = store.resolve_symbol(symbol)
-        if resolved != symbol:
-            console.print(f"[dim]Using stored symbol {resolved}[/]")
+        resolved = _resolve_stored_symbol(store, symbol)
         df = store.query(resolved)
         if df.empty:
             console.print(f"[red]No data for {symbol}. Run 'download' first.[/]")
@@ -1680,20 +1683,18 @@ def assert_elliott(
 ) -> None:
     """W26b: assert Elliott cost-grid package structure (not auto-GO).
 
-    Thin CLI over ``scripts/assert_elliott_cost_package.py``.
+    Thin CLI over ``quantflow.trading.elliott_cost_package``.
     Structure pass ≠ promotion; decision remains research/NO_GO.
     """
-    import scripts.assert_elliott_cost_package as assert_mod
+    from quantflow.trading.elliott_cost_package import run_assert_elliott
 
-    argv: list[str] = []
-    if build:
-        argv.append("--build")
-    if dir:
-        argv.extend(["--dir", dir])
-    argv.extend(["--n-bars", str(n_bars)])
-    argv.append("--reseat" if reseat else "--no-reseat")
-    argv.append("--require-full" if require_full else "--no-require-full")
-    code = assert_mod.main(argv)
+    code = run_assert_elliott(
+        dir,
+        build=build,
+        n_bars=n_bars,
+        reseat=reseat,
+        require_full=require_full,
+    )
     if code != 0:
         console = _make_console()
         console.print(
@@ -1714,9 +1715,9 @@ def freeze_b4(
     ),
 ) -> None:
     """W26a: write adjudication_frozen.json under a B4 run dir (KEEP_B0 only)."""
-    import scripts.freeze_baseline4_adjudication as freeze_mod
+    from quantflow.strategy.validation.b4_freeze import run_freeze_b4
 
-    code = freeze_mod.main(["--run-dir", run_dir])
+    code = run_freeze_b4(run_dir)
     if code != 0:
         raise typer.Exit(code=code)
     _make_console().print(f"[green]B4 freeze written under[/] {run_dir}")
@@ -1745,42 +1746,23 @@ def eval_btc_overlay(
 ) -> None:
     """Product-bar eval: BTC beta+overlay vs BTC HODL (not research PAPER-GO).
 
-    Thin CLI over ``scripts/run_btc_beta_overlay_eval.py``.
+    Thin CLI over ``quantflow.cli.services.btc_overlay_eval``.
     PASS = positive excess after stated costs; dual cost matrix in JSON.
     """
-    import sys as _sys
+    from quantflow.cli.services.btc_overlay_eval import run_btc_overlay_eval
 
-    import scripts.run_btc_beta_overlay_eval as eval_mod
-
-    argv: list[str] = [
-        "--start",
-        start,
-        "--end",
-        end,
-        "--overlay-weight",
-        str(overlay_weight),
-        "--fee",
-        str(fee),
-        "--slip",
-        str(slip),
-        "--fast",
-        str(fast),
-        "--slow",
-        str(slow),
-        "--mode",
-        mode,
-        "--out",
-        out,
-    ]
-    if sweep:
-        argv.append("--sweep")
-    # eval main reads argparse from sys.argv
-    old = _sys.argv
-    try:
-        _sys.argv = ["run_btc_beta_overlay_eval.py", *argv]
-        code = eval_mod.main()
-    finally:
-        _sys.argv = old
+    code = run_btc_overlay_eval(
+        start=start,
+        end=end,
+        overlay_weight=overlay_weight,
+        fee=fee,
+        slip=slip,
+        fast=fast,
+        slow=slow,
+        mode=mode,
+        sweep=sweep,
+        out=out,
+    )
     if code != 0:
         raise typer.Exit(code=code)
     _make_console().print(
@@ -1806,57 +1788,44 @@ def kol_ingest(
 ) -> None:
     """Ingest Discord KOL messages and build advisory consensus (no auto-trade).
 
-    Thin CLI over ``scripts/kol_discord_ingest.py``.
+    Thin CLI over ``quantflow.strategy.kol_signals.cli_service``.
     """
-    import sys as _sys
+    from quantflow.strategy.kol_signals.cli_service import run_kol_ingest
 
-    import scripts.kol_discord_ingest as kol_mod
-
-    argv: list[str] = [
-        "--registry",
-        registry,
-        "--data-dir",
-        data_dir,
-        action,
-    ]
-    if action == "export":
-        if not path:
-            _make_console().print("[red]--path required for export[/]")
-            raise typer.Exit(code=2)
-        argv.append(path)
-        if images:
-            argv.append("--images")
-        argv.extend(["--ocr", ocr])
-    elif action == "poll":
-        if channel:
-            argv.extend(["--channel", channel])
-        argv.extend(["--limit", str(limit)])
-        argv.append("--images" if images else "--no-images")
-        argv.extend(["--ocr", ocr if ocr != "none" else "auto"])
-    elif action == "consensus":
-        argv.extend(
-            [
-                "--window-hours",
-                str(window_hours),
-                "--min-sources",
-                str(min_sources),
-            ]
-        )
-    else:
+    if action == "export" and not path:
+        _make_console().print("[red]--path required for export[/]")
+        raise typer.Exit(code=2)
+    if action not in {"export", "poll", "consensus"}:
         _make_console().print("[red]action must be export|poll|consensus[/]")
         raise typer.Exit(code=2)
 
-    old = _sys.argv
-    try:
-        _sys.argv = ["kol_discord_ingest.py", *argv]
-        code = kol_mod.main()
-    finally:
-        _sys.argv = old
+    code = run_kol_ingest(
+        action,
+        path=path,
+        channel=channel,
+        limit=limit,
+        images=images,
+        ocr=ocr,
+        registry=registry,
+        data_dir=data_dir,
+        window_hours=window_hours,
+        min_sources=min_sources,
+    )
     if code != 0:
         raise typer.Exit(code=code)
     _make_console().print(
         f"[green]kol-ingest {action} done[/] (advisory only — auto_trade stays false)"
     )
+
+
+def _resolve_package_version() -> str:
+    """Resolve installed QuantFlow version with fallback to ``quantflow.__version__``."""
+    from importlib import metadata
+
+    try:
+        return metadata.version("quantflow")
+    except metadata.PackageNotFoundError:
+        return __version__
 
 
 @app.command()
@@ -1889,11 +1858,14 @@ def status() -> None:
     except Exception:
         pass
 
-    table.add_row("Version", __version__)
-    table.add_row("Phase", "v0.6 paper-first (shared RP + AI pipeline)")
+    version = _resolve_package_version()
+    from quantflow.indicators.engine import FACTOR_NAMES
+
+    table.add_row("Version", version)
+    table.add_row("Phase", f"v{version} paper-first (shared RP + AI pipeline)")
     table.add_row("Data Layer", data_status)
     table.add_row("Config", config_status)
-    table.add_row("Indicators", "Ready (21 factors)")
+    table.add_row("Indicators", f"Ready ({len(FACTOR_NAMES)} factors)")
     # REV-024: hardcoded list went stale as strategies were added — read the
     # live catalog instead.
     from quantflow.strategy.catalog import get_strategy_definitions

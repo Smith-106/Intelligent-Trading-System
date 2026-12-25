@@ -60,11 +60,15 @@ def test_partial_confirm_cumulative_semantics() -> None:
 
 
 def test_partial_confirm_intermediate_reaches_full() -> None:
-    # Case 4: two cumulative steps summing to full -> removed.
+    # Case 4 (W0-PR3): cumulative semantics never double-deduct across steps.
     pm = _fresh_pm()
     pm.reserve("o1", "BTC/USDT", 100.0, strategy_id="trend")
     pm.partial_confirm("o1", 40.0)
-    pm.partial_confirm("o1", 60.0)  # cumulative reaches full -> removed
+    assert pm.total_pending_exposure == pytest.approx(60.0)
+    pm.partial_confirm("o1", 60.0)  # cumulative 60 / 100 -> 40 remaining
+    assert pm.total_pending_exposure == pytest.approx(40.0)
+    assert pm.pending_for_symbol("BTC/USDT") == pytest.approx(40.0)
+    pm.partial_confirm("o1", 100.0)  # cumulative reaches full -> removed
     assert pm.total_pending_exposure == pytest.approx(0.0)
     assert pm.pending_for_symbol("BTC/USDT") == pytest.approx(0.0)
 

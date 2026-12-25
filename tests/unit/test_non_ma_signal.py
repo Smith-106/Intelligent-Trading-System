@@ -16,7 +16,7 @@ def _df(n: int = 100) -> pd.DataFrame:
     low = close - rng.uniform(0.2, 1.0, n)
     volume = rng.uniform(800, 2000, n)
     # Force a late breakout + volume spike for donchian/volume families.
-    close[-1] = high[-20:-1].max() + 2
+    close[-1] = float(np.max(high[-20:-1])) + 2
     high[-1] = close[-1] + 0.5
     volume[-1] = volume[-20:].mean() * 3
     return pd.DataFrame({"close": close, "high": high, "low": low, "volume": volume})
@@ -48,7 +48,7 @@ def test_donchian_can_enter_on_breakout() -> None:
 
 
 def test_registered_in_paper_replay() -> None:
-    from quantflow.strategy.research.paper_replay import STRATEGIES, build_session
+    from quantflow.trading.replay import STRATEGIES, build_session
 
     assert "non_ma_signal" in STRATEGIES
     session = build_session("non_ma_signal", params={"signal_family": "volume_roc"})

@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from quantflow.common.drift_protocol import FallbackAction, ModelArtifactManifest
 from quantflow.strategy.validation.cost_fidelity import (
     CostFidelityError,
     assert_promotion_cost_ready,
@@ -29,6 +30,11 @@ from quantflow.strategy.validation.paper_readiness import (
     PaperReadinessError,
     assert_paper_readiness,
     extract_paper_evidence,
+)
+from quantflow.strategy.validation.promotion_fsm import (
+    HumanLiveApproval,
+    PromotionGateFSM,
+    PromotionStage,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,9 +69,11 @@ class ModelRegistry:
         registry_dir: str | Path,
         *,
         paper_readiness: PaperReadinessConfig | Mapping[str, Any] | None = None,
+        require_human_approval: bool = False,
     ) -> None:
         self._dir = Path(registry_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
+        self._require_human_approval = bool(require_human_approval)
         if isinstance(paper_readiness, PaperReadinessConfig):
             self._paper_readiness = paper_readiness
         elif isinstance(paper_readiness, Mapping):
@@ -88,6 +96,8 @@ class ModelRegistry:
         model_cls: str,
         features_hash: str,
         validation_report: dict[str, Any],
+        *,
+        artifact_manifest: ModelArtifactManifest | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Register a model only when its validation gate passed (fail-closed).
 
@@ -109,11 +119,12 @@ class ModelRegistry:
         if decision != "GO":
             reason = str(validation_report.get("reason", "gate did not pass"))
             logger.warning("Registry refuses %s: %s (fail-closed)", model_id, reason)
-            entry = {
+            entry: dict[str, Any] = {
                 "model_id": model_id,
                 "model_cls": model_cls,
                 "features_hash": features_hash,
                 "status": STATUS_REJECTED,
+                "promotion_stage": PromotionStage.STAGE_0_RESEARCH.value,
                 "decision": decision,
                 "reason": reason,
                 "registered_at": self._now(),
@@ -132,6 +143,7 @@ class ModelRegistry:
                 "model_cls": model_cls,
                 "features_hash": features_hash,
                 "status": STATUS_REJECTED,
+                "promotion_stage": PromotionStage.STAGE_0_RESEARCH.value,
                 "decision": "NO-GO",
                 "reason": reason,
                 "registered_at": self._now(),
@@ -148,11 +160,18 @@ class ModelRegistry:
             "model_cls": model_cls,
             "features_hash": features_hash,
             "status": STATUS_PAPER,
+            "promotion_stage": PromotionStage.STAGE_2_SHADOW.value,
             "decision": "GO",
             "reason": "validation gate + cost fidelity + execution path passed",
             "registered_at": self._now(),
-            "validation": _summarize_validation(validation_report),  # type: ignore[dict-item]
+            "validation": _summarize_validation(validation_report),
         }
+        if artifact_manifest is not None:
+            entry["artifact_manifest"] = (
+                artifact_manifest.to_dict()
+                if isinstance(artifact_manifest, ModelArtifactManifest)
+                else dict(artifact_manifest)
+            )
         self._write(entry)
         logger.info("Registered model %s (paper)", model_id)
         return entry
@@ -162,11 +181,18 @@ class ModelRegistry:
         model_id: str,
         *,
         paper_evidence: Mapping[str, Any] | None = None,
+        human_approval: HumanLiveApproval | None = None,
+        require_human_approval: bool | None = None,
+        override_rate: float = 0.0,
+        override_sample_count: int = 0,
+        implementation_shortfall_pct: float | None = None,
+        max_psi: float | None = None,
     ) -> dict[str, Any]:
-        """Promote a paper model to live (requires intact paper registration).
+        """Promote a paper model to canary live (requires intact paper registration).
 
-        T016: fail-closed on paper sample floors (min days / fills) unless
-        ``paper_readiness.enabled`` is false.
+        W3-PR6: mid-soak ``PaperReadinessError`` keeps the model in
+        ``STATUS_PAPER`` / ``STAGE_2_SHADOW`` (retryable) rather than
+        permanently marking ``STATUS_REJECTED``.
         """
         entry = self.get(model_id)
         if entry is None:
@@ -198,21 +224,92 @@ class ModelRegistry:
             readiness = assert_paper_readiness(evidence, config=self._paper_readiness)
         except PaperReadinessError as exc:
             reason = f"paper readiness gate: {exc}"
-            logger.warning("Promote refused %s: %s (fail-closed)", model_id, reason)
-            entry["status"] = STATUS_REJECTED
-            entry["decision"] = "NO-GO"
+            logger.warning(
+                "Promote deferred %s (kept in STAGE_2_SHADOW): %s",
+                model_id,
+                reason,
+            )
+            entry["status"] = STATUS_PAPER
+            entry["promotion_stage"] = PromotionStage.STAGE_2_SHADOW.value
             entry["reason"] = reason
-            entry["rejected_at"] = self._now()
+            entry["last_readiness_check"] = {
+                "passed": False,
+                "reason": reason,
+                "retryable": True,
+                "checked_at": self._now(),
+            }
             self._write(entry)
             raise ModelRegistryError(reason) from exc
 
+        enforce_human = (
+            self._require_human_approval
+            if require_human_approval is None
+            else bool(require_human_approval)
+        )
+        fsm_result = PromotionGateFSM.evaluate_stage_2_to_3(
+            paper_readiness_passed=True,
+            implementation_shortfall_pct=implementation_shortfall_pct,
+            max_psi=max_psi,
+            human_approval=human_approval,
+            require_human_approval=enforce_human,
+            override_rate=override_rate,
+            override_sample_count=override_sample_count,
+            ai_bypass_lane=False,
+        )
+        if not fsm_result.allowed:
+            reason = "promotion gate (STAGE_2_SHADOW -> STAGE_3_CANARY_LIVE): " + "; ".join(
+                fsm_result.reasons
+            )
+            logger.warning("Promote blocked %s (kept in STAGE_2_SHADOW): %s", model_id, reason)
+            entry["status"] = STATUS_PAPER
+            entry["promotion_stage"] = PromotionStage.STAGE_2_SHADOW.value
+            entry["reason"] = reason
+            entry["last_promotion_check"] = fsm_result.to_dict()
+            self._write(entry)
+            raise ModelRegistryError(reason)
+
         entry["status"] = STATUS_LIVE
+        entry["promotion_stage"] = PromotionStage.STAGE_3_CANARY_LIVE.value
         entry["promoted_at"] = self._now()
         entry["paper_readiness"] = readiness
+        entry["last_promotion_check"] = fsm_result.to_dict()
+        if human_approval is not None:
+            entry["human_approval"] = human_approval.to_dict()
         if evidence is not None:
             entry["paper_evidence"] = dict(evidence)
         self._write(entry)
-        logger.info("Promoted model %s to live", model_id)
+        logger.info("Promoted model %s to canary live", model_id)
+        return entry
+
+    def retire_on_rollback(
+        self,
+        model_id: str,
+        *,
+        error_budget_exhausted: bool = False,
+        drift_action: str | FallbackAction | None = None,
+        override_governance_state: str = "NORMAL",
+    ) -> dict[str, Any]:
+        """Auto-retire a canary live model when rollback criteria trigger."""
+        entry = self.get(model_id)
+        if entry is None:
+            raise ModelRegistryError(f"Model {model_id!r} not found")
+        if entry["status"] != STATUS_LIVE:
+            raise ModelRegistryError(
+                f"Model {model_id!r} status={entry['status']} is not live; cannot rollback"
+            )
+        rollback = PromotionGateFSM.evaluate_live_rollback(
+            error_budget_exhausted=error_budget_exhausted,
+            drift_action=drift_action,
+            override_governance_state=override_governance_state,
+        )
+        if rollback.rollback_triggered:
+            entry["status"] = STATUS_REJECTED
+            entry["promotion_stage"] = PromotionStage.RETIRED.value
+            entry["retired_at"] = self._now()
+            entry["rollback_reasons"] = list(rollback.reasons)
+            entry["reason"] = "auto-rollback to RETIRED: " + "; ".join(rollback.reasons)
+            self._write(entry)
+            logger.warning("Retired live model %s: %s", model_id, entry["reason"])
         return entry
 
     def attach_paper_evidence(self, model_id: str, evidence: Mapping[str, Any]) -> dict[str, Any]:

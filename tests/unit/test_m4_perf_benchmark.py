@@ -18,8 +18,9 @@ from quantflow.common.models import (
     RiskDecision,
     Signal,
 )
+from quantflow.common.monitoring_sink import NullMonitoringSink
 from quantflow.strategy.base import StrategyBase, StrategyContext
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 
 # ---------------------------------------------------------------------------
 # Local helpers (copied from test_trading_session_extra.py)
@@ -77,7 +78,7 @@ class _AlwaysSignalStrategy(StrategyBase):
         return pd.Series(False, index=df.index), pd.Series(False, index=df.index)
 
 
-class _FakeSink:
+class _FakeSink(NullMonitoringSink):
     """Minimal recording sink for perf tests."""
 
     def __init__(self) -> None:

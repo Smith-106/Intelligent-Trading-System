@@ -18,7 +18,7 @@ from quantflow.common.event_bus import EVENT_RISK
 from quantflow.common.models import Direction, Position, Signal
 from quantflow.common.validators import POSITION_EPSILON
 from quantflow.execution.state_store import CHECKPOINT_FILENAME, SessionSnapshot, StateStore
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 
 
 def _make_config(tmp_path, *, state_enabled: bool = True) -> AppConfig:

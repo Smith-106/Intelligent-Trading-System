@@ -11,10 +11,16 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
-class DataConfig(BaseModel):
+class _StrictModel(BaseModel):
+    """W1-PR4 Strict Config Step 3: reject unknown YAML/env/CLI keys."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class DataConfig(_StrictModel):
     parquet_dir: str = "./data/parquet"
     duckdb_path: str = "./data/quantflow.duckdb"
     redis_url: str = "redis://localhost:6379"
@@ -23,7 +29,7 @@ class DataConfig(BaseModel):
     rate_limit: int = 10
 
 
-class IndicatorConfig(BaseModel):
+class IndicatorConfig(_StrictModel):
     rsi_period: int = 14
     macd_fast: int = 12
     macd_slow: int = 26
@@ -33,7 +39,7 @@ class IndicatorConfig(BaseModel):
     bollinger_std: float = 2.0
 
 
-class ValidationConfig(BaseModel):
+class ValidationConfig(_StrictModel):
     cpcv_groups: int = 8
     cpcv_test_groups: int = 2
     embargo_periods: int = 5
@@ -42,12 +48,12 @@ class ValidationConfig(BaseModel):
     wfo_oos_efficiency: float = 0.5
 
 
-class StrategyConfig(BaseModel):
+class StrategyConfig(_StrictModel):
     research_engine: str = "eventdriven"  # drift-realign DFT-2c8d4f1e: vectorbt 已移除, default 改 eventdriven (BacktestEngine)。注: 字段当前零消费方 (schema-drift)。
     validation: ValidationConfig = Field(default_factory=ValidationConfig)
 
 
-class ExchangeHealthConfig(BaseModel):
+class ExchangeHealthConfig(_StrictModel):
     """T-s1-04: exchange health monitor + circuit breaker (risk.exchange_health).
 
     enabled defaults to false — zero behavior change for existing runs.
@@ -65,7 +71,7 @@ class ExchangeHealthConfig(BaseModel):
     cooldown_seconds: float = 300.0
 
 
-class DynamicBudgetConfig(BaseModel):
+class DynamicBudgetConfig(_StrictModel):
     """s4 (T-s4-01): volatility-scaled per-strategy budget (default OFF).
 
     When ``enabled`` is false (default) the engine keeps the static
@@ -96,7 +102,7 @@ class DynamicBudgetConfig(BaseModel):
     var_scaling: bool = False
 
 
-class PortfolioOptimizationConfig(BaseModel):
+class PortfolioOptimizationConfig(_StrictModel):
     """s5 (T-s5-02): portfolio-level optimization (default OFF).
 
     When ``enabled`` is false (default) the engine keeps the static
@@ -126,7 +132,7 @@ class PortfolioOptimizationConfig(BaseModel):
     level: str = "strategy"
 
 
-class PaperReadinessConfig(BaseModel):
+class PaperReadinessConfig(_StrictModel):
     """T016: minimum paper session sample before paper→live promotion."""
 
     enabled: bool = True
@@ -136,7 +142,7 @@ class PaperReadinessConfig(BaseModel):
     require_evidence: bool = True
 
 
-class BookRiskBudgetConfig(BaseModel):
+class BookRiskBudgetConfig(_StrictModel):
     """Highflyer-style hierarchical book budget (default OFF).
 
     When enabled, RiskEngine runs BookRiskBudget after exchange checks:
@@ -152,7 +158,19 @@ class BookRiskBudgetConfig(BaseModel):
     overlay_sleeve: float = 0.30
 
 
-class RiskConfig(BaseModel):
+class HardRiskLimitsConfig(_StrictModel):
+    """W1-PR3: unbypassable L5 gateway pre-trade hard guard limits."""
+
+    enabled: bool = False
+    max_order_notional: float = 50_000.0
+    max_gross_notional: float = 200_000.0
+    price_collar_pct: float = 0.05
+    daily_loss_limit: float = -0.05
+    max_drawdown: float = -0.15
+    max_orders_per_minute: int = 30
+
+
+class RiskConfig(_StrictModel):
     position_limit_pct: float = 0.20
     max_positions: int = 5
     daily_loss_limit: float = -0.03
@@ -214,9 +232,19 @@ class RiskConfig(BaseModel):
     paper_readiness: PaperReadinessConfig = Field(default_factory=PaperReadinessConfig)
     # Highflyer-style book budget (default OFF — zero behavior change).
     book_risk_budget: BookRiskBudgetConfig = Field(default_factory=BookRiskBudgetConfig)
+    # W1-PR3: L5 gateway-level hard guard limits (default OFF for paper/backtest).
+    hard_limits: HardRiskLimitsConfig = Field(default_factory=HardRiskLimitsConfig)
 
 
-class ExecutionConfig(BaseModel):
+class OrderbookFillConfig(_StrictModel):
+    """Optional paper BBO orderbook-touch fill parameters (W16/W1-PR4)."""
+
+    enabled: bool = False
+    extra_slippage: float = 0.0
+    bbo_max_age_sec: float = 0.0
+
+
+class ExecutionConfig(_StrictModel):
     mode: str = "paper"
     order_timeout: int = 30
     reconnect_interval: int = 5
@@ -247,21 +275,27 @@ class ExecutionConfig(BaseModel):
     # symbols. Empty list = legacy single-symbol mode (symbol supplied by
     # CLI --symbol or data loop argument). Backward compatible.
     symbols: list[str] = Field(default_factory=list)
+    # W0-PR5 (Strict Config Step 1): declare execution options used by
+    # overlays/gateways/engine so YAML overrides are typed and preserved.
+    orderbook_fill_enabled: bool = False
+    orderbook_fill: OrderbookFillConfig = Field(default_factory=OrderbookFillConfig)
+    ws_order_stream: bool = False
+    partial_fill_ratio: float | None = None
 
 
-class AlertChannelConfig(BaseModel):
+class AlertChannelConfig(_StrictModel):
     type: str = "telegram"
     chat_id: str = ""
     token: str = ""
 
 
-class MonitoringConfig(BaseModel):
-    prometheus_port: int = 9090
+class MonitoringConfig(_StrictModel):
+    prometheus_port: int = 8000
     grafana_port: int = 3000
     alert_channels: list[AlertChannelConfig] = Field(default_factory=list)
 
 
-class ReconciliationConfig(BaseModel):
+class ReconciliationConfig(_StrictModel):
     """L7 reconciliation loop settings (T-s1-01; wired in TradingSession w2).
 
     ``enabled`` defaults to False so existing runs keep byte-for-byte behavior;
@@ -275,19 +309,17 @@ class ReconciliationConfig(BaseModel):
     order_staleness_seconds: float = 300.0
 
 
-class StateConfig(BaseModel):
-    """Session checkpoint/restore settings (T-s1-03; default OFF).
-
-    Declared here in wave1 (alongside ReconciliationConfig) so the YAML
-    sections land with a matching pydantic model; wave2 owns the YAML writes.
-    """
+class StateConfig(_StrictModel):
+    """Session checkpoint/restore settings (T-s1-03 + W1-PR3 WAL/audit)."""
 
     enabled: bool = False
     checkpoint_dir: str = "./data/checkpoints"
     checkpoint_interval_minutes: float = 5.0
+    wal_path: str = "./data/oms_wal.sqlite"
+    audit_log_path: str = "./data/audit/decisions.jsonl"
 
 
-class RDAgentConfigModel(BaseModel):
+class RDAgentConfigModel(_StrictModel):
     """RD-Agent factor-mining settings (s3-ai-research-pipeline; default OFF).
 
     ``enabled`` defaults to False so existing runs keep byte-for-byte
@@ -304,7 +336,7 @@ class RDAgentConfigModel(BaseModel):
     cli_timeout_seconds: float = 600.0
 
 
-class AutoLoopConfigModel(BaseModel):
+class AutoLoopConfigModel(_StrictModel):
     """s4 (T-s4-02): auto research loop — train → validate → register/reject.
 
     ``enabled`` defaults to False (zero behavior change). When enabled,
@@ -320,7 +352,7 @@ class AutoLoopConfigModel(BaseModel):
     training_kwargs: dict[str, Any] = Field(default_factory=dict)
 
 
-class AIConfig(BaseModel):
+class AIConfig(_StrictModel):
     """AI-layer settings (s3): RD-Agent wiring + model registry (default OFF)."""
 
     rdagent: RDAgentConfigModel = Field(default_factory=RDAgentConfigModel)
@@ -330,7 +362,7 @@ class AIConfig(BaseModel):
     auto_loop: AutoLoopConfigModel = Field(default_factory=AutoLoopConfigModel)
 
 
-class KolReferenceConfig(BaseModel):
+class KolReferenceConfig(_StrictModel):
     """KOL Discord consensus as size reference only (default OFF).
 
     Never opens/closes/reverses from KOL alone. When enabled, multiplies
@@ -346,7 +378,7 @@ class KolReferenceConfig(BaseModel):
     consensus_path: str = "data/kol_signals/latest_consensus.json"
 
 
-class AppConfig(BaseModel):
+class AppConfig(_StrictModel):
     data: DataConfig = Field(default_factory=DataConfig)
     indicators: IndicatorConfig = Field(default_factory=IndicatorConfig)
     strategy: StrategyConfig = Field(default_factory=StrategyConfig)
@@ -358,6 +390,20 @@ class AppConfig(BaseModel):
     ai: AIConfig = Field(default_factory=AIConfig)
     # KOL market assessment / live-call reference weight (advisory).
     kol_reference: KolReferenceConfig = Field(default_factory=KolReferenceConfig)
+
+    @model_validator(mode="after")
+    def _validate_live_safety(self) -> AppConfig:
+        """W1-PR4: enforce mandatory safety controls when execution.mode is live."""
+        if self.execution.mode in ("live", "okx"):
+            if not self.risk.kill_switch_enabled:
+                raise ValueError("Live mode requires risk.kill_switch_enabled=True")
+            if not self.reconciliation.enabled:
+                raise ValueError("Live mode requires reconciliation.enabled=True")
+            if not self.state.enabled or not self.state.wal_path.strip():
+                raise ValueError(
+                    "Live mode requires state.enabled=True and a non-empty state.wal_path"
+                )
+        return self
 
 
 _PACKAGE_ROOT = Path(__file__).resolve().parent.parent
@@ -422,18 +468,49 @@ def resolve_config_path_safe(config_path: str | Path | None) -> Path:
     return resolved
 
 
-def load_config(config_path: str | Path, cli_overrides: dict[str, Any] | None = None) -> AppConfig:
-    """Load config with priority: CLI args > env vars > YAML defaults.
+# W0-PR5 (Strict Config Step 1): operational/secret env vars that share the
+# QUANTFLOW_ prefix for deployment/auth but are NOT AppConfig schema fields.
+_OPERATIONAL_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "QUANTFLOW_STATION_TOKEN",
+        "QUANTFLOW_REDIS_PASSWORD",
+        "QUANTFLOW_AUDIT_HMAC_KEY",
+        "QUANTFLOW_OPERATOR_ID",
+        "QUANTFLOW_HOST_PORT",
+        "QUANTFLOW_ENV",
+        "QUANTFLOW_LOG_LEVEL",
+        "QUANTFLOW_LOG_FORMAT",
+    }
+)
+
+
+def load_config(
+    config_path: str | Path | None = None,
+    cli_overrides: dict[str, Any] | None = None,
+) -> AppConfig:
+    """Load config with priority: CLI args > env vars > user YAML > default.yaml.
+
+    W0-PR5 (Strict Config Step 1):
+      - Always loads packaged ``default.yaml`` as the base layer so partial
+        user/overlay YAMLs inherit default values cleanly.
+      - Fails fast with ``FileNotFoundError`` when an explicit ``config_path``
+        does not exist (never silently swallows typos).
 
     Args:
-        config_path: Path to YAML config file.
+        config_path: Path to YAML config file (or None for packaged default).
         cli_overrides: Dict of CLI argument overrides (highest priority).
     """
-    path = resolve_config_path(config_path)
-    raw: dict[str, Any] = {}
-    if path.exists():
-        with open(path, encoding="utf-8") as f:
-            raw = yaml.safe_load(f) or {}
+    with open(_PACKAGE_DEFAULT_CONFIG, encoding="utf-8") as default_f:
+        raw: dict[str, Any] = yaml.safe_load(default_f) or {}
+
+    if config_path is not None:
+        path = resolve_config_path(config_path)
+        if path.resolve() != _PACKAGE_DEFAULT_CONFIG.resolve():
+            if not path.exists():
+                raise FileNotFoundError(f"Config file not found: {config_path}")
+            with open(path, encoding="utf-8") as f:
+                user_raw = yaml.safe_load(f) or {}
+            raw = _deep_merge(raw, user_raw)
 
     # Layer 2: environment variable overrides (QUANTFLOW_ prefix)
     env_overrides = _load_env_overrides()
@@ -449,6 +526,9 @@ def load_config(config_path: str | Path, cli_overrides: dict[str, Any] | None = 
 def _load_env_overrides() -> dict[str, Any]:
     """Load config overrides from environment variables with QUANTFLOW_ prefix.
 
+    Operational/secret env vars in ``_OPERATIONAL_ENV_VARS`` are excluded so
+    they are never injected into ``AppConfig``.
+
     Examples:
         QUANTFLOW_RISK__MAX_DRAWDOWN=-0.15 → risk.max_drawdown: -0.15
         QUANTFLOW_DATA__SANDBOX=true → data.sandbox: true
@@ -457,27 +537,33 @@ def _load_env_overrides() -> dict[str, Any]:
     result: dict[str, Any] = {}
     prefix = "QUANTFLOW_"
     for key, value in os.environ.items():
-        if not key.startswith(prefix):
+        if not key.startswith(prefix) or key in _OPERATIONAL_ENV_VARS:
             continue
         path_parts = key[len(prefix) :].lower().split("__")
-        # Try to cast to appropriate type
         parsed = _parse_env_value(value)
         _set_nested(result, path_parts, parsed)
     return result
 
 
 def _parse_env_value(value: str) -> Any:
-    """Parse env var string to appropriate Python type."""
-    if value.lower() in ("true", "1", "yes"):
-        return True
-    if value.lower() in ("false", "0", "no"):
-        return False
+    """Parse env var string to appropriate Python type.
+
+    W0-PR5 (Strict Config Step 1): parse ``int`` BEFORE ``bool`` so numeric
+    strings like ``"0"`` and ``"1"`` stay ``int`` rather than being coerced
+    into ``bool``.
+    """
+    stripped = value.strip()
     try:
-        return int(value)
+        return int(stripped)
     except ValueError:
         pass
+    lowered = stripped.lower()
+    if lowered in ("true", "yes"):
+        return True
+    if lowered in ("false", "no"):
+        return False
     try:
-        return float(value)
+        return float(stripped)
     except ValueError:
         pass
     return value

@@ -60,7 +60,7 @@ class TestSignalQualityMetrics:
         """Test signal quality with explicit probability predictions."""
         np.random.seed(42)
         n = 100
-        close = pd.Series(100 + np.random.randn(n).cumsum())
+        close = pd.Series(100 + np.cumsum(np.random.randn(n)))
         entries = pd.Series(False, index=close.index)
         entries.iloc[::10] = True  # every 10 bars
         proba = pd.Series(0.6, index=close.index)  # constant probability
@@ -72,7 +72,7 @@ class TestSignalQualityMetrics:
         """OOS Sharpe should be included in results."""
         np.random.seed(42)
         n = 100
-        close = pd.Series(100 + np.random.randn(n).cumsum())
+        close = pd.Series(100 + np.cumsum(np.random.randn(n)))
         entries = pd.Series(False, index=close.index)
         entries.iloc[10] = True
         result = signal_quality_metrics(close, entries, oos_sharpe=1.5)

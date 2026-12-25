@@ -233,7 +233,7 @@ class TestMarketRegimeDetectorEdgeCases:
         # Create data where last BB middle is NaN by making last values all same
         n = 100
         dates = pd.date_range("2024-01-01", periods=n, freq="D")
-        close_vals = np.random.randn(n).cumsum() + 100
+        close_vals = np.cumsum(np.random.randn(n)) + 100
         close_vals[-20:] = np.nan  # last 20 NaN → BB middle NaN
         df = pd.DataFrame(
             {

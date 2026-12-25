@@ -166,17 +166,10 @@ class NonMaSignalStrategy(StrategyBase):
         self, c: list[float], h: list[float], low_vals: list[float], i: int
     ) -> tuple[bool, bool]:
         n, m = self._channel_period, self._exit_period
-        if i < n:
+        if i < max(n, 1):
             return False, False
         prior_high = max(h[i - n : i])  # exclude current
-        if i >= m:
-            prior_low = min(low_vals[i - m : i])
-        elif i > 0:
-            prior_low = min(low_vals[:i])
-        else:  # pragma: no cover - unreachable
-            # i == 0 with i >= n requires n == 0, but then max(h[i-n:i])
-            # above raises on the empty slice, so this branch can never run.
-            prior_low = low_vals[i]
+        prior_low = min(low_vals[i - m : i]) if i >= m else min(low_vals[:i])
         entry = c[i] > prior_high
         exit_ = c[i] < prior_low
         return entry, exit_
@@ -195,12 +188,8 @@ class NonMaSignalStrategy(StrategyBase):
     def _rsi_thrust_latest(self, c: list[float], v: list[float], i: int) -> tuple[bool, bool]:
         if i < max(self._rsi_period, self._vol_period) + 1:
             return False, False
-        rsi_now = self._rsi_at(c, i)
-        rsi_prev = self._rsi_at(c, i - 1)
-        if rsi_now is None or rsi_prev is None:  # pragma: no cover - guard only
-            # Unreachable: i >= max(rsi_period, vol_period)+1 guarantees both
-            # lookback indices are >= rsi_period, so _rsi_at never returns None.
-            return False, False
+        rsi_now = self._rsi_core(c, i)
+        rsi_prev = self._rsi_core(c, i - 1)
         vol_ma = sum(v[i - self._vol_period + 1 : i + 1]) / self._vol_period
         vol_ratio = v[i] / vol_ma if vol_ma > 0 else 0.0
         cross_up = rsi_prev < self._rsi_level <= rsi_now
@@ -209,10 +198,8 @@ class NonMaSignalStrategy(StrategyBase):
         exit_ = cross_down
         return entry, exit_
 
-    def _rsi_at(self, c: list[float], idx: int) -> float | None:
+    def _rsi_core(self, c: list[float], idx: int) -> float:
         period = self._rsi_period
-        if idx < period:
-            return None
         gains = 0.0
         losses = 0.0
         for j in range(idx - period + 1, idx + 1):
@@ -227,6 +214,11 @@ class NonMaSignalStrategy(StrategyBase):
             return 100.0
         rs = avg_gain / avg_loss
         return 100.0 - (100.0 / (1.0 + rs))
+
+    def _rsi_at(self, c: list[float], idx: int) -> float | None:
+        if idx < self._rsi_period:
+            return None
+        return self._rsi_core(c, idx)
 
     def generate_signals(self, df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         if df.empty:

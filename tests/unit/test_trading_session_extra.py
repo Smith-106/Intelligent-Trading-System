@@ -20,9 +20,10 @@ from quantflow.common.models import (
     RiskDecision,
     Signal,
 )
+from quantflow.common.monitoring_sink import NullMonitoringSink
 from quantflow.execution.gateway_base import GatewayBase
 from quantflow.strategy.base import StrategyBase, StrategyContext
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 
 
 class _Strategy(StrategyBase):
@@ -93,7 +94,7 @@ class _FakeAlertManager:
         return {"ok": True}
 
 
-class _FakeSink:
+class _FakeSink(NullMonitoringSink):
     """Recording MonitoringSink for tests (ISS-019): replaces both the patched
     module-level metrics functions and the AlertManager. send_alert args are
     captured in ``sent`` as (message, level, extra); record_* calls are captured
@@ -629,7 +630,7 @@ class TestTradingSessionExtra:
             return None
 
         monkeypatch.setattr("quantflow.data.fetcher.DataFetcher", fake_fetcher_factory)
-        monkeypatch.setattr("quantflow.strategy.engine.asyncio.sleep", fake_sleep)
+        monkeypatch.setattr("quantflow.trading.session.asyncio.sleep", fake_sleep)
 
         await session.run_data_loop("BTC/USDT", interval_seconds=0)
 
@@ -666,7 +667,7 @@ class TestTradingSessionExtra:
         async def fake_sleep(seconds: int) -> None:
             raise asyncio.CancelledError()
 
-        monkeypatch.setattr("quantflow.strategy.engine.asyncio.sleep", fake_sleep)
+        monkeypatch.setattr("quantflow.trading.session.asyncio.sleep", fake_sleep)
 
         await session.run_data_loop("BTC/USDT", interval_seconds=0)
 
@@ -749,7 +750,7 @@ class TestTradingSessionExtra:
             return None
 
         monkeypatch.setattr("quantflow.data.fetcher.DataFetcher", fake_fetcher_factory)
-        monkeypatch.setattr("quantflow.strategy.engine.asyncio.sleep", fake_sleep)
+        monkeypatch.setattr("quantflow.trading.session.asyncio.sleep", fake_sleep)
 
         await session.run_data_loop("BTC/USDT", interval_seconds=0)
 
@@ -854,7 +855,7 @@ class TestTradingSessionExtra:
 
         monkeypatch.setattr("quantflow.data.store.DataStore", fake_store_factory)
         monkeypatch.setattr("quantflow.data.fetcher.DataFetcher", fail_fetcher_factory)
-        monkeypatch.setattr("quantflow.strategy.engine.asyncio.sleep", fake_sleep)
+        monkeypatch.setattr("quantflow.trading.session.asyncio.sleep", fake_sleep)
 
         await session.run_data_loop("BTC/USDT", timeframe="1h", interval_seconds=0)
 

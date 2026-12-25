@@ -28,13 +28,14 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2})
 CHECKPOINT_FILENAME = "session_checkpoint.json"
 
 
 @dataclass
 class SessionSnapshot:
-    """Serializable session state (authoritative L4 view).
+    """Serializable session state (authoritative L4 + safety risk state).
 
     ``schema_version`` guards forward compatibility: a loader that meets an
     unknown version refuses to restore rather than guessing field semantics.
@@ -46,6 +47,13 @@ class SessionSnapshot:
     positions: list[dict[str, Any]] = field(default_factory=list)
     open_orders: list[dict[str, Any]] = field(default_factory=list)
     equity: float = 0.0
+    peak_equity: float = 0.0
+    daily_baseline: float = 0.0
+    daily_baseline_day: int | None = None
+    kill_switch_active: bool = False
+    kill_switch_state: str = "idle"
+    kill_switch_reason: str | None = None
+    cooldown_until_ms: int = 0
     schema_version: int = CURRENT_SCHEMA_VERSION
 
 
@@ -71,10 +79,11 @@ class StateStore:
         target = self._checkpoint_path()
         tmp = target.with_name(target.name + ".tmp")
         try:
-            tmp.write_text(
-                json.dumps(asdict(snapshot), indent=2, sort_keys=True),
-                encoding="utf-8",
-            )
+            payload = json.dumps(asdict(snapshot), indent=2, sort_keys=True)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
             # os.replace is atomic on POSIX and Windows: readers see either the
             # previous complete file or the new complete file, never a fragment.
             os.replace(tmp, target)
@@ -110,12 +119,12 @@ class StateStore:
                 msg = f"checkpoint root is {type(data).__name__}, not an object"
                 raise ValueError(msg)
             version = data.get("schema_version")
-            if version != CURRENT_SCHEMA_VERSION:
+            if version not in SUPPORTED_SCHEMA_VERSIONS:
                 self.last_error = f"schema version mismatch: {version!r}"
                 logger.critical(
-                    "Checkpoint schema version mismatch (%s != %s) — refusing to restore",
+                    "Checkpoint schema version mismatch (%s not in %s) — refusing to restore",
                     version,
-                    CURRENT_SCHEMA_VERSION,
+                    sorted(SUPPORTED_SCHEMA_VERSIONS),
                 )
                 return None
             known = {k: v for k, v in data.items() if k in _FIELD_NAMES}

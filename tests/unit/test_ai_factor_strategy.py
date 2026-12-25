@@ -99,9 +99,10 @@ class TestAIFactorStrategyRegistry:
         strat = AIFactorStrategy(params={"registry_dir": str(tmp_path)})
         strat._load_model()
         assert strat._model is None
-        # Uptrend → long entries without any AI gate.
-        entries, _ = strat.generate_signals(_df())
-        assert entries.any()
+        # W0-PR4 fail-closed: missing model emits NO signals (no silent SMA degradation).
+        entries, exits = strat.generate_signals(_df())
+        assert not entries.any()
+        assert not exits.any()
 
     def test_missing_model_id_degrades_to_momentum(self, tmp_path: Path) -> None:
         _seed_registry(tmp_path)
@@ -110,8 +111,9 @@ class TestAIFactorStrategyRegistry:
         )
         strat._load_model()
         assert strat._model is None
-        entries, _ = strat.generate_signals(_df())
-        assert entries.any()
+        entries, exits = strat.generate_signals(_df())
+        assert not entries.any()
+        assert not exits.any()
 
     def test_registry_load_picks_live_model_preferred(self, tmp_path: Path) -> None:
         reg = ModelRegistry(str(tmp_path))
@@ -140,9 +142,10 @@ class TestAIFactorStrategyPrediction:
                 raise RuntimeError("boom")
 
         strat._model = _Broken()
-        entries, _ = strat.generate_signals(_df())
-        # Degradation → momentum entries still fire.
-        assert entries.any()
+        entries, exits = strat.generate_signals(_df())
+        # W0-PR4 fail-closed: prediction failure emits NO signals.
+        assert not entries.any()
+        assert not exits.any()
 
     def test_invalid_model_class_not_instantiated(self) -> None:
         assert _instantiate_model("os.system") is None

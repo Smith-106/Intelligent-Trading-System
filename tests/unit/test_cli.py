@@ -110,9 +110,11 @@ class TestCLIBasics:
         events: list[tuple[object, ...]] = []
 
         class FakeSession:
-            def __init__(self, config, strategies, monitoring_sink=None) -> None:
+            def __init__(
+                self, config, strategies, initial_capital=100000.0, monitoring_sink=None
+            ) -> None:
                 self._running = True
-                events.append(("init", len(strategies)))
+                events.append(("init", len(strategies), initial_capital))
 
             async def start(self, mode: str = "paper", gateway_config=None, symbols=None) -> None:
                 events.append(("start", mode, gateway_config))
@@ -130,7 +132,7 @@ class TestCLIBasics:
             async def stop(self) -> None:
                 events.append(("stop", None))
 
-        monkeypatch.setattr("quantflow.strategy.engine.TradingSession", FakeSession)
+        monkeypatch.setattr("quantflow.trading.session.TradingSession", FakeSession)
 
         result = runner.invoke(
             app,
@@ -150,7 +152,7 @@ class TestCLIBasics:
         )
 
         assert result.exit_code == 0
-        assert ("init", 1) in events
+        assert ("init", 1, 100000.0) in events
         assert any(event[0] == "start" and event[1] == "paper" for event in events)
         assert ("loop", "ETH/USDT", "5m", 3) in events
         assert ("stop", None) in events
@@ -171,13 +173,13 @@ class TestCLIBasics:
         assert "Missing required environment variables for live mode" in result.output
 
     def test_run_command_unknown_strategy_prints_error(self) -> None:
-        """Unknown strategy -> early return with an error message (no session)."""
+        """Unknown strategy -> fail-loud exit 1 with an error message (no session)."""
         result = runner.invoke(
             app,
             ["run", "--mode", "paper", "--strategy", "no_such_strategy"],
         )
 
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "Unknown strategy: no_such_strategy" in result.output
 
     def test_run_command_multi_symbol_resolves_symbol_list(self, monkeypatch) -> None:
@@ -185,7 +187,9 @@ class TestCLIBasics:
         events: list[tuple[object, ...]] = []
 
         class FakeSession:
-            def __init__(self, config, strategies, monitoring_sink=None) -> None:
+            def __init__(
+                self, config, strategies, initial_capital=100000.0, monitoring_sink=None
+            ) -> None:
                 self._running = True
                 events.append(("init", [s.name for s in strategies]))
 
@@ -205,7 +209,7 @@ class TestCLIBasics:
             async def stop(self) -> None:
                 events.append(("stop", None))
 
-        monkeypatch.setattr("quantflow.strategy.engine.TradingSession", FakeSession)
+        monkeypatch.setattr("quantflow.trading.session.TradingSession", FakeSession)
 
         result = runner.invoke(
             app,
@@ -235,7 +239,9 @@ class TestCLIBasics:
         """A session start failure prints a redacted error, never raw secrets."""
 
         class ExplodingSession:
-            def __init__(self, config, strategies, monitoring_sink=None) -> None:
+            def __init__(
+                self, config, strategies, initial_capital=100000.0, monitoring_sink=None
+            ) -> None:
                 pass
 
             async def start(self, mode: str = "paper", gateway_config=None, symbols=None) -> None:
@@ -255,14 +261,14 @@ class TestCLIBasics:
             async def stop(self) -> None:
                 return
 
-        monkeypatch.setattr("quantflow.strategy.engine.TradingSession", ExplodingSession)
+        monkeypatch.setattr("quantflow.trading.session.TradingSession", ExplodingSession)
 
         result = runner.invoke(
             app,
             ["run", "--mode", "paper", "--strategy", "trend_following", "--interval", "1"],
         )
 
-        assert result.exit_code == 0  # session errors are caught, not fatal
+        assert result.exit_code == 1  # W0-PR5: runtime session failures exit non-zero
         assert "ERR" in result.output
         assert "sk-abcdef1234ABCDEFGHIJKLMNOPQRSTUVWXYZ" not in result.output
         assert "***REDACTED***" in result.output
@@ -271,7 +277,9 @@ class TestCLIBasics:
         events: list[tuple[object, ...]] = []
 
         class FakeSession:
-            def __init__(self, config, strategies, monitoring_sink=None) -> None:
+            def __init__(
+                self, config, strategies, initial_capital=100000.0, monitoring_sink=None
+            ) -> None:
                 self._running = True
                 events.append(("init", len(strategies)))
 
@@ -294,7 +302,7 @@ class TestCLIBasics:
         monkeypatch.setenv("OKX_API_KEY", "key")
         monkeypatch.setenv("OKX_SECRET", "secret")
         monkeypatch.setenv("OKX_PASSPHRASE", "pass")
-        monkeypatch.setattr("quantflow.strategy.engine.TradingSession", FakeSession)
+        monkeypatch.setattr("quantflow.trading.session.TradingSession", FakeSession)
 
         result = runner.invoke(
             app,
@@ -431,13 +439,13 @@ class TestCLIBasics:
         assert calls[-1] == {"closed": True}
 
     def test_validate_unknown_strategy_prints_error(self) -> None:
-        """Unknown strategy -> early return with an error message (no data load)."""
+        """Unknown strategy -> fail-loud exit 1 with an error message (no data load)."""
         result = runner.invoke(
             app,
             ["validate", "--strategy", "no_such_strategy", "--method", "gate"],
         )
 
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "Unknown strategy: no_such_strategy" in result.output
 
     def test_validate_missing_data_prints_no_data(self, monkeypatch) -> None:
@@ -526,7 +534,7 @@ class TestAICommand:
         import numpy as np
 
         rng = np.random.default_rng(7)
-        close = 100.0 * (1.0 + rng.standard_normal(80).cumsum() * 0.01)
+        close = 100.0 * (1.0 + np.cumsum(rng.standard_normal(80)) * 0.01)
         close = np.maximum(close, 1.0)
         fake_df = pd.DataFrame(
             {"close": close},
@@ -561,5 +569,5 @@ class TestAICommand:
 
     def test_ai_unknown_action_rejected(self):
         result = runner.invoke(app, ["ai", "bogus"])
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "Unknown AI action" in result.output

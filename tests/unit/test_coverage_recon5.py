@@ -272,18 +272,29 @@ async def test_recon_local_positions_no_interface() -> None:
 
 
 @pytest.mark.asyncio
-async def test_recon_compare_local_zero_amount_skips_mismatch() -> None:
+async def test_recon_compare_local_zero_amount_flags_mismatch_and_both_zero_clean() -> None:
+    """W0-PR2: local_amount==0 with exchange_amount!=0 must flag POSITION_MISMATCH;
+    local_amount==0 and exchange_amount==0 remains clean."""
     eng = _engine()
     local = PositionSnapshot(
-        positions={"X/USDT": {"amount": 0.0, "entry_price": 0.0, "unrealized_pnl": 0.0}},
+        positions={
+            "X/USDT": {"amount": 0.0, "entry_price": 0.0, "unrealized_pnl": 0.0},
+            "Y/USDT": {"amount": 0.0, "entry_price": 0.0, "unrealized_pnl": 0.0},
+        },
         source="local",
     )
     exchange = PositionSnapshot(
-        positions={"X/USDT": {"amount": 5.0, "entry_price": 0.0, "unrealized_pnl": 0.0}},
+        positions={
+            "X/USDT": {"amount": 5.0, "entry_price": 0.0, "unrealized_pnl": 0.0},
+            "Y/USDT": {"amount": 0.0, "entry_price": 0.0, "unrealized_pnl": 0.0},
+        },
         source="exchange",
     )
-    result = await eng._compare_snapshots(local, exchange)  # 281->271 (local_amount == 0)
-    assert result.total_discrepancies == 0
+    result = await eng._compare_snapshots(local, exchange)
+    mismatches = result.filter_by_type(DiscrepancyType.POSITION_MISMATCH)
+    assert len(mismatches) == 1
+    assert mismatches[0].symbol == "X/USDT"
+    assert mismatches[0].details["drift_bps"] == 10000.0
 
 
 @pytest.mark.asyncio
@@ -326,3 +337,19 @@ async def test_recon_stop_background_loop_with_running_task() -> None:
     await eng.stop_background_loop()  # cancels + awaits → 483->489
     assert eng._background_task is None
     await eng.stop_background_loop()  # idempotent
+
+
+@pytest.mark.asyncio
+async def test_recon_default_audit_unsigned_and_signed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_build_default_audit falls back to unsigned stub when key unset and signs when set."""
+    monkeypatch.delenv("QUANTFLOW_AUDIT_HMAC_KEY", raising=False)
+    unsigned = ReconciliationEngine._build_default_audit()
+    assert await unsigned.log_event("E", "INFO", {}) is None
+    assert await unsigned.log_report({}) == {"signed": False}
+    assert await unsigned.close() is None
+
+    monkeypatch.setenv("QUANTFLOW_AUDIT_HMAC_KEY", "test-hmac-secret")
+    signed = ReconciliationEngine._build_default_audit()
+    assert isinstance(signed, AuditLogger)

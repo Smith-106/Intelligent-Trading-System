@@ -34,9 +34,7 @@ class TestMultiTfRequestValidation:
 
     def test_rejects_timeframe_overflow(self) -> None:
         with pytest.raises(ValueError, match="timeframes limited"):
-            MultiTfRequest(
-                _payload(timeframes=["5m"] * 30)
-            )
+            MultiTfRequest(_payload(timeframes=["5m"] * 30))
 
     def test_rejects_bad_fields(self) -> None:
         with pytest.raises(ValueError, match="fields"):

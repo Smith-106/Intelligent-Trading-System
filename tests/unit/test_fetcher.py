@@ -296,7 +296,10 @@ def test_get_last_timestamp_success_and_failures(
     # A non-existent store root means no symbol dir → "no data" returns None.
     # (ISS-20260723-016 GP1: this is the legitimate no-data path, distinct
     # from a storage failure which now raises DataError.)
-    assert fetcher.get_last_timestamp("BTC/USDT", "1d", Path("no/such/dir")) is None
+    assert (
+        fetcher.get_last_timestamp("BTC/USDT", "1d", parquet_dir.parent / "no" / "such" / "dir")
+        is None
+    )
 
 
 def test_get_last_timestamp_raises_on_corrupt_parquet(data_config: DataConfig, tmp_path) -> None:

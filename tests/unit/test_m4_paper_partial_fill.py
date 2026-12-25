@@ -36,8 +36,8 @@ import pytest
 from quantflow.common.models import Order, OrderSide, OrderStatus, Position
 from quantflow.execution.paper_gateway import PaperGateway
 
-# Default taker fee per the contract / source default.
-TAKER_FEE = 0.001
+# Default maker fee for limit orders (W2-PR1 conservative PaperGateway).
+MAKER_FEE = 0.0008
 
 
 def _make_order(
@@ -79,7 +79,7 @@ async def test_default_no_partial_ratio_limit_fills_completely() -> None:
     assert order_id == order.order_id
     assert order.status == OrderStatus.FILLED
     assert order.filled_quantity == pytest.approx(2.0)
-    assert order.fee == pytest.approx(2.0 * 100.0 * TAKER_FEE)
+    assert order.fee == pytest.approx(2.0 * 100.0 * MAKER_FEE)
 
 
 @pytest.mark.asyncio
@@ -92,7 +92,8 @@ async def test_partial_ratio_halves_limit_fill() -> None:
 
     assert order.status == OrderStatus.PARTIAL
     assert order.filled_quantity == pytest.approx(2.0 * 0.5)
-    assert order.fee == pytest.approx((2.0 * 0.5) * 100.0 * TAKER_FEE)
+    assert order.fee == pytest.approx((2.0 * 0.5) * 100.0 * MAKER_FEE)
+    assert gw._positions["BTCUSDT"].quantity == pytest.approx(2.0 * 0.5)
 
 
 @pytest.mark.asyncio
@@ -151,8 +152,8 @@ async def test_partial_fill_fee_correctness() -> None:
 
     fill_qty = 4.0 * 0.5
     assert order.filled_quantity == pytest.approx(fill_qty)
-    assert order.fee == pytest.approx(fill_qty * 50.0 * TAKER_FEE)
-    assert order.fee == pytest.approx(0.1)
+    assert order.fee == pytest.approx(fill_qty * 50.0 * MAKER_FEE)
+    assert order.fee == pytest.approx(0.08)
 
 
 @pytest.mark.asyncio
@@ -183,7 +184,8 @@ async def test_reduce_only_cap_applied_before_partial_ratio() -> None:
     capped_qty = min(10.0, 2.0)
     assert order.status == OrderStatus.PARTIAL
     assert order.filled_quantity == pytest.approx(capped_qty * 0.5)
-    assert order.fee == pytest.approx((capped_qty * 0.5) * 100.0 * TAKER_FEE)
+    assert order.fee == pytest.approx((capped_qty * 0.5) * 100.0 * MAKER_FEE)
+    assert gw._positions["BTCUSDT"].quantity == pytest.approx(2.0 - capped_qty * 0.5)
 
 
 @pytest.mark.asyncio

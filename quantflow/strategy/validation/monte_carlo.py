@@ -92,7 +92,7 @@ def _max_drawdown(equity: np.ndarray) -> float:
         return 0.0
     peak = np.maximum.accumulate(equity)
     dd = (equity - peak) / peak
-    return float(dd.min())
+    return float(np.min(dd))
 
 
 def _percentile(arr: np.ndarray, q: float) -> float:

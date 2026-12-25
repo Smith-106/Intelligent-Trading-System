@@ -159,13 +159,7 @@ def simulate_long_flat_tpsl(
         entry_i = -1
 
     for i in range(n):
-        # mark-to-market with current position (from previous decision)
-        if i > 0:
-            r = c[i] / c[i - 1] - 1.0
-            eq[i] = eq[i - 1] * (1.0 + pos * r)
-        else:
-            eq[i] = 1.0
-
+        exited_this_bar = False
         if pos > 0:
             # barrier checks using high/low of bar i (conservative: SL before TP if both)
             sl_px = entry_price * (1.0 - sl_pct)
@@ -190,13 +184,22 @@ def simulate_long_flat_tpsl(
             elif not sig[i]:
                 reason = "signal"
                 exit_px = c[i]
-            if reason is not None:
-                # apply exit fee by reducing equity
-                eq[i] *= 1.0 - cost
-                _close_trade(i, exit_px, reason)
 
-        # entry only if flat
-        if pos == 0 and ent[i]:
+            if reason is not None:
+                # Book equity at actual exit_px (not close[i]) so intraday SL/TP
+                # does not overwrite stopped-out equity with a later close bounce.
+                r = exit_px / c[i - 1] - 1.0
+                eq[i] = eq[i - 1] * (1.0 + pos * r) * (1.0 - cost)
+                _close_trade(i, exit_px, reason)
+                exited_this_bar = True
+            else:
+                r = c[i] / c[i - 1] - 1.0
+                eq[i] = eq[i - 1] * (1.0 + pos * r)
+        else:
+            eq[i] = eq[i - 1] if i > 0 else 1.0
+
+        # entry only if flat and not already exited on this bar (no same-bar re-entry)
+        if pos == 0 and not exited_this_bar and ent[i]:
             atr_i = float(atr[i]) if np.isfinite(atr[i]) else None
             entry_price = c[i] * (1.0 + cost)  # pay entry cost in fill
             sl_pct, tp_pct = cfg.resolved_pcts(atr_i, float(c[i]))

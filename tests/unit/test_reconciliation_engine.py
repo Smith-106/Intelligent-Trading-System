@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from quantflow.common.clock import FrozenClock
 from quantflow.execution.gateway_base import GatewayError, OpenOrder
 from quantflow.reconciliation.engine import ReconciliationEngine
 from quantflow.reconciliation.models import (
@@ -300,13 +301,11 @@ class TestOrphanOrderDetection:
     """Tests for orphan order detection (exchange orders not tracked locally)."""
 
     @pytest.mark.asyncio
-    async def test_orphan_order_detected_when_stale(self, mock_audit_logger, monkeypatch):
+    async def test_orphan_order_detected_when_stale(self, mock_audit_logger):
         """Exchange order not tracked locally and older than threshold is flagged."""
 
-        # REV-021-T1: pin the clock so order-age math is deterministic —
-        # the engine reads time.time() again when computing age_seconds.
+        # REV-021-T1 / W1-PR1: pin Clock so order-age math is deterministic.
         now = 1_800_000_000.0
-        monkeypatch.setattr("quantflow.reconciliation.engine.time.time", lambda: now)
         portfolio = MockPortfolioManager([MockPosition("BTC/USDT", 1.0)])
         # Order created 10 minutes ago (600s > 300s threshold)
         stale_order = OpenOrder(
@@ -328,6 +327,7 @@ class TestOrphanOrderDetection:
             gateway=gateway,
             audit_logger=mock_audit_logger,
             order_staleness_threshold_seconds=300.0,
+            clock=FrozenClock(now_ms=int(now * 1000)),
         )
 
         report = await engine.run_daily_reconciliation()
@@ -338,13 +338,11 @@ class TestOrphanOrderDetection:
         assert orphans[0].details["age_seconds"] > 300
 
     @pytest.mark.asyncio
-    async def test_recent_order_not_flagged(self, mock_audit_logger, monkeypatch):
+    async def test_recent_order_not_flagged(self, mock_audit_logger):
         """Exchange order younger than staleness threshold is not flagged."""
 
-        # REV-021-T1: pin the clock so order-age math is deterministic —
-        # the engine reads time.time() again when computing age_seconds.
+        # REV-021-T1 / W1-PR1: pin Clock so order-age math is deterministic.
         now = 1_800_000_000.0
-        monkeypatch.setattr("quantflow.reconciliation.engine.time.time", lambda: now)
         portfolio = MockPortfolioManager([MockPosition("BTC/USDT", 1.0)])
         recent_order = OpenOrder(
             id="recent-order-001",
@@ -365,6 +363,7 @@ class TestOrphanOrderDetection:
             gateway=gateway,
             audit_logger=mock_audit_logger,
             order_staleness_threshold_seconds=300.0,
+            clock=FrozenClock(now_ms=int(now * 1000)),
         )
 
         report = await engine.run_daily_reconciliation()
@@ -373,13 +372,11 @@ class TestOrphanOrderDetection:
         assert len(orphans) == 0
 
     @pytest.mark.asyncio
-    async def test_tracked_order_not_flagged(self, mock_audit_logger, monkeypatch):
+    async def test_tracked_order_not_flagged(self, mock_audit_logger):
         """Exchange order that IS tracked locally is not flagged as orphan."""
 
-        # REV-021-T1: pin the clock so order-age math is deterministic —
-        # the engine reads time.time() again when computing age_seconds.
+        # REV-021-T1 / W1-PR1: pin Clock so order-age math is deterministic.
         now = 1_800_000_000.0
-        monkeypatch.setattr("quantflow.reconciliation.engine.time.time", lambda: now)
         portfolio = MockPortfolioManager([MockPosition("BTC/USDT", 1.0)])
         portfolio.add_pending_order("BTC/USDT", "tracked-order-001")
 
@@ -401,12 +398,67 @@ class TestOrphanOrderDetection:
             portfolio_manager=portfolio,
             gateway=gateway,
             audit_logger=mock_audit_logger,
+            clock=FrozenClock(now_ms=int(now * 1000)),
         )
 
         report = await engine.run_daily_reconciliation()
 
         orphans = report.discrepancies.filter_by_type(DiscrepancyType.ORPHAN_ORDER_EXCHANGE)
         assert len(orphans) == 0
+
+    @pytest.mark.asyncio
+    async def test_orphan_order_ms_timestamp_normalized_and_flat_local_scanned(
+        self, mock_audit_logger
+    ):
+        """W0-PR2: ms-epoch open orders are normalized to seconds, and exchange/
+        order-manager symbols are scanned even when local portfolio is flat."""
+        now = 1_800_000_000.0
+        # Local portfolio is completely flat (empty).
+        portfolio = MockPortfolioManager([])
+        ms_orphan_eth = OpenOrder(
+            id="orphan-ms-eth",
+            symbol="ETH/USDT",
+            side="buy",
+            order_type="limit",
+            price=3000.0,
+            filled_amount=0.0,
+            status="open",
+            timestamp=(now - 600.0) * 1000.0,  # epoch milliseconds!
+        )
+        ms_orphan_sol = OpenOrder(
+            id="orphan-ms-sol",
+            symbol="SOL/USDT",
+            side="sell",
+            order_type="limit",
+            price=150.0,
+            filled_amount=0.0,
+            status="open",
+            timestamp=(now - 600.0) * 1000.0,
+        )
+        gateway = MockGateway(
+            positions=[MockPosition("ETH/USDT", 2.0)],
+            open_orders={
+                "ETH/USDT": [ms_orphan_eth],
+                "SOL/USDT": [ms_orphan_sol],
+            },
+        )
+        order_manager = MockOrderManager([MockLocalOrder("SOL/USDT", "tracked-sol-1")])
+        engine = ReconciliationEngine(
+            portfolio_manager=portfolio,
+            gateway=gateway,
+            audit_logger=mock_audit_logger,
+            order_manager=order_manager,
+            order_staleness_threshold_seconds=300.0,
+            clock=FrozenClock(now_ms=int(now * 1000)),
+        )
+
+        report = await engine.run_daily_reconciliation()
+
+        orphans = report.discrepancies.filter_by_type(DiscrepancyType.ORPHAN_ORDER_EXCHANGE)
+        by_id = {d.details["order_id"]: d for d in orphans}
+        assert set(by_id.keys()) == {"orphan-ms-eth", "orphan-ms-sol"}
+        assert by_id["orphan-ms-eth"].details["age_seconds"] == pytest.approx(600.0)
+        assert by_id["orphan-ms-sol"].details["age_seconds"] == pytest.approx(600.0)
 
 
 # ---------------------------------------------------------------------------
@@ -704,13 +756,11 @@ class TestProductionWiring:
         sink.send_alert.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_orphan_order_via_injected_order_manager(self, mock_audit_logger, monkeypatch):
+    async def test_orphan_order_via_injected_order_manager(self, mock_audit_logger):
         """Local ids from order_manager.get_open_orders suppress tracked orders."""
 
-        # REV-021-T1: pin the clock so order-age math is deterministic —
-        # the engine reads time.time() again when computing age_seconds.
+        # REV-021-T1 / W1-PR1: pin Clock so order-age math is deterministic.
         now = 1_800_000_000.0
-        monkeypatch.setattr("quantflow.reconciliation.engine.time.time", lambda: now)
         portfolio = MockPortfolioManager([MockPosition("BTC/USDT", 1.0)])
         stale_orphan = OpenOrder(
             id="orphan-002",
@@ -742,6 +792,7 @@ class TestProductionWiring:
             gateway=gateway,
             audit_logger=mock_audit_logger,
             order_manager=order_manager,
+            clock=FrozenClock(now_ms=int(now * 1000)),
         )
 
         report = await engine.run_daily_reconciliation()

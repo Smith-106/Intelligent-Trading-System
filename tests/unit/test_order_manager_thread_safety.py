@@ -225,3 +225,60 @@ class TestOrderManagerThreadSafety:
 
         assert len(errors) == 0, f"Concurrent read/write errors: {errors}"
         assert read_count[0] >= 90, f"Expected many reads, only got {read_count[0]}"
+
+    def test_concurrent_update_and_check_timeouts_no_resurrection(self):
+        """W0-PR2: concurrent update() + check_timeouts() never resurrects terminal orders."""
+        from quantflow.common.models import OrderResult
+
+        manager = OrderManager(timeout=0)
+        order_ids = []
+        for i in range(40):
+            oid = f"race-oid-{i}"
+            order_ids.append(oid)
+            manager.track(
+                OrderRequest(
+                    symbol="BTC/USDT",
+                    side=OrderSide.BUY,
+                    order_type=OrderType.LIMIT,
+                    quantity=1.0,
+                    price=50000.0,
+                    strategy_id="race",
+                ),
+                OrderResult(order_id=oid, status=OrderStatus.SUBMITTED),
+            )
+
+        time.sleep(0.01)
+        errors: list[str] = []
+
+        def run_updates() -> None:
+            try:
+                for oid in order_ids:
+                    manager.update(
+                        oid, OrderStatus.FILLED, filled_quantity=1.0, filled_price=50000.0
+                    )
+            except Exception as exc:
+                errors.append(f"update: {exc}")
+
+        def run_timeouts() -> None:
+            try:
+                for _ in range(10):
+                    manager.check_timeouts()
+                    _ = manager.pending_count
+                    _ = manager.total_orders
+            except Exception as exc:
+                errors.append(f"timeout: {exc}")
+
+        t1 = threading.Thread(target=run_updates)
+        t2 = threading.Thread(target=run_timeouts)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        assert errors == []
+        assert manager.pending_count == 0
+        assert manager.total_orders == len(order_ids)
+        for oid in order_ids:
+            order = manager.get_order(oid)
+            assert order is not None
+            assert order.status in (OrderStatus.FILLED, OrderStatus.CANCELLED)

@@ -22,8 +22,8 @@ from quantflow.common.event_bus import EVENT_SIGNAL
 from quantflow.common.models import Bar, Direction
 from quantflow.data.dq_monitor import DataQualityMonitor
 from quantflow.data.market_meta_fetcher import FundingRateSnapshot, OpenInterestSnapshot
-from quantflow.strategy.engine import EVENT_FUNDING, EVENT_OI, TradingSession
 from quantflow.strategy.templates.funding_rate import FundingRateStrategy
+from quantflow.trading.session import EVENT_FUNDING, EVENT_OI, TradingSession
 
 SYMBOL = "BTC/USDT"
 _EIGHT_H_MS = 8 * 3600 * 1000

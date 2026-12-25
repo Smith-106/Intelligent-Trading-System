@@ -57,6 +57,7 @@ class FundingRateStrategy(StrategyBase):
         self._entry_direction: Direction | None = None
         self._entry_price: float = 0.0
         self._bars_since_entry: int = 0
+        self._last_direction: pd.Series | None = None
         # T-s2-04: live-feed freshness gate (fail-closed, entries only).
         # True by default — backtest and feed-disabled runs keep baseline
         # behavior; TradingSession sets it False when funding/OI data goes
@@ -87,6 +88,7 @@ class FundingRateStrategy(StrategyBase):
         if df.empty:
             return
 
+        self._last_direction = None
         entries, exits = self.generate_signals(df)
         if entries.empty:
             return
@@ -99,12 +101,11 @@ class FundingRateStrategy(StrategyBase):
                 symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
             )
             self._in_position = False
+            self._entry_direction = None
             return
 
-        if in_cooldown:
-            return
-
-        if entries.iloc[last_idx] and not self._in_position:
+        entered_this_bar = False
+        if not in_cooldown and entries.iloc[last_idx] and not self._in_position:
             # T-s2-04 fail-closed gate: stale/missing funding/OI feed blocks
             # NEW entries only — exits above (FLAT) and _check_position_exits
             # below remain unaffected by design.
@@ -113,8 +114,16 @@ class FundingRateStrategy(StrategyBase):
                     "funding_rate entry skipped: feed stale/missing (fail-closed) %s", symbol
                 )
             else:
-                rate = self._funding_rates[-1] if self._funding_rates else 0.0
-                direction = Direction.LONG if rate < -self._entry_threshold else Direction.SHORT
+                dir_val = 0
+                if self._last_direction is not None and len(self._last_direction) == len(entries):
+                    dir_val = int(self._last_direction.iloc[last_idx])
+                if dir_val > 0:
+                    direction = Direction.LONG
+                elif dir_val < 0:
+                    direction = Direction.SHORT
+                else:
+                    rate = self._funding_rates[-1]
+                    direction = Direction.LONG if rate < -self._entry_threshold else Direction.SHORT
                 ctx.emit_signal(
                     symbol, direction, strength=0.7, price=bar.close, strategy_id=self.name
                 )
@@ -123,9 +132,11 @@ class FundingRateStrategy(StrategyBase):
                 self._entry_direction = direction
                 self._entry_price = bar.close
                 self._bars_since_entry = 0
+                entered_this_bar = True
 
-        # on_bar exit mechanisms
-        self._check_position_exits(ctx, bar)
+        # on_bar exit mechanisms (never skipped by cooldown; never run on entry bar)
+        if self._in_position and not entered_this_bar:
+            self._check_position_exits(ctx, bar)
 
     def update_funding_rate(self, rate: float) -> None:
         """Feed a new funding rate observation (called externally by data layer)."""
@@ -157,11 +168,16 @@ class FundingRateStrategy(StrategyBase):
             need = max(need, int(self._oi_lookback) + 1)
         return max(1, need)
 
-    def generate_signals(self, df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    def generate_directional_signals(
+        self, df: pd.DataFrame
+    ) -> tuple[pd.Series, pd.Series, pd.Series]:
+        """Generate (entries, exits, direction) where direction is +1/-1/0."""
         min_bars = self._min_bars()
         if len(df) < min_bars:
-            empty = pd.Series(False, index=df.index)
-            return empty, empty
+            empty = pd.Series(False, index=df.index, dtype=bool)
+            empty_dir = pd.Series(0, index=df.index, dtype=int)
+            self._last_direction = empty_dir
+            return empty, empty, empty_dir
 
         funding_rate = df.get("funding_rate", pd.Series(0.0, index=df.index))
         open_interest = df.get("open_interest", pd.Series(0.0, index=df.index))
@@ -190,44 +206,106 @@ class FundingRateStrategy(StrategyBase):
             short_entry = short_signal
             oi_reversal = pd.Series(False, index=df.index)
 
-        entries = long_entry | short_entry
+        entries = (long_entry | short_entry).fillna(False).astype(bool)
+        direction = pd.Series(0, index=df.index, dtype=int)
+        direction[long_entry.fillna(False)] = 1
+        direction[short_entry.fillna(False)] = -1
+        self._last_direction = direction
 
         # Exit: rate returns to neutral (+ optional OI reversal when OI on)
         neutral_zone = rate_level.abs() < self._exit_threshold
-        exits = neutral_zone | oi_reversal
+        exits = (neutral_zone | oi_reversal).fillna(False).astype(bool)
 
-        # Profit target exit
+        # Direction-aware profit target & max holding exits
         close = df["close"]
-        profit_exits = profit_target_exit(
-            close, entries, self._profit_take_pct, self._max_holding_bars
+        long_profit_exits = profit_target_exit(
+            close, long_entry.fillna(False), self._profit_take_pct, self._max_holding_bars, 1
         )
-        exits = exits | profit_exits
+        short_profit_exits = profit_target_exit(
+            close, short_entry.fillna(False), self._profit_take_pct, self._max_holding_bars, -1
+        )
+        exits = exits | long_profit_exits | short_profit_exits
 
-        return entries.fillna(False), exits.fillna(False)
+        # Direction-aware stop-loss exit
+        if self._stop_loss_pct > 0:
+            stop_exits = pd.Series(False, index=df.index, dtype=bool)
+            in_pos = False
+            pos_dir = 0
+            entry_px = 0.0
+            for i in range(len(close)):
+                if not in_pos:
+                    d_i = int(direction.iloc[i])
+                    if d_i != 0:
+                        in_pos = True
+                        pos_dir = d_i
+                        entry_px = float(close.iloc[i])
+                else:
+                    px = float(close.iloc[i])
+                    hit_stop = (
+                        px <= entry_px * (1.0 - self._stop_loss_pct)
+                        if pos_dir > 0
+                        else px >= entry_px * (1.0 + self._stop_loss_pct)
+                    )
+                    if hit_stop:
+                        stop_exits.iloc[i] = True
+                        in_pos = False
+                    elif bool(exits.iloc[i]):
+                        in_pos = False
+            exits = exits | stop_exits
+
+        return entries, exits.fillna(False).astype(bool), direction
+
+    def generate_signals(self, df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+        entries, exits, _ = self.generate_directional_signals(df)
+        return entries, exits
 
     def _check_position_exits(self, ctx: StrategyContext, bar: Bar) -> None:
-        """Check profit target and max holding exits in on_bar path."""
+        """Check stop-loss, profit target, and max holding exits in on_bar path."""
         if not self._in_position:
             return
 
         self._bars_since_entry += 1
 
-        # Profit target exit — direction-aware
+        # Stop-loss & profit target exit — direction-aware
         if self._entry_direction == Direction.LONG:
+            if (
+                self._stop_loss_pct > 0
+                and self._entry_price > 0
+                and bar.close <= self._entry_price * (1.0 - self._stop_loss_pct)
+            ):
+                ctx.emit_signal(
+                    bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
+                )
+                self._in_position = False
+                self._entry_direction = None
+                return
             target_price = self._entry_price * (1.0 + self._profit_take_pct)
             if bar.close >= target_price:
                 ctx.emit_signal(
                     bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
                 )
                 self._in_position = False
+                self._entry_direction = None
                 return
         elif self._entry_direction == Direction.SHORT:
+            if (
+                self._stop_loss_pct > 0
+                and self._entry_price > 0
+                and bar.close >= self._entry_price * (1.0 + self._stop_loss_pct)
+            ):
+                ctx.emit_signal(
+                    bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
+                )
+                self._in_position = False
+                self._entry_direction = None
+                return
             target_price = self._entry_price * (1.0 - self._profit_take_pct)
             if bar.close <= target_price:
                 ctx.emit_signal(
                     bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
                 )
                 self._in_position = False
+                self._entry_direction = None
                 return
 
         # Max holding bars exit
@@ -236,6 +314,7 @@ class FundingRateStrategy(StrategyBase):
                 bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
             )
             self._in_position = False
+            self._entry_direction = None
 
     def _build_signal_df(self) -> pd.DataFrame:
         if not self._bars:
@@ -244,10 +323,10 @@ class FundingRateStrategy(StrategyBase):
         if n == 0:
             return pd.DataFrame()
         data = {
-            "timestamp": [b.timestamp for b in self._bars[:n]],
-            "close": [b.close for b in self._bars[:n]],
-            "funding_rate": self._funding_rates[:n],
-            "open_interest": self._open_interests[:n],
+            "timestamp": [b.timestamp for b in self._bars[-n:]],
+            "close": [b.close for b in self._bars[-n:]],
+            "funding_rate": self._funding_rates[-n:],
+            "open_interest": self._open_interests[-n:],
         }
         return pd.DataFrame(data)
 

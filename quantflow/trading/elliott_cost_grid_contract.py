@@ -13,7 +13,7 @@ Still **not** auto-GO:
 Usage::
 
     import asyncio
-    from quantflow.strategy.research.elliott_cost_grid_contract import (
+    from quantflow.trading.elliott_cost_grid_contract import (
         build_elliott_cost_grid_package,
     )
     pkg = asyncio.run(build_elliott_cost_grid_package(n_bars=120))
@@ -28,10 +28,6 @@ from typing import Any
 
 import pandas as pd
 
-from quantflow.strategy.research.elliott_paper_replay_contract import (
-    ElliottPaperReplayPackage,
-    build_elliott_paper_replay_package,
-)
 from quantflow.strategy.validation.cost_fidelity import (
     DEFAULT_ASSUMED_ABS_FUNDING_PER_EVENT,
     DEFAULT_FUNDING_EVENTS_PER_DAY,
@@ -43,6 +39,10 @@ from quantflow.strategy.validation.cost_fidelity import (
     require_funding_tca,
 )
 from quantflow.strategy.validation.promotion_path import check_promotion_path
+from quantflow.trading.elliott_replay_contract import (
+    ElliottPaperReplayPackage,
+    build_elliott_paper_replay_package,
+)
 
 # Minimal required points for cost fidelity (0/0 + production 0.1%/0.1%)
 # plus an extra 0.2%/0.2% stress cell for fee-drag visibility.
@@ -111,7 +111,7 @@ async def _reseat_grid_from_replays(
 ) -> list[dict[str, Any]]:
     """W24b: one paper_replay per fee×slip cell (true reseat, still not GO)."""
     from quantflow.common.config import AppConfig, ExecutionConfig, RiskConfig
-    from quantflow.strategy.research.paper_replay import RecordingSink, build_session, replay
+    from quantflow.trading.replay import RecordingSink, build_session, replay
 
     rows: list[dict[str, Any]] = []
     for fee, slip in _GRID_POINTS:

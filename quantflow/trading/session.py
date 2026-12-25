@@ -10,11 +10,22 @@ import asyncio
 import contextlib
 import logging
 import math
-import time
 from collections.abc import Sequence
 from time import perf_counter
 from typing import Any
 
+from quantflow.common.audit import DecisionAuditSink, NullDecisionAuditSink
+from quantflow.common.clock import (
+    Clock,
+    ClockDriftResult,
+    ClockDriftStatus,
+    IdProvider,
+    ReplayClock,
+    SystemClock,
+    UuidIdProvider,
+    check_exchange_clock_drift,
+    make_client_order_id,
+)
 from quantflow.common.config import AppConfig
 from quantflow.common.event_bus import EVENT_BAR, EVENT_RISK, EVENT_SIGNAL, Event, EventBus
 from quantflow.common.models import (
@@ -28,11 +39,16 @@ from quantflow.common.models import (
     strategy_id_constituents,
 )
 from quantflow.common.monitoring_sink import MonitoringSink, NullMonitoringSink
+from quantflow.common.pretrade import DegradationTier, HardRiskLimits, PreTradeHardGuard
 from quantflow.common.redaction import redact_secrets
+from quantflow.common.tracing import TracingContext, get_correlation_id
 from quantflow.common.validators import POSITION_EPSILON
+from quantflow.execution.degradation import DegradationController
 from quantflow.execution.engine import ExecutionEngine
 from quantflow.execution.kill_switch import KillSwitch
+from quantflow.execution.pretrade_guard import GatewayPreTradeGuard
 from quantflow.execution.state_store import SessionSnapshot, StateStore
+from quantflow.execution.wal import SqliteOrderWal
 from quantflow.indicators.regime import MarketRegimeDetector
 from quantflow.reconciliation.engine import ReconciliationEngine
 from quantflow.signal.generator import SignalGenerator
@@ -43,21 +59,6 @@ from quantflow.signal.risk_engine import RiskEngine
 from quantflow.strategy.base import StrategyBase, StrategyContext
 
 logger = logging.getLogger(__name__)
-
-# Backward-compat shim (ISS-019): the metrics-server dedup moved into
-# monitoring.metrics.start_metrics_server (idempotent per port) and the live
-# start path now goes through ``self._sink.start(config)``. Several tests
-# monkeypatch ``engine._ensure_metrics_server_started`` /
-# ``_ATTEMPTED_METRICS_PORTS``; keep the names importable so those patches
-# still resolve. The shim is intentionally a no-op — it must not re-introduce a
-# top-level ``monitoring`` import (the L3->L6 coupling this refactor removes).
-_ATTEMPTED_METRICS_PORTS: set[int] = set()
-
-
-def _ensure_metrics_server_started(port: int) -> None:
-    """Deprecated no-op — metrics start moved to MonitoringSink.start (ISS-019)."""
-    return
-
 
 _WEEK_MS = 7 * 24 * 3600 * 1000
 
@@ -110,14 +111,35 @@ class TradingSession:
         config: AppConfig,
         strategies: Sequence[StrategyBase],
         *,
+        initial_capital: float = 100000.0,
         strategy_risk_budgets: dict[str, float] | None = None,
         strategy_win_rates: dict[str, float] | None = None,
         strategy_hit_rates: dict[str, float] | None = None,
         monitoring_sink: MonitoringSink | None = None,
+        clock: Clock | None = None,
+        id_provider: IdProvider | None = None,
+        deterministic_replay: bool = False,
+        dq_monitor: Any | None = None,
+        dq_bar_gate: bool = False,
+        wal: SqliteOrderWal | None = None,
+        pretrade_guard: PreTradeHardGuard | None = None,
+        audit_sink: DecisionAuditSink | None = None,
+        degradation: DegradationController | None = None,
     ) -> None:
         self._config = config
+        self._initial_capital = float(initial_capital)
         self._strategies = list(strategies)
-        self._event_bus = EventBus()
+        self._clock: Clock = clock or SystemClock()
+        self._id_provider: IdProvider = id_provider or UuidIdProvider()
+        self._deterministic_replay: bool = bool(deterministic_replay)
+        self._session_id: str = self._id_provider.next_id("sess")
+        self._order_seq: int = 0
+        self._bars_processed: int = 0
+        self._last_bar_monotonic: float | None = None
+        self._event_bus = EventBus(
+            deterministic_replay=self._deterministic_replay,
+            clock=self._clock,
+        )
         # L3->L6 seam (ISS-019 + ISS-20260724-044): TradingSession depends on
         # the MonitoringSink Protocol (common/) only. The concrete sink
         # (DefaultMonitoringSink from monitoring/) is injected by the caller
@@ -126,6 +148,18 @@ class TradingSession:
         # constructing ExecutionEngine/RiskEngine so it can be threaded down
         # to the L4/L5 siblings (ISS-20260724-044).
         self._sink: MonitoringSink = monitoring_sink or NullMonitoringSink()
+        self._wal: SqliteOrderWal | None = wal
+        self._audit: DecisionAuditSink = audit_sink or NullDecisionAuditSink(
+            clock=self._clock,
+            id_provider=self._id_provider,
+        )
+        self._degradation: DegradationController = degradation or DegradationController(
+            clock=self._clock,
+            monitoring_sink=self._sink,
+            audit_sink=self._audit,
+            event_bus=self._event_bus,
+        )
+        self._pretrade_guard: PreTradeHardGuard | None = pretrade_guard
         # T-s1-04: exchange-level circuit breaker (opt-in via
         # config.risk.exchange_health.enabled; None = disabled keeps existing
         # runs byte-for-byte). One shared instance feeds RiskEngine (checks)
@@ -142,12 +176,19 @@ class TradingSession:
                 cooldown_seconds=eh_cfg.cooldown_seconds,
                 monitoring_sink=self._sink,
                 event_bus=self._event_bus,
+                clock=self._clock,
             )
         self._execution = ExecutionEngine(
             event_bus=self._event_bus,
             timeout=config.execution.order_timeout,
             monitoring_sink=self._sink,
             health_monitor=self._exchange_health,
+            clock=self._clock,
+            id_provider=self._id_provider,
+            wal=self._wal,
+            pretrade_guard=self._pretrade_guard,
+            audit_sink=self._audit,
+            degradation=self._degradation,
         )
         book_budget = None
         brb = getattr(config.risk, "book_risk_budget", None)
@@ -192,7 +233,10 @@ class TradingSession:
             # 默认 0.001 == 原硬编码，single-source-of-truth 消 YAML-schema-drift 重现）。
             fee_rate=config.execution.taker_fee,
         )
-        self._portfolio = PortfolioManager(initial_capital=100000.0)
+        self._portfolio = PortfolioManager(
+            initial_capital=self._initial_capital,
+            clock=self._clock,
+        )
         # s5 (T-s5-02): portfolio-level risk-parity allocation. Default OFF
         # (enabled=False) — None optimizer = zero per-bar overhead and the
         # static allocation path unchanged. When enabled, per-strategy
@@ -301,7 +345,9 @@ class TradingSession:
         # DEF-REV011-B/L3: fire-and-forget task registry drained by stop().
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._meta_fetcher: Any | None = None
-        self._dq_monitor: Any | None = None
+        self._dq_monitor: Any | None = dq_monitor
+        self._dq_bar_gate: bool = bool(dq_bar_gate)
+        self._dq_rejected_bars: int = 0
         self._meta_fresh: dict[str, dict[str, Any]] = {}
         # W19b/W20a: optional ticker BBO cache + poll task.
         # push_ticker_bbo / _bbo_poll_loop; when bbo_source=ticker and a fresh
@@ -336,7 +382,13 @@ class TradingSession:
                 via on_bar). When provided, per-(strategy, symbol) instances are
                 created via the strategy factory (M4-2.1/2.2).
         """
-        await self._execution.start(mode, gateway_config)
+        effective_gw_config = gateway_config
+        if mode == "paper" and (gateway_config is None or "initial_capital" not in gateway_config):
+            effective_gw_config = {
+                **(gateway_config or {}),
+                "initial_capital": self._initial_capital,
+            }
+        await self._execution.start(mode, effective_gw_config)
 
         # Safety: live/okx mode MUST run with the kill switch armed (CLAUDE.md
         # "实盘模式必须启用 Kill Switch"). "okx" is a legacy alias that also
@@ -352,12 +404,40 @@ class TradingSession:
 
         # Initialize kill switch if enabled
         if self._config.risk.kill_switch_enabled and self._execution.gateway:
-            self._kill_switch = KillSwitch(self._execution.gateway, monitoring_sink=self._sink)
+            self._kill_switch = KillSwitch(
+                self._execution.gateway,
+                monitoring_sink=self._sink,
+                wal=self._wal,
+                audit_sink=self._audit,
+                degradation=self._degradation,
+            )
             # Wire the kill switch into the engine so submit() blocks new
             # orders the moment the switch is active, not only at on_bar entry
             # (odyssey-improve SEC-H4).
             self._execution.set_kill_switch(self._kill_switch)
             self._event_bus.subscribe(EVENT_RISK, self._on_risk_event)
+
+        if self._pretrade_guard is None and self._config.risk.hard_limits.enabled:
+            hl = self._config.risk.hard_limits
+            self._pretrade_guard = GatewayPreTradeGuard(
+                HardRiskLimits(
+                    enabled=True,
+                    max_order_notional=hl.max_order_notional,
+                    max_gross_notional=hl.max_gross_notional,
+                    price_collar_pct=hl.price_collar_pct,
+                    daily_loss_limit=hl.daily_loss_limit,
+                    max_drawdown=hl.max_drawdown,
+                    max_orders_per_minute=hl.max_orders_per_minute,
+                ),
+                clock=self._clock,
+                degradation=self._degradation,
+                kill_switch_active_fn=lambda: bool(
+                    self._kill_switch and self._kill_switch.is_active
+                ),
+                audit_sink=self._audit,
+                monitoring_sink=self._sink,
+            )
+            self._execution.set_pretrade_guard(self._pretrade_guard)
 
         # Reset per-session state so a restarted session does not gate on the
         # previous run's returns / weekly-PnL / equity history (CORR-M2).
@@ -502,6 +582,78 @@ class TradingSession:
                 bar.symbol, bid=float(bar.low), ask=float(bar.high), mid_to_last=False
             )
 
+    async def _emit_event(self, event: Event) -> None:
+        """Publish an event sequentially via ``publish_async`` in replay mode."""
+        if self._deterministic_replay:
+            await self._event_bus.publish_async(event)
+        else:
+            self._event_bus.publish(event)
+
+    async def check_clock_drift(
+        self,
+        *,
+        warn_ms: float = 500.0,
+        cancel_only_ms: float = 2000.0,
+    ) -> ClockDriftResult | None:
+        """Measure local clock skew against exchange ``fetch_time`` (W1-PR1).
+
+        >``warn_ms`` (500ms default) logs a warning + risk event;
+        >``cancel_only_ms`` (2000ms default) enters ``CANCEL_ONLY`` pause
+        blocking new entries while keeping reduce-only closes operational.
+        """
+        gateway = self._execution.gateway
+        fetch_time = getattr(gateway, "fetch_time", None) if gateway is not None else None
+        if fetch_time is None and gateway is not None:
+            exchange = getattr(gateway, "_exchange", None)
+            fetch_time = getattr(exchange, "fetch_time", None) if exchange is not None else None
+        if not callable(fetch_time):
+            return None
+
+        result = await check_exchange_clock_drift(
+            fetch_time,
+            self._clock,
+            warn_ms=warn_ms,
+            cancel_only_ms=cancel_only_ms,
+        )
+        if result.status == ClockDriftStatus.CANCEL_ONLY:
+            self._risk_pauses.add("clock_drift")
+            self._degradation.set_condition(
+                "clock_drift",
+                DegradationTier.TIER_2_CANCEL_ONLY,
+                f"clock drift {result.drift_ms:.1f}ms",
+            )
+            logger.critical(
+                "Exchange clock drift %.1fms > %.1fms — entering CANCEL_ONLY",
+                result.drift_ms,
+                cancel_only_ms,
+            )
+            self._sink.record_risk_event("clock_drift_cancel_only", "critical")
+            await self._emit_event(
+                Event(
+                    type=EVENT_RISK,
+                    data={
+                        "type": "clock_drift",
+                        "mode": "cancel_only",
+                        "drift_ms": result.drift_ms,
+                        "local_ms": result.local_ms,
+                        "server_ms": result.server_ms,
+                    },
+                )
+            )
+        elif result.status == ClockDriftStatus.WARN:
+            self._risk_pauses.remove("clock_drift")
+            self._degradation.clear_condition("clock_drift")
+            logger.warning(
+                "Exchange clock drift %.1fms > %.1fms",
+                result.drift_ms,
+                warn_ms,
+            )
+            self._sink.record_risk_event("clock_drift_warn", "warning")
+        else:
+            self._risk_pauses.remove("clock_drift")
+            self._degradation.clear_condition("clock_drift")
+        return result
+
     async def on_bar(self, bar: Bar) -> None:
         """Process a new bar through the full pipeline."""
         if not self._running:
@@ -511,8 +663,32 @@ class TradingSession:
         if self._kill_switch and self._kill_switch.is_active:
             return
 
+        if isinstance(self._clock, ReplayClock):
+            self._clock.advance_to_ms(bar.timestamp)
+
+        async with TracingContext("session.on_bar", id_factory=self._id_provider.next_id):
+            await self._on_bar_traced(bar)
+
+    async def _on_bar_traced(self, bar: Bar) -> None:
         started_at = perf_counter()
-        self._event_bus.publish(
+        if self._dq_bar_gate and self._dq_monitor is not None:
+            dq_res = await self._dq_monitor.validate_bar(bar)
+            if not dq_res.valid:
+                self._dq_rejected_bars += 1
+                await self._emit_event(
+                    Event(
+                        type=EVENT_RISK,
+                        data={
+                            "type": "dq_bar_rejected",
+                            "symbol": bar.symbol,
+                            "timestamp": bar.timestamp,
+                            "violations": dq_res.violations,
+                        },
+                    )
+                )
+                return
+
+        await self._emit_event(
             Event(
                 type=EVENT_BAR,
                 data={
@@ -692,11 +868,12 @@ class TradingSession:
         # fall back to legacy (name, "") contexts for single-symbol callers.
         all_signals: list[Signal] = []
         for strategy in self._strategies:
-            # Gate strategies by required regime
-            if strategy.required_regime == "trending" and not regime.is_trending:
-                continue
-            if strategy.required_regime == "mean_reversion" and regime.is_trending:
-                continue
+            # Gate strategies by required regime (W0-PR4: allow already-open
+            # positions to run on_bar and emit FLAT exits even when the regime
+            # flips, while blocking any new entries in the mismatched regime).
+            regime_mismatch = (
+                strategy.required_regime == "trending" and not regime.is_trending
+            ) or (strategy.required_regime == "mean_reversion" and regime.is_trending)
 
             # Resolve the per-symbol instance and context (M4-2.2/2.3).
             key = (strategy.name, bar.symbol)
@@ -709,6 +886,13 @@ class TradingSession:
             if instance is None:
                 continue
 
+            has_open_position = bool(getattr(instance, "_in_position", False)) or any(
+                pos.quantity != 0 and pos.symbol == bar.symbol and pos.strategy_id == strategy.name
+                for pos in self._portfolio.positions.values()
+            )
+            if regime_mismatch and not has_open_position:
+                continue
+
             ctx = self._contexts.get(key)
             if not ctx:
                 continue
@@ -716,11 +900,27 @@ class TradingSession:
             # stale/missing meta data fails closed on NEW entries only. No-op
             # when the feed is disabled (gate stays at its True default).
             self._apply_meta_freshness(strategy.name, bar.symbol, instance)
-            # M4-4.3: offload strategy computation to a worker thread so CPU-heavy
-            # strategies (Elliott Wave, ML ensemble) don't block the event loop
-            # and starve other symbols' data fetch / signal processing.
-            await asyncio.to_thread(instance.on_bar, ctx, bar)
-            all_signals.extend(ctx.flush_signals())
+            # M4-4.3 / W0-PR3: offload strategy computation to a worker thread
+            # and isolate per-strategy exceptions so one failing strategy never
+            # starves sibling strategies on the same bar.
+            try:
+                await asyncio.to_thread(instance.on_bar, ctx, bar)
+            except Exception as exc:
+                logger.error(
+                    "Strategy on_bar failed (isolated): strategy=%s symbol=%s err=%s",
+                    strategy.name,
+                    bar.symbol,
+                    redact_secrets(str(exc)),
+                )
+                ctx.flush_signals()
+                continue
+            flushed = ctx.flush_signals()
+            active_corr = get_correlation_id() or ""
+            for sig in flushed:
+                sig.correlation_id = sig.correlation_id or active_corr
+            if regime_mismatch:
+                flushed = [sig for sig in flushed if sig.direction == Direction.FLAT]
+            all_signals.extend(flushed)
 
         # Group by symbol and consolidate conflicting signals
         by_symbol: dict[str, list[Signal]] = {}
@@ -768,7 +968,7 @@ class TradingSession:
         # reconciliation proves the restored book matches the exchange.
         if not self._recovery_verified:
             logger.warning("Signal blocked: recovery_unverified (%s)", signal.strategy_id)
-            self._event_bus.publish(
+            await self._emit_event(
                 Event(
                     type=EVENT_RISK,
                     data={
@@ -789,7 +989,7 @@ class TradingSession:
                 reasons,
                 signal.strategy_id,
             )
-            self._event_bus.publish(
+            await self._emit_event(
                 Event(
                     type=EVENT_RISK,
                     data={
@@ -808,7 +1008,7 @@ class TradingSession:
             logger.warning(
                 "Signal blocked by risk: %s (%s)", signal.strategy_id, risk_decision.reason
             )
-            self._event_bus.publish(
+            await self._emit_event(
                 Event(
                     type=EVENT_RISK,
                     data={
@@ -826,17 +1026,27 @@ class TradingSession:
             self._record_signal_latency(signal.strategy_id, started_at)
             return
 
-        self._event_bus.publish(
-            Event(
-                type=EVENT_SIGNAL,
-                data={
-                    "strategy_id": signal.strategy_id,
-                    "symbol": signal.symbol,
-                    "direction": signal.direction.value,
-                    "strength": signal.strength,
-                },
-            )
-        )
+        signal_payload: dict[str, Any] = {
+            "strategy_id": signal.strategy_id,
+            "symbol": signal.symbol,
+            "direction": signal.direction.value,
+            "strength": signal.strength,
+        }
+        if signal.correlation_id:
+            signal_payload["correlation_id"] = signal.correlation_id
+        if signal.confidence_interval is not None:
+            signal_payload["confidence_interval"] = [
+                float(signal.confidence_interval[0]),
+                float(signal.confidence_interval[1]),
+            ]
+        if signal.top_attributions:
+            signal_payload["top_attributions"] = [a.to_dict() for a in signal.top_attributions]
+        if signal.model_version:
+            signal_payload["model_version"] = signal.model_version
+        if signal.ai_lane is not None:
+            signal_payload["ai_lane"] = signal.ai_lane
+
+        await self._emit_event(Event(type=EVENT_SIGNAL, data=signal_payload))
 
         # Observability: track signal via the sink (ISS-019).
         self._sink.record_signal(signal.strategy_id, str(signal.direction.value))
@@ -870,11 +1080,15 @@ class TradingSession:
         # Submit order
         side = OrderSide.BUY if signal.direction.value > 0 else OrderSide.SELL
 
-        # M4-5.6: reserve pending exposure BEFORE submit so concurrent signals
-        # (under the lock, or in-flight limit orders) see this exposure.
-        import uuid
-
-        local_order_id = str(uuid.uuid4())
+        # M4-5.6 / W1-PR1: reserve pending exposure BEFORE submit with a
+        # deterministic OKX-compliant client_order_id + active correlation_id.
+        self._order_seq += 1
+        local_order_id = make_client_order_id(
+            self._session_id,
+            self._order_seq,
+            signal.symbol,
+            self._clock.now_ms(),
+        )
         notional = size  # size is already in quote currency (notional)
         self._portfolio.reserve(local_order_id, signal.symbol, notional, signal.strategy_id)
 
@@ -886,6 +1100,8 @@ class TradingSession:
                     order_type="market",
                     quantity=quantity,
                     strategy_id=signal.strategy_id,
+                    client_order_id=local_order_id,
+                    correlation_id=get_correlation_id() or "",
                 )
             )
         except Exception:
@@ -893,9 +1109,16 @@ class TradingSession:
             self._portfolio.release(local_order_id)
             raise
 
+        # W0-PR3: unify reservation ledger key with exchange order_id so
+        # timeout/fill callbacks from OrderManager never miss and leak pending.
+        ledger_id = local_order_id
+        if order.order_id and order.order_id != local_order_id:
+            self._portfolio.rekey_pending(local_order_id, order.order_id)
+            ledger_id = order.order_id
+
         # M4-5.6: confirm/release based on fill result.
         if order.status == OrderStatus.FILLED:
-            self._portfolio.confirm(local_order_id)
+            self._portfolio.confirm(ledger_id)
             # ISS-20260720-004 Wave 2: L4 fill update is owned by
             # ExecutionEngine.submit (single source, fee included). _process_signal
             # no longer re-updates L4 — that was the double-count path once L5
@@ -904,9 +1127,9 @@ class TradingSession:
         elif order.status == OrderStatus.PARTIAL:
             # M4-5.14: partial_confirm uses cumulative notional.
             cum_notional = order.filled_quantity * order.filled_price
-            self._portfolio.partial_confirm(local_order_id, cum_notional)
+            self._portfolio.partial_confirm(ledger_id, cum_notional)
         elif order.status == OrderStatus.REJECTED:
-            self._portfolio.release(local_order_id)
+            self._portfolio.release(ledger_id)
         # else: SUBMITTED (limit order pending) — reservation stays until
         # fill callback or timeout releases it.
 
@@ -923,6 +1146,13 @@ class TradingSession:
             return
         side = OrderSide.SELL if pos.quantity > 0 else OrderSide.BUY
         quantity = abs(pos.quantity)
+        self._order_seq += 1
+        close_client_order_id = make_client_order_id(
+            self._session_id,
+            self._order_seq,
+            signal.symbol,
+            self._clock.now_ms(),
+        )
         order = await self._execution.submit_order(
             OrderRequest(
                 symbol=signal.symbol,
@@ -937,6 +1167,8 @@ class TradingSession:
                 # changed between sizing and submit (e.g. a concurrent live
                 # fill). PaperGateway ignores params.
                 params={"reduceOnly": True},
+                client_order_id=close_client_order_id,
+                correlation_id=get_correlation_id() or "",
             )
         )
         if order.status == OrderStatus.FILLED:
@@ -1006,6 +1238,18 @@ class TradingSession:
                     strategy_id=str(entry.get("strategy_id", "")),
                 ),
             )
+        if snapshot.peak_equity > 0:
+            self._portfolio.restore_peak_equity(snapshot.peak_equity)
+        if snapshot.daily_baseline > 0 and snapshot.daily_baseline_day is not None:
+            self._daily_baseline = snapshot.daily_baseline
+            self._daily_baseline_day = snapshot.daily_baseline_day
+            self._portfolio.set_daily_baseline(snapshot.daily_baseline)
+        if snapshot.kill_switch_active and self._kill_switch is not None:
+            self._kill_switch.restore_state(
+                active=True,
+                state=snapshot.kill_switch_state,
+                reason=snapshot.kill_switch_reason,
+            )
 
     def _build_reconciliation_engine(self) -> None:
         """Construct the ReconciliationEngine from live session components."""
@@ -1020,7 +1264,24 @@ class TradingSession:
             monitoring_sink=self._sink,
             drift_threshold_bps=self._config.reconciliation.drift_threshold_bps,
             order_staleness_threshold_seconds=(self._config.reconciliation.order_staleness_seconds),
+            clock=self._clock,
+            id_provider=self._id_provider,
+            wal=self._wal,
+            decision_audit_sink=self._audit,
         )
+
+    async def reconcile_after_reconnect(self) -> bool:
+        """Run reconciliation after a gateway reconnect; unfreeze only when clean."""
+        if self._reconciliation_engine is None:
+            self._build_reconciliation_engine()
+        engine = self._reconciliation_engine
+        if engine is None:
+            return False
+        report = await engine.run_daily_reconciliation()
+        if report.status == "completed" and report.discrepancies.total_discrepancies == 0:
+            self._execution.clear_reconnect_freeze()
+            return True
+        return False
 
     async def _verify_recovery(self) -> bool:
         """Verify the restored book against the exchange (fail-closed).
@@ -1075,12 +1336,20 @@ class TradingSession:
             for o in self._execution.order_manager.get_open_orders()
         ]
         return SessionSnapshot(
-            saved_at_ms=int(time.time() * 1000),
+            saved_at_ms=self._clock.now_ms(),
             mode=self._session_mode,
             cash=self._portfolio.cash,
             positions=positions,
             open_orders=open_orders,
             equity=self._portfolio.total_value,
+            peak_equity=self._portfolio.peak_equity,
+            daily_baseline=(
+                0.0 if math.isnan(self._daily_baseline) else float(self._daily_baseline)
+            ),
+            daily_baseline_day=self._daily_baseline_day,
+            kill_switch_active=bool(self._kill_switch and self._kill_switch.is_active),
+            kill_switch_state=self._kill_switch.state.value if self._kill_switch else "idle",
+            kill_switch_reason=self._kill_switch.reason if self._kill_switch else None,
         )
 
     async def _periodic_maintenance(self) -> None:
@@ -1090,7 +1359,9 @@ class TradingSession:
         state.enabled) and failure-isolated: a failed run never interrupts
         the data loop.
         """
-        now = time.time()
+        if self._execution.reconnect_reconcile_pending:
+            await self.reconcile_after_reconnect()
+        now = self._clock.now_s()
         recon_cfg = self._config.reconciliation
         if (
             recon_cfg.enabled
@@ -1114,8 +1385,22 @@ class TradingSession:
             except Exception as e:
                 logger.error("Checkpoint save failed: %s", e)
 
+    def _push_session_health(self, *, last_bar_age_seconds: float) -> None:
+        strategy_id = self._strategies[0].name if self._strategies else "default"
+        self._sink.record_session_health(
+            mode=self._config.execution.mode,
+            strategy_id=strategy_id,
+            up=self._running,
+            bars_processed=self._bars_processed,
+            last_bar_age_seconds=last_bar_age_seconds,
+            open_orders=self._execution.order_manager.pending_count,
+        )
+
     def _record_bar_latency(self, symbol: str, started_at: float) -> None:
+        self._bars_processed += 1
+        self._last_bar_monotonic = self._clock.monotonic_s()
         self._sink.record_bar_latency(symbol, perf_counter() - started_at)
+        self._push_session_health(last_bar_age_seconds=0.0)
 
     def _record_signal_latency(self, strategy_id: str, started_at: float) -> None:
         self._sink.record_signal_latency(strategy_id, perf_counter() - started_at)
@@ -1216,7 +1501,9 @@ class TradingSession:
             self._background_tasks.add(self._trades_connect_task)
             self._trades_connect_task.add_done_callback(self._background_tasks.discard)
 
-        fetch_fn = make_fetcher_adapter(fetcher) if hasattr(fetcher, "fetch_trades") else fetcher
+        fetch_fn: Any = (
+            make_fetcher_adapter(fetcher) if hasattr(fetcher, "fetch_trades") else fetcher
+        )
         self._trades_ingest = TradesIngestLoop(
             self._trades_store,
             fetch_trades=fetch_fn,
@@ -1301,7 +1588,9 @@ class TradingSession:
             self._meta_fetcher = MarketMetaFetcher(self._config.data)
         if self._dq_monitor is None:
             self._dq_monitor = DataQualityMonitor(
-                enable_prometheus=False, monitoring_sink=self._sink
+                enable_prometheus=False,
+                monitoring_sink=self._sink,
+                clock=self._clock,
             )
         fetcher = self._meta_fetcher
         try:
@@ -1315,14 +1604,14 @@ class TradingSession:
         next_oi_at = 0.0
         try:
             while self._running:
-                now = time.monotonic()
+                now = self._clock.monotonic_s()
                 try:
                     if now >= next_funding_at:
                         await self._meta_poll_funding(symbols)
-                        next_funding_at = time.monotonic() + FUNDING_POLL_INTERVAL_S
+                        next_funding_at = self._clock.monotonic_s() + FUNDING_POLL_INTERVAL_S
                     if now >= next_oi_at:
                         await self._meta_poll_oi(symbols)
-                        next_oi_at = time.monotonic() + OI_POLL_INTERVAL_S
+                        next_oi_at = self._clock.monotonic_s() + OI_POLL_INTERVAL_S
                 except Exception as e:
                     logger.warning("Meta feed cycle error: %s", redact_secrets(str(e)))
                 await asyncio.sleep(_META_FEED_SLEEP_S)
@@ -1401,8 +1690,9 @@ class TradingSession:
         )
         if not bool(getattr(risk, "funding_risk_gate_enabled", False)):
             return
+        pause_key = f"{REASON}:{symbol}"
         if decision.blocked:
-            self._risk_pauses.add(REASON)
+            self._risk_pauses.add(pause_key)
             logger.warning(
                 "Funding risk gate blocked new entries: %s (%s)",
                 decision.reason,
@@ -1428,7 +1718,7 @@ class TradingSession:
                     self._background_tasks.add(self._kill_switch_task)
                     self._kill_switch_task.add_done_callback(self._background_tasks.discard)
         else:
-            self._risk_pauses.remove(REASON)
+            self._risk_pauses.remove(pause_key)
 
     def note_funding_rate(self, symbol: str, funding_rate: float) -> None:
         """Public helper for tests / injectors to feed funding into the risk gate."""
@@ -1485,7 +1775,7 @@ class TradingSession:
         meta = self._meta_fresh.get(symbol)
         if not meta or not meta.get("funding") or not meta.get("oi"):
             return False
-        now_ms = time.time() * 1000.0
+        now_ms = float(self._clock.now_ms())
         interval_ms = float(meta.get("settled_interval_ms") or 0)
         funding_at = meta.get("funding_at_ms")
         oi_at = meta.get("oi_at_ms")
@@ -1774,6 +2064,13 @@ class TradingSession:
         if not dd_ok:
             logger.critical("Drawdown breach detected — consider activating kill switch")
 
+        bar_age = (
+            0.0
+            if self._last_bar_monotonic is None
+            else max(0.0, self._clock.monotonic_s() - self._last_bar_monotonic)
+        )
+        self._push_session_health(last_bar_age_seconds=bar_age)
+
         return health
 
     async def stop(self) -> None:
@@ -1802,8 +2099,13 @@ class TradingSession:
                 task.cancel()
             await asyncio.gather(*self._background_tasks, return_exceptions=True)
             self._background_tasks.clear()
+        await self._event_bus.drain()
         await self._execution.stop()
         logger.info("Trading session stopped")
+
+    @property
+    def clock(self) -> Clock:
+        return self._clock
 
     @property
     def portfolio(self) -> PortfolioManager:
@@ -1816,6 +2118,18 @@ class TradingSession:
     @property
     def kill_switch(self) -> KillSwitch | None:
         return self._kill_switch
+
+    @property
+    def degradation(self) -> DegradationController:
+        return self._degradation
+
+    @property
+    def wal(self) -> SqliteOrderWal | None:
+        return self._wal
+
+    @property
+    def audit_sink(self) -> DecisionAuditSink:
+        return self._audit
 
     @property
     def event_bus(self) -> EventBus:
@@ -1887,6 +2201,7 @@ class TradingSession:
             "positions": positions,
             "open_orders": open_orders,
             "kill_switch": self._kill_switch.check() if self._kill_switch is not None else None,
+            "degradation": self._degradation.snapshot(),
         }
 
     async def activate_kill_switch(self, reason: str) -> dict[str, Any]:

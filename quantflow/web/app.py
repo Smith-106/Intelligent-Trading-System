@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import secrets
+from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -16,10 +19,13 @@ from quantflow.common.redaction import redact_secrets
 from quantflow.web.history import StationHistoryStore
 from quantflow.web.multi_tf import MultiTfRequest, multi_tf_analysis
 from quantflow.web.rate_limit import RateLimiter, rate_limit_middleware
+from quantflow.web.schemas import HumanOverrideRequest, SessionWhatIfRequest
 from quantflow.web.security import (
+    CSP_NONCE_PLACEHOLDER,
     STATION_TOKEN_ENV,
     _is_loopback_host,
     _station_token,
+    build_csp_header,
     security_headers_guard,
 )
 from quantflow.web.security import (
@@ -137,19 +143,29 @@ def _redact_paths(value: object) -> object:
     return value
 
 
-async def _index(_: web.Request) -> web.FileResponse:
-    """Serve the React SPA entry point.
+async def _index(_: web.Request) -> web.Response:
+    """Serve the React SPA entry point with a fresh per-request CSP nonce.
 
     Raises HTTPNotFound if the Vite build output is missing — a missing
     dist/ is a deployment accident and should fail loudly.
     """
     dist_index = _dist_dir() / "index.html"
     if dist_index.exists():
-        return web.FileResponse(dist_index)
+        nonce = secrets.token_urlsafe(16)
+        html = dist_index.read_text(encoding="utf-8").replace(CSP_NONCE_PLACEHOLDER, nonce)
+        return web.Response(
+            text=html,
+            content_type="text/html",
+            charset="utf-8",
+            headers={
+                "Content-Security-Policy": build_csp_header(nonce),
+                "Cache-Control": "no-store",
+            },
+        )
     raise web.HTTPNotFound()
 
 
-async def _spa_fallback(request: web.Request) -> web.Response:
+async def _spa_fallback(request: web.Request) -> web.StreamResponse:
     """Return the React index.html for any non-API, non-asset path (SPA routing).
 
     REV-019-RT1: unknown /api/* paths used to fall through here and return
@@ -175,7 +191,7 @@ async def _overview(request: web.Request) -> web.Response:
 async def _strategies(request: web.Request) -> web.Response:
     service = request.app[STATION_SERVICE_KEY]
     strategies = await asyncio.to_thread(service.strategies)
-    return web.json_response(strategies)
+    return web.json_response(_redact_paths(strategies))
 
 
 async def _multi_tf_analysis(request: web.Request) -> web.Response:
@@ -381,7 +397,106 @@ async def _kill_switch(request: web.Request) -> web.Response:
         result = await manager.trigger_kill_switch(reason)
     except RuntimeError as exc:
         return _error_response(exc)
+    # W3-PR4: surface partial/failed emergency shutdowns honestly via HTTP
+    # status codes (207 Multi-Status / 503 Service Unavailable) instead of
+    # masking them behind HTTP 200.
+    kill_status = str(result.get("status", "activated")).lower()
+    http_status = 200
+    if kill_status == "partial":
+        http_status = 207
+    elif kill_status == "failed":
+        http_status = 503
+    return web.json_response(result, status=http_status)
+
+
+async def _session_what_if(request: web.Request) -> web.Response:
+    """W3-PR5: pure side-effect-free RiskEngine + live-gate what-if preview."""
+    service = request.app[STATION_SERVICE_KEY]
+    manager = request.app[SESSION_MANAGER_KEY]
+    try:
+        payload = await _json_payload(request)
+        req = SessionWhatIfRequest.model_validate(payload)
+    except ValueError as exc:
+        return _error_response(exc)
+    session_snapshot = await manager.snapshot()
+    try:
+        result = await asyncio.to_thread(
+            service.what_if_session,
+            req,
+            session_snapshot=session_snapshot,
+        )
+    except ValueError as exc:
+        return _error_response(exc)
     return web.json_response(result)
+
+
+async def _session_override(request: web.Request) -> web.Response:
+    """W3-PR5: GET status or POST hash-chained human override governance record."""
+    service = request.app[STATION_SERVICE_KEY]
+    if request.method == "GET":
+        summary = await asyncio.to_thread(service.human_override_status)
+        return web.json_response(summary)
+    try:
+        payload = await _json_payload(request)
+        req = HumanOverrideRequest.model_validate(payload)
+    except ValueError as exc:
+        return _error_response(exc)
+    result, status = await asyncio.to_thread(service.record_human_override, req)
+    return web.json_response(result, status=status)
+
+
+async def _session_stream(request: web.Request) -> web.StreamResponse:
+    """W3-PR5: single-process aiohttp SSE stream for live session updates."""
+    manager = request.app[SESSION_MANAGER_KEY]
+    max_events_raw = request.query.get("max_events")
+    max_events: int | None = None
+    if max_events_raw is not None:
+        try:
+            max_events = max(1, int(max_events_raw))
+        except ValueError:
+            return web.json_response({"error": "invalid max_events"}, status=400)
+    heartbeat_raw = request.query.get("heartbeat_seconds", "15")
+    try:
+        heartbeat = min(max(float(heartbeat_raw), 0.05), 60.0)
+    except ValueError:
+        heartbeat = 15.0
+
+    response = web.StreamResponse(
+        status=200,
+        headers={
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        },
+    )
+    await response.prepare(request)
+    queue = manager.subscribe_stream()
+    sent = 0
+    try:
+        initial = await manager.snapshot()
+        await response.write(
+            f"event: snapshot\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n".encode()
+        )
+        sent += 1
+        while max_events is None or sent < max_events:
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=heartbeat)
+            except TimeoutError:
+                ping = f": heartbeat {datetime.now(UTC).isoformat()}\n\n".encode()
+                await response.write(ping)
+                sent += 1
+                continue
+            event_name = str(item.get("event", "session_update"))
+            frame = (
+                f"event: {event_name}\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
+            ).encode()
+            await response.write(frame)
+            sent += 1
+    except (asyncio.CancelledError, ConnectionResetError):
+        pass
+    finally:
+        manager.unsubscribe_stream(queue)
+    return response
 
 
 async def _cleanup(app: web.Application) -> None:
@@ -454,6 +569,10 @@ def create_app(
     app.router.add_post("/api/session/start", _session_start)
     app.router.add_post("/api/session/stop", _session_stop)
     app.router.add_post("/api/session/kill-switch", _kill_switch)
+    app.router.add_post("/api/session/what-if", _session_what_if)
+    app.router.add_get("/api/session/override", _session_override)
+    app.router.add_post("/api/session/override", _session_override)
+    app.router.add_get("/api/session/stream", _session_stream)
     # New React frontend (Vite build output) — served from /static/dist/
     dist_dir = _dist_dir()
     if dist_dir.exists():

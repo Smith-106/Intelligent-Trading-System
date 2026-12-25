@@ -6,6 +6,7 @@ from quantflow.common.models import (
     Bar,
     Direction,
     Order,
+    OrderRequest,
     OrderSide,
     OrderStatus,
     OrderType,
@@ -13,6 +14,7 @@ from quantflow.common.models import (
     Position,
     RiskDecision,
     Signal,
+    strategy_id_constituents,
 )
 
 
@@ -65,6 +67,22 @@ class TestOrder:
         )
         assert order.status == OrderStatus.CREATED
         assert order.filled_quantity == 0.0
+        assert order.client_order_id == ""
+        assert order.applied_fee == 0.0
+        assert order.correlation_id == ""
+
+    def test_order_request_defaults(self):
+        req = OrderRequest(symbol="BTC/USDT", side=OrderSide.BUY)
+        assert req.client_order_id == ""
+        assert req.correlation_id == ""
+        req_with_meta = OrderRequest(
+            symbol="BTC/USDT",
+            side=OrderSide.SELL,
+            client_order_id="cl-1",
+            correlation_id="corr-1",
+        )
+        assert req_with_meta.client_order_id == "cl-1"
+        assert req_with_meta.correlation_id == "corr-1"
 
     def test_status_values(self):
         assert OrderStatus.CREATED.value == "created"
@@ -100,6 +118,10 @@ class TestPosition:
             symbol="BTC/USDT", quantity=-1.0, entry_price=40000, current_price=42000
         )
         assert short_pos.side == Direction.SHORT
+        flat_pos = Position(symbol="BTC/USDT", quantity=0.0, entry_price=40000, current_price=42000)
+        assert flat_pos.side == Direction.FLAT
+        assert strategy_id_constituents("") == []
+        assert strategy_id_constituents("a, b , ") == ["a", "b"]
 
     def test_with_current_price_long(self):
         """ISS-20260723-002: with_current_price is the single owner of the

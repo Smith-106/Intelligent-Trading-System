@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 from typing import Protocol, runtime_checkable
 
+import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,10 @@ logger = logging.getLogger(__name__)
 FUNDING_FEATURE_COLUMNS = ("funding_rate_ma_3", "funding_rate_abs_ma_3", "funding_skew_8h")
 #: Feature column names emitted by the open-interest computer.
 OI_FEATURE_COLUMNS = ("oi_change_1", "oi_change_3", "oi_usd_ratio")
+
+#: Default as-of join staleness tolerances (ms): 2×8h for funding, 2h for OI.
+DEFAULT_FUNDING_TOLERANCE_MS = 16 * 3_600_000
+DEFAULT_OI_TOLERANCE_MS = 2 * 3_600_000
 
 
 @runtime_checkable
@@ -85,7 +90,10 @@ class OpenInterestFeatures:
         # pct_change(1/3) are causal (current vs past) — no future data.
         df["oi_change_1"] = df["open_interest"].pct_change(1)
         df["oi_change_3"] = df["open_interest"].pct_change(3)
-        df["oi_usd_ratio"] = df["open_interest_usd"] / df["open_interest"].replace(0, pd.NA)
+        oi_num = pd.to_numeric(df["open_interest"], errors="coerce").astype("float64")
+        usd_num = pd.to_numeric(df["open_interest_usd"], errors="coerce").astype("float64")
+        valid_denom = oi_num.where(np.isfinite(oi_num) & (oi_num > 0.0))
+        df["oi_usd_ratio"] = usd_num / valid_denom
         return df
 
 
@@ -97,9 +105,16 @@ class MetaFeatureEngine:
     as-of join that keeps everything point-in-time.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        funding_tolerance_ms: int | None = DEFAULT_FUNDING_TOLERANCE_MS,
+        oi_tolerance_ms: int | None = DEFAULT_OI_TOLERANCE_MS,
+    ) -> None:
         self._funding = FundingRateFeatures()
         self._oi = OpenInterestFeatures()
+        self._funding_tolerance_ms = funding_tolerance_ms
+        self._oi_tolerance_ms = oi_tolerance_ms
 
     def compute_meta_features(
         self,
@@ -116,26 +131,70 @@ class MetaFeatureEngine:
 
         fdf = self._funding.compute(funding)
         if not fdf.empty:
-            out = _asof_merge(out, fdf, FUNDING_FEATURE_COLUMNS)
+            out = _asof_merge(
+                out,
+                fdf,
+                FUNDING_FEATURE_COLUMNS,
+                tolerance_ms=self._funding_tolerance_ms,
+                source_ts_col="meta_max_funding_ts",
+            )
 
         oidf = self._oi.compute(open_interest)
         if not oidf.empty:
-            out = _asof_merge(out, oidf, OI_FEATURE_COLUMNS)
+            out = _asof_merge(
+                out,
+                oidf,
+                OI_FEATURE_COLUMNS,
+                tolerance_ms=self._oi_tolerance_ms,
+                source_ts_col="meta_max_oi_ts",
+            )
         return out
+
+
+def timestamp_series_to_ms(series: pd.Series) -> pd.Series:
+    """Normalize epoch-ms numeric or datetime64 (any unit/tz) Series to epoch ms."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        ms = series.dt.as_unit("ms").astype("int64")
+        return ms.where(series.notna(), np.nan)
+    return pd.to_numeric(series, errors="coerce")
 
 
 def _asof_merge(
     features: pd.DataFrame,
     meta_df: pd.DataFrame,
     cols: tuple[str, ...],
+    *,
+    tolerance_ms: int | None = None,
+    source_ts_col: str | None = None,
 ) -> pd.DataFrame:
-    """As-of join: nearest meta row at or before each feature timestamp."""
+    """As-of join preserving original index/order with staleness tolerance and PIT watermark."""
     out = features.copy()
+    orig_index = out.index
+    left = out.copy()
+    left["_qf_orig_pos"] = np.arange(len(left), dtype="int64")
+    left["_qf_ts_key"] = timestamp_series_to_ms(left["timestamp"]).astype("int64")
+    left_sorted = left.sort_values("_qf_ts_key", kind="mergesort")
+
+    right = meta_df[["timestamp", *cols]].copy()
+    right["_qf_ts_key"] = timestamp_series_to_ms(right["timestamp"]).astype("int64")
+    right = right.sort_values("_qf_ts_key", kind="mergesort")
+    right_cols = ["_qf_ts_key", *cols]
+    if source_ts_col is not None:
+        right[source_ts_col] = right["_qf_ts_key"].astype("float64")
+        right_cols.append(source_ts_col)
+
     joined = pd.merge_asof(
-        out.sort_values("timestamp").reset_index(drop=True),
-        meta_df.sort_values("timestamp")[["timestamp", *cols]],
-        on="timestamp",
+        left_sorted,
+        right[right_cols],
+        on="_qf_ts_key",
         direction="backward",
         allow_exact_matches=True,
+        tolerance=tolerance_ms,
     )
-    return joined[list(out.columns) + [c for c in cols if c not in out.columns]]
+    joined = joined.sort_values("_qf_orig_pos", kind="mergesort")
+    joined.index = orig_index
+
+    extra_cols = [c for c in cols if c not in out.columns]
+    if source_ts_col is not None and source_ts_col not in out.columns:
+        extra_cols.append(source_ts_col)
+    return joined[list(out.columns) + extra_cols]

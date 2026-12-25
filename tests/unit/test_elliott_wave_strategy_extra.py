@@ -305,13 +305,16 @@ class TestLiuYudongWaveStrategyExtra:
             WaveCount(pattern=WavePattern.UNKNOWN),
             WaveCount(pattern=WavePattern.IMPULSE, waves=impulse_waves),
             WaveCount(pattern=WavePattern.CORRECTIVE, waves=corrective_waves),
+            WaveCount(pattern=WavePattern.UNKNOWN),
         ]
 
         empty_signal = pd.Series(0, index=pd.RangeIndex(130), dtype=int)
 
         with (
             patch.object(
-                strategy.zigzag, "compute", side_effect=[empty_signal, empty_signal, empty_signal]
+                strategy.zigzag,
+                "compute",
+                side_effect=[empty_signal, empty_signal, empty_signal, empty_signal],
             ),
             patch.object(strategy, "_extract_pivots", return_value=Mock()),
             patch.object(strategy.wave_identifier, "identify", side_effect=wave_counts),

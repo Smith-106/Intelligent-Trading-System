@@ -30,14 +30,19 @@ import pandas as pd
 
 from quantflow.common.config import DataConfig
 from quantflow.common.exceptions import DataError, GatewayConnectionError
-from quantflow.common.netretry import retry_call
-from quantflow.data.bybit_common import bybit_market_id, bybit_store_symbol
-from quantflow.data.market_meta_fetcher import (
+from quantflow.common.feature_protocol import normalize_open_interest_record
+from quantflow.common.netretry import (
     CALL_TIMEOUT,
     MIN_ENDPOINT_INTERVAL_S,
-    RateLimiter,
-    _to_float,
+    retry_call,
 )
+from quantflow.common.netretry import (
+    RetryableLimiter as RateLimiter,
+)
+from quantflow.common.netretry import (
+    to_float as _to_float,
+)
+from quantflow.data.bybit_common import bybit_market_id, bybit_store_symbol
 from quantflow.data.store import DataStore
 
 logger = logging.getLogger(__name__)
@@ -270,17 +275,21 @@ class BybitMetaFetcher:
             )
         bsym = bybit_market_id(symbol)
         effective_limit = min(limit, BYBIT_MARK_PAGE_MAX)
-        end = end_ms if end_ms is not None else int(time.time() * 1000)
-        cursor_start = since_ms if since_ms is not None else end - 7 * 86_400_000
+        # W1-PR2: Bybit V5 mark-price-kline returns records newest-first.
+        # Freeze start_ts and paginate backward via cursor_end so older pages
+        # are never skipped.
+        cursor_end = end_ms if end_ms is not None else int(time.time() * 1000)
+        start_ts = since_ms if since_ms is not None else cursor_end - 7 * 86_400_000
         all_rows: list[dict[str, Any]] = []
         pages = 0
-        while True:
+        while cursor_end >= start_ts:
             pages += 1
             if pages > 500:
-                # REV-008-B2: fail-loud, aligned with fetcher RV-012.
                 raise DataError(f"Bybit mark-price pagination exceeded 500 pages for {symbol}")
 
-            def _call(s: int = cursor_start) -> Any:
+            page_end = cursor_end
+
+            def _call(e: int = page_end) -> Any:
                 return exchange.request(
                     "/v5/market/mark-price-kline",
                     "public",
@@ -289,8 +298,8 @@ class BybitMetaFetcher:
                         "category": self._category,
                         "symbol": bsym,
                         "interval": interval,
-                        "startTime": s,
-                        "endTime": end,
+                        "startTime": start_ts,
+                        "endTime": e,
                         "limit": effective_limit,
                     },
                 )
@@ -300,18 +309,15 @@ class BybitMetaFetcher:
             records = result.get("list", []) if isinstance(result, dict) else []
             if not records:
                 break
-            # V5 kline list form: [startTime, open, high, low, close] (strings).
             for entry in records:
                 ts = int(entry[0])
                 all_rows.append(
                     {"timestamp": ts, "mark_price": _to_float(entry[1], default=math.nan)}
                 )
-                # RV-007-014: 0.0 is a legal mark/OI value — parse failures must
-                # surface as NaN, not masquerade as legitimate zeros.
-            last_ts = max(int(e[0]) for e in records)
-            if len(records) < effective_limit:
+            oldest_ts = min(int(e[0]) for e in records)
+            if len(records) < effective_limit or oldest_ts <= start_ts:
                 break
-            cursor_start = last_ts + 1
+            cursor_end = oldest_ts - 1
 
         if not all_rows:
             return pd.DataFrame(columns=["timestamp", "mark_price"])
@@ -348,37 +354,28 @@ class BybitMetaFetcher:
         """
         exchange = self._require_exchange()
         effective_limit = min(limit, BYBIT_OI_PAGE_MAX)
+        interval_token = BYBIT_OI_INTERVAL_MAP.get(timeframe) or _unsupported_oi_interval(timeframe)
+        # W1-PR2: freeze pagination window ONCE outside the loop so multi-page
+        # cursors do not drift as wall-clock advances.
+        frozen_end = end_ms if end_ms is not None else int(time.time() * 1000)
+        frozen_start = since_ms if since_ms is not None else frozen_end - 7 * 86_400_000
         all_rows: list[dict[str, Any]] = []
         cursor: str | None = None
         pages = 0
         while True:
             pages += 1
             if pages > 500:
-                # REV-008-B2: fail-loud, aligned with fetcher RV-012.
                 raise DataError(f"Bybit OI pagination exceeded 500 pages for {symbol}")
 
-            def _call(
-                c: str | None = cursor,
-                s: int | None = since_ms,
-                e: int | None = end_ms,
-            ) -> Any:
-                # Native V5 endpoint — ccxt's fetch_open_interest_history
-                # resolves BTC/USDT to spot and rejects it; pass category + the
-                # full time window explicitly.
+            def _call(c: str | None = cursor) -> Any:
                 params: dict[str, Any] = {
                     "category": self._category,
                     "symbol": bybit_market_id(symbol),
-                    # RV-007-007: V5 intervalTime enum is '5min'-style below 1h.
-                    "intervalTime": BYBIT_OI_INTERVAL_MAP.get(timeframe)
-                    or _unsupported_oi_interval(timeframe),
+                    "intervalTime": interval_token,
                     "limit": effective_limit,
+                    "startTime": frozen_start,
+                    "endTime": frozen_end,
                 }
-                # Bybit open-interest requires startTime AND endTime. Use a
-                # bounded window (7d for 1h granularity) ending at end_ms/now.
-                end = e if e is not None else int(time.time() * 1000)
-                start = s if s is not None else end - 7 * 86_400_000
-                params["startTime"] = start
-                params["endTime"] = end
                 if c:
                     params["cursor"] = c
                 return exchange.request("/v5/market/open-interest", "public", "GET", params)
@@ -391,15 +388,14 @@ class BybitMetaFetcher:
                 break
             for entry in records:
                 ts = int(entry["timestamp"])
-                oi = _to_float(entry.get("openInterest"))
-                all_rows.append(
-                    {
-                        "timestamp": ts,
-                        "open_interest": oi,
-                        "open_interest_ccy": oi,  # Bybit linear unit = base asset
-                        "open_interest_usd": float("nan"),  # not provided by Bybit
-                    }
+                oi = _to_float(entry.get("openInterest"), default=math.nan)
+                rec = normalize_open_interest_record(
+                    symbol=symbol,
+                    venue="bybit",
+                    timestamp_ms=ts,
+                    oi_base_ccy=oi,
                 )
+                all_rows.append(rec.to_store_row())
             next_cursor = page.get("nextPageCursor") if isinstance(page, dict) else None
             if not next_cursor or len(records) < effective_limit:
                 break
@@ -407,7 +403,16 @@ class BybitMetaFetcher:
 
         if not all_rows:
             return pd.DataFrame(
-                columns=["timestamp", "open_interest", "open_interest_ccy", "open_interest_usd"]
+                columns=[
+                    "timestamp",
+                    "open_interest",
+                    "open_interest_ccy",
+                    "open_interest_usd",
+                    "oi_contracts",
+                    "oi_base_ccy",
+                    "oi_usd",
+                    "oi_venue",
+                ]
             )
         df = pd.DataFrame(all_rows)
         df = (
@@ -452,9 +457,12 @@ class BybitMetaFetcher:
             direction="backward",
             tolerance=interval_ms,
         )
-        usd = merged["open_interest"] * merged["mark_price"]
+        usd = merged["open_interest_ccy"] * merged["mark_price"]
         oi_df = oi_df.copy()
-        oi_df["open_interest_usd"] = pd.to_numeric(usd, errors="coerce")
+        usd_series = pd.to_numeric(usd, errors="coerce")
+        oi_df["open_interest_usd"] = usd_series
+        oi_df["oi_usd"] = usd_series
+        oi_df["open_interest"] = usd_series.where(usd_series.notna(), oi_df["open_interest_ccy"])
         filled = int(oi_df["open_interest_usd"].notna().sum())
         if filled < len(oi_df):
             logger.warning(

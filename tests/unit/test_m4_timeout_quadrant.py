@@ -22,7 +22,7 @@ import pytest
 
 from quantflow.common.config import AppConfig
 from quantflow.strategy.base import StrategyBase, StrategyContext
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 
 
 # ---------------------------------------------------------------------------
@@ -75,7 +75,7 @@ def _make_session(monkeypatch: pytest.MonkeyPatch) -> tuple[TradingSession, dict
         lambda config: FakeFetcher(config),
     )
     monkeypatch.setattr(
-        "quantflow.strategy.engine.asyncio.sleep",
+        "quantflow.trading.session.asyncio.sleep",
         _async_noop,
     )
 
@@ -233,7 +233,7 @@ class TestM4TimeoutQuadrant:
 
         _wire_timeout(session, oid=oid, sym="BTC/USDT", cancel_result=False, sync_result=False)
 
-        with caplog.at_level(logging.CRITICAL, logger="quantflow.strategy.engine"):
+        with caplog.at_level(logging.CRITICAL, logger="quantflow.trading.session"):
             await session.run_data_loop(symbol="BTC/USDT", symbols=["BTC/USDT"])
 
         # Pending is HELD (Fail-Closed)
@@ -289,7 +289,7 @@ class TestM4TimeoutQuadrant:
             cancel_result=RuntimeError("exchange down"),
             sync_result=False,
         )
-        with caplog.at_level(logging.CRITICAL, logger="quantflow.strategy.engine"):
+        with caplog.at_level(logging.CRITICAL, logger="quantflow.trading.session"):
             await session.run_data_loop(symbol="BTC/USDT", symbols=["BTC/USDT"])
 
         assert session._portfolio.total_pending_exposure == 7000.0

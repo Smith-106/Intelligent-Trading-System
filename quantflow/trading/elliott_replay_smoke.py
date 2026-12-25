@@ -8,7 +8,7 @@ fills + streak + human GO).
 Usage::
 
     import asyncio
-    from quantflow.strategy.research.elliott_paper_replay_smoke import run_elliott_paper_replay_smoke
+    from quantflow.trading.elliott_replay_smoke import run_elliott_paper_replay_smoke
     report = asyncio.run(run_elliott_paper_replay_smoke(n_bars=200))
 """
 
@@ -20,7 +20,7 @@ from typing import Any
 import pandas as pd
 
 from quantflow.strategy.research.elliott_wave_backtest import generate_synthetic_wave_data
-from quantflow.strategy.research.paper_replay import RecordingSink, build_session, replay
+from quantflow.trading.replay import RecordingSink, build_session, replay
 
 
 @dataclass

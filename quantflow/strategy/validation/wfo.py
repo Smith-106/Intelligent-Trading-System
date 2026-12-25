@@ -93,6 +93,7 @@ class WalkForwardOptimization:
         exits: pd.Series,
         optimize_fn: Callable[[pd.Series], tuple[pd.Series, pd.Series, dict[str, Any]]]
         | None = None,
+        signal_fn: SignalFunction | None = None,
     ) -> WFOResult:
         """Run walk-forward validation.
 
@@ -102,6 +103,8 @@ class WalkForwardOptimization:
             exits: Boolean exit signals.
             optimize_fn: Optional callable(train_close) -> (entries, exits, params).
                          If None, uses the provided signals directly.
+            signal_fn: Optional callable(test_close, **best_params) -> (entries, exits)
+                       so optimized train parameters are applied out-of-sample.
 
         Returns:
             WFOResult with performance across all folds.
@@ -143,9 +146,12 @@ class WalkForwardOptimization:
             train_sharpe = self._compute_sharpe(train_close, train_entries, train_exits)
             train_return = self._compute_return(train_close, train_entries, train_exits)
 
-            # Evaluate on test set
-            test_entries = entries.iloc[test_start:test_end]
-            test_exits = exits.iloc[test_start:test_end]
+            # Evaluate on test set — apply best_params via signal_fn when supplied
+            if signal_fn is not None:
+                test_entries, test_exits = signal_fn(test_close, **best_params)
+            else:
+                test_entries = entries.iloc[test_start:test_end]
+                test_exits = exits.iloc[test_start:test_end]
             test_sharpe = self._compute_sharpe(test_close, test_entries, test_exits)
             test_return = self._compute_return(test_close, test_entries, test_exits)
 
@@ -204,10 +210,13 @@ class WalkForwardOptimization:
         mean_test = float(np.mean(test_sharpes))
         std_test = float(np.std(test_sharpes)) if len(test_sharpes) > 1 else 0.0
 
-        degradation = mean_test / mean_train if abs(mean_train) > 1e-10 else 0.0
+        if mean_train > 1e-10:
+            degradation = mean_test / mean_train
+            passed = degradation >= self.degradation_threshold
+        else:
+            degradation = 0.0
+            passed = False
         total_test_return = float(sum(test_returns))
-
-        passed = degradation >= self.degradation_threshold
 
         return WFOResult(
             folds=folds,
@@ -291,6 +300,10 @@ def walk_forward_optimization(
     n_trials: int = 50,
     method: str = "bayesian",
     objective: str = "sharpe",
+    *,
+    purge_bars: int = 0,
+    embargo_bars: int = 0,
+    fail_loud: bool = True,
 ) -> dict[str, Any]:
     """Backward-compatible function interface for Walk-Forward Optimization.
 
@@ -336,10 +349,16 @@ def walk_forward_optimization(
     uses_oos_signal_generation = signal_fn is not None
     optimized = signal_fn is not None and param_space is not None
 
+    eff_purge = max(0, int(purge_bars))
+    eff_embargo = max(0, int(embargo_bars))
+    failed_windows = 0
+
     for i in range(n_windows):
-        is_start = 0 if mode == "anchored" else i * window_size
-        is_end = (i + 1) * window_size - oos_size
-        oos_start = is_end
+        is_start = (
+            0 if mode == "anchored" else max(0, i * window_size + (eff_embargo if i > 0 else 0))
+        )
+        oos_start = (i + 1) * window_size - oos_size
+        is_end = max(is_start, oos_start - eff_purge)
         oos_end = (i + 1) * window_size
 
         is_idx = np.arange(max(is_start, 0), min(is_end, n_bars))
@@ -409,6 +428,7 @@ def walk_forward_optimization(
             oos_entries = entries.iloc[oos_idx]
             oos_exits = exits.iloc[oos_idx]
 
+        window_failed = False
         try:
             is_res = engine.run_backtest(
                 train_close,
@@ -417,9 +437,13 @@ def walk_forward_optimization(
                 initial_capital=initial_capital,
                 fee=fee,
             )
-            is_sharpe = is_res.sharpe_ratio
-        except Exception:
-            is_sharpe = 0.0
+            is_sharpe = float(is_res.sharpe_ratio)
+        except Exception as exc:
+            logger.error("WFO window %d IS backtest failed: %s", i, exc)
+            if fail_loud:
+                raise
+            is_sharpe = float("nan")
+            window_failed = True
 
         try:
             oos_res = engine.run_backtest(
@@ -429,15 +453,22 @@ def walk_forward_optimization(
                 initial_capital=initial_capital,
                 fee=fee,
             )
-            oos_sharpe = oos_res.sharpe_ratio
-            oos_return = oos_res.total_return
-            oos_max_dd = oos_res.max_drawdown
-            oos_trades = oos_res.num_trades
-        except Exception:
-            oos_sharpe = 0.0
-            oos_return = 0.0
-            oos_max_dd = 0.0
+            oos_sharpe = float(oos_res.sharpe_ratio)
+            oos_return = float(oos_res.total_return)
+            oos_max_dd = float(oos_res.max_drawdown)
+            oos_trades = int(oos_res.num_trades)
+        except Exception as exc:
+            logger.error("WFO window %d OOS backtest failed: %s", i, exc)
+            if fail_loud:
+                raise
+            oos_sharpe = float("nan")
+            oos_return = float("nan")
+            oos_max_dd = float("nan")
             oos_trades = 0
+            window_failed = True
+
+        if window_failed:
+            failed_windows += 1
 
         signal_quality = signal_quality_metrics(
             oos_close,
@@ -464,22 +495,33 @@ def walk_forward_optimization(
                 "optimized": optimized,
                 "oos_recomputed": uses_oos_signal_generation,
                 "signal_quality": signal_quality,
+                "failed": window_failed,
             }
         )
 
-    all_is_sharpes_arr = _sanitize_metric_array(all_is_sharpes)
-    all_oos_sharpes_arr = _sanitize_metric_array(all_oos_sharpes)
+    is_raw = np.asarray(all_is_sharpes, dtype=float)
+    oos_raw = np.asarray(all_oos_sharpes, dtype=float)
+    finite = np.isfinite(is_raw) & np.isfinite(oos_raw)
+    n_valid_windows = int(finite.sum())
 
-    is_mean = float(np.mean(all_is_sharpes_arr))
-    oos_mean = float(np.mean(all_oos_sharpes_arr))
-    oos_efficiency = oos_mean / max(is_mean, 1e-6)
+    is_mean = float(np.mean(is_raw[finite])) if n_valid_windows > 0 else 0.0
+    oos_mean = float(np.mean(oos_raw[finite])) if n_valid_windows > 0 else 0.0
 
     go_threshold = 0.5
-    decision = "GO" if oos_efficiency > go_threshold else "NO-GO"
+    if n_valid_windows > 0 and is_mean > 0.0:
+        oos_efficiency = oos_mean / is_mean
+        decision = "GO" if oos_efficiency > go_threshold else "NO-GO"
+    else:
+        oos_efficiency = 0.0
+        decision = "NO-GO"
 
     result = {
         "mode": mode,
         "n_windows": len(window_results),
+        "n_valid_windows": n_valid_windows,
+        "failed_windows": failed_windows,
+        "purge_bars": eff_purge,
+        "embargo_bars": eff_embargo,
         "oos_ratio": oos_ratio,
         "is_sharpe_mean": is_mean,
         "oos_sharpe_mean": oos_mean,

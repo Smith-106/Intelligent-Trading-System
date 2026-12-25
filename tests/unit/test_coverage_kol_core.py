@@ -108,10 +108,17 @@ class TestNormalizeSymbol:
 
 class TestExtractSymbol:
     def test_cn_symbol_lowercase_scan(self) -> None:
-        # "sol" key matched via text.lower() when input is uppercase
+        # standalone "SOL" matched via ASCII word-boundary pattern
         sym, conf = extract_symbol("SOL breakout")
         assert sym == "SOL/USDT"
         assert conf == 0.7
+        assert extract_symbol("开多sol") == ("SOL/USDT", 0.7)
+
+    def test_sol_boundary_does_not_false_match_english_words(self) -> None:
+        """W0-PR1: words containing 'sol' must not falsely resolve to SOL/USDT."""
+        assert extract_symbol("market will consolidate near support") == ("", 0.0)
+        assert extract_symbol("waiting for a clean solution") == ("", 0.0)
+        assert extract_symbol("BTC/USDT consolidating above 60k") == ("BTC/USDT", 0.9)
 
     def test_quote_pair_pattern(self) -> None:
         sym, conf = extract_symbol("long BTC/USDT")
@@ -368,9 +375,31 @@ class TestStore:
         assert len(store.load_signals(limit=0)) == 2
 
     def test_known_ids_and_dedupe_key(self, tmp_path: Path) -> None:
+        from filelock import FileLock
+
         store = self._seed(tmp_path)
         known = store.known_message_ids()
         assert store.dedupe_key("discord", "ch1", "m-kol_a-long") in known
+        assert isinstance(store._signals_lock, FileLock)
+        assert isinstance(store._consensus_lock, FileLock)
+
+    def test_append_signals_batch_uses_filelock(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        store = KolSignalStore(tmp_path)
+        spy_lock = MagicMock()
+        spy_lock.__enter__.return_value = None
+        spy_lock.__exit__.return_value = None
+        store._signals_lock = spy_lock
+        n = store.append_signals(
+            [
+                _sig("BTC/USDT", SignalSide.LONG, signal_id="b1"),
+                _sig("ETH/USDT", SignalSide.SHORT, signal_id="b2"),
+            ]
+        )
+        assert n == 2
+        assert len(store.load_signals()) == 2
+        assert spy_lock.__enter__.call_count == 2  # append_signals + load_signals
 
 
 # ---------------------------------------------------------------------------
@@ -433,18 +462,45 @@ class TestAggregator:
         assert rep.reason == "no_directional_consensus"
         assert rep.actionable is False
 
-    def test_unknown_only_report(self) -> None:
+    def test_unknown_and_low_confidence_signals_filtered_out(self) -> None:
+        """W0-PR1: aggregator uses OR so low-confidence LONG and UNKNOWN are both excluded."""
         now = 1_700_000_000_000
-        signals = [
+        unknown_high_conf = [
             _sig("BTC/USDT", SignalSide.UNKNOWN, confidence=0.9, source_id="k1", ts=now),
             _sig("BTC/USDT", SignalSide.UNKNOWN, confidence=0.9, source_id="k2", ts=now),
+        ]
+        assert (
+            aggregate_consensus(
+                unknown_high_conf, window_ms=3600_000, min_sources=2, min_score=0.0, now_ms=now
+            )
+            == []
+        )
+        low_conf_directional = [
+            _sig("BTC/USDT", SignalSide.LONG, confidence=0.1, source_id="k1", ts=now),
+            _sig("BTC/USDT", SignalSide.LONG, confidence=0.2, source_id="k2", ts=now),
+        ]
+        assert (
+            aggregate_consensus(
+                low_conf_directional,
+                window_ms=3600_000,
+                min_sources=2,
+                min_confidence=0.35,
+                now_ms=now,
+            )
+            == []
+        )
+
+    def test_zero_weight_signals_yield_unknown_no_directional_consensus(self) -> None:
+        now = 1_700_000_000_000
+        signals = [
+            _sig("BTC/USDT", SignalSide.LONG, confidence=0.9, weight=0.0, source_id="k1", ts=now),
+            _sig("BTC/USDT", SignalSide.LONG, confidence=0.9, weight=0.0, source_id="k2", ts=now),
         ]
         reports = aggregate_consensus(
             signals, window_ms=3600_000, min_sources=2, min_score=0.0, now_ms=now
         )
         assert reports[0].side == SignalSide.UNKNOWN
-        # score is exactly 0 and min_score is 0 -> skips weak_score, falls to
-        # no_directional_consensus because side is not LONG/SHORT
+        assert reports[0].score == 0.0
         assert reports[0].reason == "no_directional_consensus"
 
     def test_insufficient_sources_reason(self) -> None:

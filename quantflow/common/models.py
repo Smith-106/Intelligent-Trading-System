@@ -63,6 +63,24 @@ class Bar:
     volume: float
 
 
+@dataclass(frozen=True)
+class FactorAttribution:
+    """Single local factor contribution attached to an AI/ML signal."""
+
+    name: str
+    value: float
+    contribution: float
+    direction: str = "neutral"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "value": float(self.value),
+            "contribution": float(self.contribution),
+            "direction": self.direction,
+        }
+
+
 @dataclass
 class Signal:
     symbol: str
@@ -71,6 +89,11 @@ class Signal:
     price: float = 0.0
     strategy_id: str = ""
     timestamp: int = 0
+    correlation_id: str = ""
+    confidence_interval: tuple[float, float] | None = None
+    top_attributions: tuple[FactorAttribution, ...] = ()
+    model_version: str = ""
+    ai_lane: str | None = None
 
 
 def strategy_id_constituents(strategy_id: str) -> list[str]:
@@ -138,6 +161,8 @@ class OrderRequest:
     price: float | None = None
     strategy_id: str = ""
     params: dict[str, Any] = field(default_factory=dict)
+    client_order_id: str = ""
+    correlation_id: str = ""
 
 
 @dataclass
@@ -164,6 +189,10 @@ class Order:
     # {"reduceOnly": True} — CCXT's canonical camelCase param — for FLAT close
     # orders). Opaque to the engine.
     params: dict[str, Any] = field(default_factory=dict)
+    # Idempotency & cumulative-fee / tracing metadata (W0-PR1, backward-compat defaults).
+    client_order_id: str = ""
+    applied_fee: float = 0.0
+    correlation_id: str = ""
 
 
 @dataclass

@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, Mock
 
 import pandas as pd
 import pytest
 
 from quantflow.common.models import Order, Position
 from quantflow.data.feature_store import FeatureStore
-from quantflow.data.redis_cache import RedisCache
 from quantflow.execution.gateway_base import GatewayBase
 from quantflow.indicators.base import FactorBase, FactorRegistry, registry
 from quantflow.indicators.momentum import rsi, stochastic, stochastic_rsi, williams_r
@@ -180,19 +179,3 @@ class TestFeatureStoreSmallGaps:
         assert "computed_at" in result.columns
         assert result["symbol"].eq("BTC/USDT").all()
         assert result["computed_at"].eq(3).all()
-
-
-class TestRedisCacheSmallGaps:
-    def test_set_and_get_latest_bar_with_connection(self) -> None:
-        cache = RedisCache()
-        cache._client = MagicMock()
-        cache._client.get.return_value = '{"close": 123.4}'
-
-        cache.set_latest_bar("BTC/USDT", "1h", {"close": 123.4})
-        result = cache.get_latest_bar("BTC/USDT", "1h")
-
-        cache._client.setex.assert_called_once()
-        args = cache._client.setex.call_args.args
-        assert args[0] == "bar:BTC/USDT:1h"
-        assert args[1] == 300
-        assert result == {"close": 123.4}

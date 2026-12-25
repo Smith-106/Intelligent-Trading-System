@@ -38,6 +38,8 @@ import uuid
 from collections.abc import Callable
 from typing import Any, TypeVar
 
+from quantflow.common.redaction import redact_secrets
+
 logger = logging.getLogger(__name__)
 
 # Context variable for correlation ID propagation
@@ -50,6 +52,39 @@ TRACE_ID_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar("trace
 
 # Context variable for span ID
 SPAN_ID_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar("span_id", default=None)
+
+# Optional deterministic ID factory (W1-PR1 replay mode)
+ID_FACTORY_VAR: contextvars.ContextVar[Callable[[str], str] | None] = contextvars.ContextVar(
+    "id_factory", default=None
+)
+
+
+def set_id_factory(
+    factory: Callable[[str], str] | None,
+) -> contextvars.Token[Callable[[str], str] | None]:
+    """Bind an optional ID factory in the current context (returns reset token)."""
+    return ID_FACTORY_VAR.set(factory)
+
+
+def reset_id_factory(token: contextvars.Token[Callable[[str], str] | None]) -> None:
+    """Restore the previous ID factory from a token returned by ``set_id_factory``."""
+    ID_FACTORY_VAR.reset(token)
+
+
+def get_id_factory() -> Callable[[str], str] | None:
+    """Return the active ID factory, or None when using random UUIDs."""
+    return ID_FACTORY_VAR.get()
+
+
+def _next_trace_id(
+    namespace: str,
+    hex_length: int,
+    id_factory: Callable[[str], str] | None = None,
+) -> str:
+    factory = id_factory if id_factory is not None else ID_FACTORY_VAR.get()
+    if factory is not None:
+        return factory(namespace)
+    return uuid.uuid4().hex[:hex_length]
 
 
 def get_correlation_id() -> str | None:
@@ -70,7 +105,9 @@ def set_correlation_id(correlation_id: str) -> None:
     CORRELATION_ID_VAR.set(correlation_id)
 
 
-def get_or_create_correlation_id() -> str:
+def get_or_create_correlation_id(
+    id_factory: Callable[[str], str] | None = None,
+) -> str:
     """Get existing correlation ID or create new one.
 
     Returns:
@@ -78,7 +115,7 @@ def get_or_create_correlation_id() -> str:
     """
     corr_id = CORRELATION_ID_VAR.get()
     if corr_id is None:
-        corr_id = uuid.uuid4().hex[:12]
+        corr_id = _next_trace_id("corr", 12, id_factory=id_factory)
         CORRELATION_ID_VAR.set(corr_id)
     return corr_id
 
@@ -116,8 +153,8 @@ def traced(operation_name: str) -> Callable[[F], F]:
             corr_id = get_or_create_correlation_id()
 
             # Generate span ID for this operation
-            span_id = uuid.uuid4().hex[:16]
-            SPAN_ID_VAR.set(span_id)
+            span_id = _next_trace_id("span", 16)
+            span_token = SPAN_ID_VAR.set(span_id)
 
             # Log span start
             logger.debug(
@@ -148,19 +185,22 @@ def traced(operation_name: str) -> Callable[[F], F]:
                 return result
 
             except Exception as e:
+                safe_error = redact_secrets(str(e))
                 # Log span failure
                 logger.error(
                     "SPAN END: %s (error: %s)",
                     operation_name,
-                    str(e),
+                    safe_error,
                     extra={
                         "correlation_id": corr_id,
                         "span_id": span_id,
                         "operation": operation_name,
-                        "error": str(e),
+                        "error": safe_error,
                     },
                 )
                 raise
+            finally:
+                SPAN_ID_VAR.reset(span_token)
 
         return wrapper  # type: ignore[return-value]
 
@@ -231,21 +271,31 @@ class TracingContext:
             await process_item(item2)
     """
 
-    def __init__(self, operation_name: str, correlation_id: str | None = None):
+    def __init__(
+        self,
+        operation_name: str,
+        correlation_id: str | None = None,
+        id_factory: Callable[[str], str] | None = None,
+    ):
         """Initialize tracing context.
 
         Args:
             operation_name: Name of the operation
             correlation_id: Optional existing correlation ID (creates new if None)
+            id_factory: Optional deterministic ID factory for replay mode
         """
         self.operation_name = operation_name
-        self.correlation_id = correlation_id or uuid.uuid4().hex[:12]
-        self._token: contextvars.Token | None = None
+        self._id_factory = id_factory
+        self.correlation_id = correlation_id or _next_trace_id("corr", 12, id_factory=id_factory)
+        self._token: contextvars.Token[str | None] | None = None
+        self._factory_token: contextvars.Token[Callable[[str], str] | None] | None = None
 
     async def __aenter__(self) -> TracingContext:
         """Enter tracing context."""
-        # Set correlation ID
+        # Set correlation ID (and propagate deterministic factory if provided)
         self._token = CORRELATION_ID_VAR.set(self.correlation_id)
+        if self._id_factory is not None:
+            self._factory_token = ID_FACTORY_VAR.set(self._id_factory)
 
         logger.debug(
             "TRACE CONTEXT ENTER: %s",
@@ -257,15 +307,18 @@ class TracingContext:
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Exit tracing context."""
-        # Restore previous correlation ID
+        # Restore previous correlation ID and factory
+        if self._factory_token is not None:
+            ID_FACTORY_VAR.reset(self._factory_token)
         if self._token:
             CORRELATION_ID_VAR.reset(self._token)
 
         if exc_type:
+            safe_error = redact_secrets(str(exc_val))
             logger.error(
                 "TRACE CONTEXT EXIT: %s (error: %s)",
                 self.operation_name,
-                str(exc_val),
+                safe_error,
                 extra={"correlation_id": self.correlation_id},
             )
         else:
@@ -345,8 +398,11 @@ __all__ = [
     "clear_correlation_id",
     "create_otel_span",
     "get_correlation_id",
+    "get_id_factory",
     "get_or_create_correlation_id",
     "init_otel_tracer",
+    "reset_id_factory",
     "set_correlation_id",
+    "set_id_factory",
     "traced",
 ]

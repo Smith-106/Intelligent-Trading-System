@@ -32,6 +32,7 @@ class ElliottWaveStrategy(StrategyBase):
         self._stop_loss_pct: float = self.params.get("stop_loss_pct", 0.0)
         self._bars: list[Bar] = []
         self._in_position: bool = False
+        self._position_direction: Direction | None = None
         self._entry_price: float = 0.0
         self._bars_since_entry: int = 0
 
@@ -94,6 +95,7 @@ class ElliottWaveStrategy(StrategyBase):
             return
 
         last_idx = len(entries) - 1
+        entered_this_bar = False
         if entries.iloc[last_idx] and not self._in_position:
             # Determine direction from the slope leading into the entry
             # (the prior impulse). Always emitting LONG would take the wrong
@@ -103,16 +105,20 @@ class ElliottWaveStrategy(StrategyBase):
                 bar.symbol, direction, strength=0.7, price=bar.close, strategy_id=self.name
             )
             self._in_position = True
+            self._position_direction = direction
             self._entry_price = bar.close
             self._bars_since_entry = 0
+            entered_this_bar = True
         elif exits.iloc[last_idx] and self._in_position:
             ctx.emit_signal(
                 bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
             )
             self._in_position = False
+            self._position_direction = None
 
-        # on_bar exit mechanisms
-        self._check_position_exits(ctx, bar)
+        # on_bar exit mechanisms (never run on the entry bar itself)
+        if self._in_position and not entered_this_bar:
+            self._check_position_exits(ctx, bar)
 
     @staticmethod
     def _entry_direction(df: pd.DataFrame, idx: int) -> Direction:
@@ -135,19 +141,40 @@ class ElliottWaveStrategy(StrategyBase):
         pass
 
     def _check_position_exits(self, ctx: StrategyContext, bar: Bar) -> None:
-        """Check profit target and max holding exits in on_bar path."""
+        """Check stop-loss, direction-aware profit target, and max holding exits."""
         if not self._in_position:
             return
 
         self._bars_since_entry += 1
+        is_short = self._position_direction == Direction.SHORT
 
-        # Profit target exit (LONG only — elliott_wave entries are LONG)
-        target_price = self._entry_price * (1.0 + self._profit_take_pct)
-        if bar.close >= target_price:
+        # Stop-loss exit (direction-aware)
+        if self._stop_loss_pct > 0 and self._entry_price > 0:
+            stop_hit = (
+                bar.close >= self._entry_price * (1.0 + self._stop_loss_pct)
+                if is_short
+                else bar.close <= self._entry_price * (1.0 - self._stop_loss_pct)
+            )
+            if stop_hit:
+                ctx.emit_signal(
+                    bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
+                )
+                self._in_position = False
+                self._position_direction = None
+                return
+
+        # Profit target exit (direction-aware: SHORT targets lower price)
+        target_hit = (
+            bar.close <= self._entry_price * (1.0 - self._profit_take_pct)
+            if is_short
+            else bar.close >= self._entry_price * (1.0 + self._profit_take_pct)
+        )
+        if target_hit:
             ctx.emit_signal(
                 bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
             )
             self._in_position = False
+            self._position_direction = None
             return
 
         # Max holding bars exit
@@ -156,6 +183,7 @@ class ElliottWaveStrategy(StrategyBase):
                 bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
             )
             self._in_position = False
+            self._position_direction = None
 
     def _bars_to_df(self) -> pd.DataFrame:
         """Convert accumulated bars to a DataFrame."""

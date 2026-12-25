@@ -38,7 +38,9 @@ from quantflow.common.schema_exposure import SchemaExposure, _split_layout
 from quantflow.common.url_safety import UnsafeUrlError, validate_outbound_url
 from quantflow.common.validators import (
     POSITION_EPSILON,
+    is_finite_number,
     validate_columns,
+    validate_price,
     validate_quantity,
     validate_symbol,
 )
@@ -78,6 +80,7 @@ async def test_traced_success_creates_context_and_preserves_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tracing.clear_correlation_id()
+    tracing.SPAN_ID_VAR.set("outer-span")
     ids = iter(["created-corr", "created-span"])
     monkeypatch.setattr(tracing.uuid, "uuid4", lambda: SimpleNamespace(hex=next(ids)))
 
@@ -88,7 +91,9 @@ async def test_traced_success_creates_context_and_preserves_metadata(
     result = await operation(4)
     assert result == (4, "created-corr", "created-span")
     assert tracing.get_correlation_id() == "created-corr"
-    assert tracing.SPAN_ID_VAR.get() == "created-span"
+    # W0-PR1: SPAN_ID_VAR must be reset to prior value upon exit (no span leak).
+    assert tracing.SPAN_ID_VAR.get() == "outer-span"
+    tracing.SPAN_ID_VAR.set(None)
 
 
 @pytest.mark.asyncio
@@ -96,46 +101,66 @@ async def test_traced_error_logs_and_reraises(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     tracing.clear_correlation_id()
+    tracing.SPAN_ID_VAR.set("outer-span-err")
+    monkeypatch.setenv("OKX_API_KEY", "SECRET_TRACED_KEY_999")
     ids = iter(["corr-error", "span-error"])
     monkeypatch.setattr(tracing.uuid, "uuid4", lambda: SimpleNamespace(hex=next(ids)))
 
     @tracing.traced("unit.failure")
     async def operation() -> None:
-        raise RuntimeError("boom")
+        raise RuntimeError("boom SECRET_TRACED_KEY_999")
 
     with (
         caplog.at_level("ERROR", logger=tracing.logger.name),
         pytest.raises(RuntimeError, match="boom"),
     ):
         await operation()
-    assert "SPAN END: unit.failure (error: boom)" in caplog.text
+    assert "SPAN END: unit.failure (error: boom ***REDACTED***)" in caplog.text
+    assert "SECRET_TRACED_KEY_999" not in caplog.text
+    assert tracing.SPAN_ID_VAR.get() == "outer-span-err"
+    tracing.SPAN_ID_VAR.set(None)
 
 
 @pytest.mark.asyncio
-async def test_tracing_context_restores_previous_id_on_success_and_error() -> None:
+async def test_tracing_context_restores_previous_id_on_success_and_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OKX_SECRET", "SECRET_CTX_VAL_777")
     tracing.set_correlation_id("outer")
     async with tracing.TracingContext("inner", correlation_id="inner-id") as context:
         assert context.correlation_id == "inner-id"
         assert tracing.get_correlation_id() == "inner-id"
     assert tracing.get_correlation_id() == "outer"
 
-    with pytest.raises(ValueError, match="bad"):
+    with (
+        caplog.at_level("ERROR", logger=tracing.logger.name),
+        pytest.raises(ValueError, match="bad"),
+    ):
         async with tracing.TracingContext("failing", correlation_id="error-id"):
             assert tracing.get_correlation_id() == "error-id"
-            raise ValueError("bad")
+            raise ValueError("bad SECRET_CTX_VAL_777")
+    assert "SECRET_CTX_VAL_777" not in caplog.text
+    assert "***REDACTED***" in caplog.text
     assert tracing.get_correlation_id() == "outer"
     tracing.clear_correlation_id()
 
 
 def test_tracing_context_generates_id_and_otel_stub(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tracing.uuid, "uuid4", lambda: SimpleNamespace(hex="generated-id"))
-    context = tracing.TracingContext("generated")
-    assert context.correlation_id == "generated-id"
-    assert tracing.OTEL_AVAILABLE is False
-    tracing.init_otel_tracer("test-service")
-    context._token = None
-    tracing.clear_correlation_id()
-    assert tracing.create_otel_span("operation") is None
+    monkeypatch.setitem(sys.modules, "opentelemetry", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "opentelemetry.trace", None)  # type: ignore[arg-type]
+    reloaded = importlib.reload(tracing)
+    try:
+        monkeypatch.setattr(reloaded.uuid, "uuid4", lambda: SimpleNamespace(hex="generated-id"))
+        context = reloaded.TracingContext("generated")
+        assert context.correlation_id == "generated-id"
+        assert reloaded.OTEL_AVAILABLE is False
+        reloaded.init_otel_tracer("test-service")
+        context._token = None
+        reloaded.clear_correlation_id()
+        assert reloaded.create_otel_span("operation") is None
+    finally:
+        monkeypatch.undo()
+        importlib.reload(tracing)
 
 
 @pytest.mark.asyncio
@@ -318,10 +343,35 @@ def test_validators_cover_safe_and_rejected_inputs() -> None:
     with pytest.raises(ValueError, match="Invalid column"):
         validate_columns(["ok", "bad-name"])
     assert validate_quantity(1.5) == 1.5
+    assert validate_quantity(2) == 2.0
     assert POSITION_EPSILON == 1e-10
-    for quantity in (0.0, -1.0, float("nan"), float("inf"), float("-inf")):
+    for quantity in (0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, False, "1.5"):
         with pytest.raises(ValueError, match="Invalid quantity"):
-            validate_quantity(quantity)
+            validate_quantity(quantity)  # type: ignore[arg-type]
+
+    assert is_finite_number(0) is True
+    assert is_finite_number(3.14) is True
+    assert is_finite_number(np.float64(2.5)) is True
+    for bad in (
+        True,
+        False,
+        None,
+        "3.14",
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        complex(1, 2),
+    ):
+        assert is_finite_number(bad) is False
+
+    assert validate_price(100.5) == 100.5
+    assert validate_price(0.0, allow_zero=True) == 0.0
+    assert validate_price(42.0, allow_zero=True) == 42.0
+    for bad_price in (0.0, -1.0, float("nan"), float("inf"), True, False, "100"):
+        with pytest.raises(ValueError, match="Invalid price"):
+            validate_price(bad_price)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid price"):
+        validate_price(-0.01, allow_zero=True)
 
 
 # ---------------------------------------------------------------------------

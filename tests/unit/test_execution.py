@@ -7,7 +7,7 @@ import pytest
 
 from quantflow.common.models import Order, OrderRequest, OrderResult, OrderSide, OrderStatus
 from quantflow.execution.gateway_base import GatewayBase
-from quantflow.execution.kill_switch import KillSwitch
+from quantflow.execution.kill_switch import KillSwitch, KillSwitchState
 from quantflow.execution.order_manager import OrderManager
 from quantflow.execution.paper_gateway import PaperGateway
 from quantflow.execution.position_manager import PositionManager
@@ -420,6 +420,101 @@ class TestKillSwitch:
         result = await ks.activate("flat")
 
         assert result["closed_positions"] == []
+
+    @pytest.mark.asyncio
+    async def test_activate_retry_from_active_failed_and_reentrancy(self):
+        """W0-PR2: ACTIVE_FAILED stays active (blocks orders) yet allows retry
+        once the exchange recovers; ACTIVE_COMPLETE/ACTIVATING reject re-entry."""
+
+        class RecoveringGateway:
+            def __init__(self) -> None:
+                self.should_fail = True
+                self.sent_orders: list[Order] = []
+
+            async def cancel_all_orders(self):
+                return []
+
+            async def query_positions(self):
+                if self.should_fail:
+                    raise RuntimeError("exchange temporarily unreachable")
+                return [type("Pos", (), {"symbol": "BTC/USDT", "quantity": -1.5})()]
+
+            async def send_order(self, order: Order):
+                self.sent_orders.append(order)
+                return "close-short-1"
+
+        gw = RecoveringGateway()
+        ks = KillSwitch(cast(GatewayBase, gw))
+        assert ks.state == KillSwitchState.IDLE
+
+        first = await ks.activate("network_outage")
+        assert first["status"] == "failed"
+        assert ks.is_active is True
+        assert ks.state == KillSwitchState.ACTIVE_FAILED
+
+        # Retry with empty reason preserves original reason and completes flatten.
+        gw.should_fail = False
+        second = await ks.activate("")
+        assert second["status"] == "activated"
+        assert ks.state == KillSwitchState.ACTIVE_COMPLETE
+        assert ks.reason == "network_outage"
+        assert len(gw.sent_orders) == 1
+        assert gw.sent_orders[0].side == OrderSide.BUY
+        assert gw.sent_orders[0].quantity == pytest.approx(1.5)
+        assert gw.sent_orders[0].params == {"reduceOnly": True}
+
+        # Once ACTIVE_COMPLETE, further activate() is a safe no-op.
+        third = await ks.activate("duplicate")
+        assert third["status"] == "already_active"
+        assert third["state"] == KillSwitchState.ACTIVE_COMPLETE.value
+
+        # ACTIVATING state also blocks concurrent re-entry.
+        ks._state = KillSwitchState.ACTIVATING
+        reenter = await ks.activate("concurrent")
+        assert reenter["status"] == "already_active"
+        assert reenter["state"] == KillSwitchState.ACTIVATING.value
+
+        # deactivate() clears pause_reasons and resets to IDLE.
+        ks.deactivate()
+        assert ks.is_active is False
+        assert ks.state == KillSwitchState.IDLE
+        assert ks.pause_reasons.is_paused is False
+        assert ks.pause_reasons.reasons == frozenset()
+
+    @pytest.mark.asyncio
+    async def test_activate_retry_from_active_partial_including_nan_position(self):
+        """W0-PR2: NaN position quantity or close failure moves to ACTIVE_PARTIAL
+        so a subsequent activate() retry can finish flattening."""
+
+        class PartialThenCleanGateway:
+            def __init__(self) -> None:
+                self.first_pass = True
+
+            async def cancel_all_orders(self):
+                return []
+
+            async def query_positions(self):
+                if self.first_pass:
+                    return [type("Pos", (), {"symbol": "ETH/USDT", "quantity": float("nan")})()]
+                return [type("Pos", (), {"symbol": "ETH/USDT", "quantity": 2.0})()]
+
+            async def send_order(self, order: Order):
+                return "close-eth-1"
+
+        gw = PartialThenCleanGateway()
+        ks = KillSwitch(cast(GatewayBase, gw))
+
+        res1 = await ks.activate("partial_close")
+        assert res1["status"] == "partial"
+        assert ks.state == KillSwitchState.ACTIVE_PARTIAL
+        assert ks.is_active is True
+        assert any("close_ETH/USDT" in e for e in res1["errors"])
+
+        gw.first_pass = False
+        res2 = await ks.activate("retry_close")
+        assert res2["status"] == "activated"
+        assert ks.state == KillSwitchState.ACTIVE_COMPLETE
+        assert len(res2["closed_positions"]) == 1
 
 
 class TestOrderManagerBoundedRetention:

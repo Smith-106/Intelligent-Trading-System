@@ -30,8 +30,8 @@ MODULES = [
     ROOT / "quantflow" / "strategy" / "research" / "path_b_oos.py",
     ROOT / "quantflow" / "strategy" / "research" / "dual_path_report.py",
     ROOT / "quantflow" / "strategy" / "research" / "multi_symbol_dual_path.py",
-    ROOT / "scripts" / "run_dual_path_research_os.py",
-    ROOT / "scripts" / "run_path_b_oos.py",
+    ROOT / "scripts" / "research" / "run_dual_path_research_os.py",
+    ROOT / "scripts" / "research" / "run_path_b_oos.py",
 ]
 
 

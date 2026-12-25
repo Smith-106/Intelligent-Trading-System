@@ -219,7 +219,7 @@ class TestResearchTail:
         fake_store.close = MagicMock()
         with patch("quantflow.data.store.DataStore", return_value=fake_store):
             result = runner.invoke(app, ["research", "--strategy", "nope"])
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "Unknown strategy" in result.output
 
 
@@ -262,8 +262,9 @@ class TestOptimizeTail:
         fake_store.close = MagicMock()
         with patch("quantflow.data.store.DataStore", return_value=fake_store):
             result = runner.invoke(app, ["optimize", "--strategy", "nope"])
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "Unknown strategy" in result.output
+        fake_store.close.assert_called_once()
 
     def test_optimize_exception(self) -> None:
         fake_store = MagicMock()
@@ -291,7 +292,7 @@ class TestValidateTail:
 
     def test_validate_unknown_strategy(self) -> None:
         result = runner.invoke(app, ["validate", "--strategy", "nope"])
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "Unknown strategy" in result.output
 
     def test_validate_causal_preflight(self) -> None:
@@ -495,7 +496,7 @@ class TestRunTail:
         fake_session.run_data_loop = AsyncMock()
         fake_session.stop = AsyncMock()
         with (
-            patch("quantflow.strategy.engine.TradingSession", return_value=fake_session),
+            patch("quantflow.trading.session.TradingSession", return_value=fake_session),
             patch("quantflow.monitoring.sink.create_default_sink", return_value=MagicMock()),
         ):
             result = runner.invoke(app, ["run", "--mode", "paper", "--strategy", "trend_following"])
@@ -504,7 +505,7 @@ class TestRunTail:
 
     def test_run_unknown_strategy(self) -> None:
         result = runner.invoke(app, ["run", "--strategy", "nope"])
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "Unknown strategy" in result.output
 
     def test_run_exception(self) -> None:
@@ -512,12 +513,13 @@ class TestRunTail:
         fake_session.start = AsyncMock(side_effect=RuntimeError("boom"))
         fake_session.stop = AsyncMock()
         with (
-            patch("quantflow.strategy.engine.TradingSession", return_value=fake_session),
+            patch("quantflow.trading.session.TradingSession", return_value=fake_session),
             patch("quantflow.monitoring.sink.create_default_sink", return_value=MagicMock()),
         ):
             result = runner.invoke(app, ["run", "--mode", "paper", "--strategy", "trend_following"])
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "运行失败" in result.output
+        fake_session.stop.assert_awaited_once()
 
 
 # --------------------------------------------------------------------- station
@@ -557,7 +559,7 @@ class TestAiTail:
 
     def test_ai_unknown_action(self) -> None:
         result = runner.invoke(app, ["ai", "bogus"])
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "Unknown AI action" in result.output
 
 

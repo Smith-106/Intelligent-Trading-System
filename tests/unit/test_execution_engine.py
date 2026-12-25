@@ -302,6 +302,90 @@ class TestWsOrderStream:
         pos = engine.position_manager.get_position("BTC/USDT")
         assert pos is not None
         assert pos.quantity == pytest.approx(0.1, abs=POSITION_EPSILON)
+        assert engine.order_manager.pending_count == 0
+        await engine.stop()
+
+    @pytest.mark.asyncio
+    async def test_ws_cumulative_fee_deduplicated_and_rest_fee_mirrored(self):
+        """W0-PR2: cumulative WS fees (1.5 -> 3.0 -> 5.0) debit cash by delta
+        only (total 5.0, not 9.5) and clear _pending on closed."""
+        from quantflow.signal.portfolio import PortfolioManager
+
+        portfolio = PortfolioManager(initial_capital=100_000.0)
+        gw = _RestingLimitGateway()
+        engine = ExecutionEngine(gateway=gw, portfolio=portfolio)
+        await engine.start(gateway_config={"ws_order_stream": True})
+
+        oid = (await engine.submit(self._limit_order(0.1))).order_id
+        cb = gw.subscribed[0][1]
+
+        for filled, status, cum_fee in (
+            (0.03, "open", 1.5),
+            (0.06, "open", 3.0),
+            (0.10, "closed", 5.0),
+        ):
+            await cb(
+                [
+                    {
+                        "id": oid,
+                        "status": status,
+                        "filled": filled,
+                        "average": 50_000.0,
+                        "fee": {"cost": cum_fee},
+                    }
+                ]
+            )
+
+        # Notional = 0.1 * 50_000 = 5_000; total cumulative fee = 5.0 (NOT 9.5).
+        assert portfolio.cash == pytest.approx(100_000.0 - 5_000.0 - 5.0)
+        tracked = engine.order_manager.get_order(oid)
+        assert tracked is not None
+        assert tracked.status == OrderStatus.FILLED
+        assert tracked.applied_fee == pytest.approx(5.0)
+        assert engine.order_manager.pending_count == 0
+        await engine.stop()
+
+    @pytest.mark.asyncio
+    async def test_rest_partial_fee_mirrored_to_tracked_for_ws_dedup(self):
+        """W0-PR2: REST partial fill fee is mirrored onto tracked.applied_fee so
+        subsequent WS cumulative fee updates only charge the incremental delta."""
+        from quantflow.signal.portfolio import PortfolioManager
+
+        class _RestPartialFeeGateway(_RestingLimitGateway):
+            async def send_order(self, order: Order) -> str:
+                oid = await super().send_order(order)
+                order.fee = 1.5
+                return oid
+
+        portfolio = PortfolioManager(initial_capital=100_000.0)
+        gw = _RestPartialFeeGateway(rest_fill=0.03)
+        engine = ExecutionEngine(gateway=gw, portfolio=portfolio)
+        await engine.start(gateway_config={"ws_order_stream": True})
+
+        oid = (await engine.submit(self._limit_order(0.1))).order_id
+        cb = gw.subscribed[0][1]
+        # Duplicate WS push of REST partial fill + final fill with cumulative fee 5.0.
+        await cb(
+            [
+                {
+                    "id": oid,
+                    "status": "open",
+                    "filled": 0.03,
+                    "average": 50_000.0,
+                    "fee": {"cost": 1.5},
+                },
+                {
+                    "id": oid,
+                    "status": "closed",
+                    "filled": 0.10,
+                    "average": 50_000.0,
+                    "fee": {"cost": 5.0},
+                },
+            ]
+        )
+
+        assert portfolio.cash == pytest.approx(100_000.0 - 5_000.0 - 5.0)
+        assert engine.order_manager.pending_count == 0
         await engine.stop()
 
     @pytest.mark.asyncio

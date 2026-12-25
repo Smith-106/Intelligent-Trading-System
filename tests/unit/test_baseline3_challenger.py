@@ -11,7 +11,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 def _load():
-    path = REPO / "scripts" / "run_baseline3_challenger.py"
+    path = REPO / "scripts" / "research" / "run_baseline3_challenger.py"
     spec = importlib.util.spec_from_file_location("run_baseline3_challenger", path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -20,7 +20,7 @@ def _load():
 
 
 def test_funding_rate_registered_in_paper_replay():
-    from quantflow.strategy.research.paper_replay import STRATEGIES
+    from quantflow.trading.replay import STRATEGIES
 
     assert "funding_rate" in STRATEGIES
 

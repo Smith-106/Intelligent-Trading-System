@@ -51,13 +51,11 @@ class _RecordingStore:
         return cls.instances[-1]
 
 
-
 def _invoke_bogus():
     with patch("quantflow.data.store.DataStore", _RecordingStore):
         return runner.invoke(
             app,
-            ["validate", "--method", "unknown-bogus",
-             "--strategy", "trend_following"],
+            ["validate", "--method", "unknown-bogus", "--strategy", "trend_following"],
         )
 
 
@@ -70,9 +68,8 @@ def test_validate_unknown_method_falls_through_and_closes() -> None:
 
 
 def test_validate_unknown_strategy_early_exit() -> None:
-    result = runner.invoke(app, ["validate", "--method", "gate",
-                                 "--strategy", "no_such_strategy"])
-    assert result.exit_code == 0
+    result = runner.invoke(app, ["validate", "--method", "gate", "--strategy", "no_such_strategy"])
+    assert result.exit_code == 1
     assert "Unknown strategy" in result.output
 
 

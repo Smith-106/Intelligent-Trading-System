@@ -55,6 +55,7 @@ async def fetch_ohlcv_paginated(
     *,
     page_max: int,
     log_prefix: str = "Fetched",
+    params: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
     """Shared CCXT OHLCV pagination loop (IMP-REV014-A).
 
@@ -75,15 +76,23 @@ async def fetch_ohlcv_paginated(
             # RV-012: a silent stop here truncated history while callers
             # treated the result as complete — raise instead.
             raise DataError(f"Pagination exceeded {MAX_PAGINATION_PAGES} pages for {symbol}")
-        bars = await asyncio.wait_for(
+        fetch_coro = (
             exchange.fetch_ohlcv(
                 symbol,
                 timeframe,
                 since=since,
                 limit=effective_limit,
-            ),
-            timeout=CALL_TIMEOUT,
+                params=params,
+            )
+            if params is not None
+            else exchange.fetch_ohlcv(
+                symbol,
+                timeframe,
+                since=since,
+                limit=effective_limit,
+            )
         )
+        bars = await asyncio.wait_for(fetch_coro, timeout=CALL_TIMEOUT)
         if not bars:
             break
         # Reject non-finite OHLCV at the parse boundary (odyssey-improve GP3).

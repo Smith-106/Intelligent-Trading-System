@@ -26,6 +26,11 @@ from dataclasses import dataclass, field
 from aiohttp import web
 from aiohttp.typedefs import Middleware
 
+# Emergency kill-switch MUST never be rate-limited (W3-PR4): under a runaway
+# polling loop or alert storm the operator must still be able to halt live
+# trading on the first attempt without receiving HTTP 429.
+_UNTHROTTLED_EMERGENCY_PATHS: frozenset[str] = frozenset({"/api/session/kill-switch"})
+
 # Endpoints that do real work (backtest / validation / OKX fetch / live-trading
 # control) and therefore must be rate-limited. Cheap GETs (overview, snapshot,
 # history) are exempt — they read in-memory state and do not starve the loop.
@@ -39,7 +44,8 @@ _LIMITED_PATHS: frozenset[str] = frozenset(
         "/api/validate",
         "/api/session/start",
         "/api/session/stop",
-        "/api/session/kill-switch",
+        "/api/session/what-if",
+        "/api/session/override",
         "/api/workbench/state",  # POST only; GETs are filtered by method below
     }
 )
@@ -154,10 +160,12 @@ def rate_limit_middleware(
         request: web.Request,
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
-        # SEC-RV19-008: normalize the trailing slash and match exactly —
-        # frozenset membership has no prefix bypass, but "/download/" used to
-        # slip past both route-adjacent normalization and this check.
-        if request.path.rstrip("/") in _LIMITED_PATHS and request.method != "GET":
+        # SEC-RV19-008 + W3-PR4: normalize trailing slash; emergency kill-switch
+        # bypasses rate limiting completely so live risk shutdown is never 429'd.
+        normalized_path = request.path.rstrip("/")
+        if normalized_path in _UNTHROTTLED_EMERGENCY_PATHS:
+            return await handler(request)
+        if normalized_path in _LIMITED_PATHS and request.method != "GET":
             key = _client_key(request)
             # SEC-RV19-004: with token auth configured, fold a digest of the
             # credential into the bucket key — per-credential limits instead

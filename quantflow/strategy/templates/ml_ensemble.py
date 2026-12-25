@@ -1,4 +1,4 @@
-"""ML ensemble strategy — non-linear factor combination with meta-labeling."""
+"""ML ensemble strategy — signed artifacts, DriftMonitor fallback, and calibrated trust (W3-PR1)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,23 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from quantflow.common.models import Bar, Direction
+from quantflow.common.drift_protocol import (
+    DriftReport,
+    FallbackAction,
+    ModelArtifactManifest,
+)
+from quantflow.common.models import Bar, Direction, FactorAttribution
+from quantflow.common.monitoring_sink import MonitoringSink
+from quantflow.indicators.canonical_pipeline import DefaultCanonicalFeaturePipeline
 from quantflow.strategy.base import StrategyBase, StrategyContext
+from quantflow.strategy.drift_monitor import DefaultDriftMonitor
+from quantflow.strategy.model_artifact import (
+    ModelArtifactError,
+    ModelArtifactLoader,
+    compute_local_attributions,
+    manifest_path_for_weights,
+    save_signed_artifact,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,27 +41,29 @@ def _positive_class_probability(model: Any, features: pd.DataFrame) -> np.ndarra
     return probas[:, -1]
 
 
-def _time_series_splits(n_samples: int, max_splits: int = 5) -> list[tuple[slice, slice]]:
+def _time_series_splits(
+    n_samples: int,
+    max_splits: int = 5,
+    purge_bars: int = 0,
+) -> list[tuple[slice, slice]]:
     if n_samples < 3:
         return []
     n_splits = min(max_splits, max(1, n_samples - 2))
     test_size = max(1, n_samples // (n_splits + 1))
     first_test_start = max(2, n_samples - n_splits * test_size)
-    splits = []
+    splits: list[tuple[slice, slice]] = []
     for test_start in range(first_test_start, n_samples, test_size):
+        train_end = max(1, test_start - max(0, purge_bars))
         test_end = min(test_start + test_size, n_samples)
-        if test_end > test_start:  # pragma: no cover - guard only
-            # Unreachable: test_start < n_samples and test_size >= 1 guarantee
-            # test_end = min(test_start + test_size, n) > test_start.
-            splits.append((slice(0, test_start), slice(test_start, test_end)))
+        splits.append((slice(0, train_end), slice(test_start, test_end)))
     return splits
 
 
-def _safe_sharpe(returns: pd.Series) -> float:
+def _safe_sharpe(returns: pd.Series, bars_per_year: float = 252.0) -> float:
     r = returns.replace([np.inf, -np.inf], np.nan).dropna()
     if len(r) < 2 or r.std() == 0:
         return 0.0
-    return float(r.mean() / r.std() * np.sqrt(252))
+    return float(r.mean() / r.std() * np.sqrt(max(1.0, float(bars_per_year))))
 
 
 def _classification_metrics(
@@ -72,38 +89,78 @@ def _classification_metrics(
 
 
 class MLEnsembleStrategy(StrategyBase):
-    """ML ensemble alpha strategy.
+    """ML ensemble alpha strategy with signed artifacts, DriftMonitor, and calibrated signals."""
 
-    Uses 21 existing factors as features for an sklearn ensemble model.
-    Meta-labeling filters: the primary model predicts direction,
-    meta-labeling decides whether to act on it.
-
-    Train: run train_model() with labeled data
-    Predict: generate_signals() uses the trained model
-
-    Entry: model predict_proba > entry_threshold AND meta_label == 1
-    Exit: model predict_proba < exit_threshold OR meta_label == 0
-    """
-
-    def __init__(self, params: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        params: dict[str, Any] | None = None,
+        *,
+        drift_monitor: DefaultDriftMonitor | None = None,
+        monitoring_sink: MonitoringSink | None = None,
+    ) -> None:
         super().__init__(name="ml_ensemble", params=params)
         p = self._params
         self._entry_threshold = p.get("entry_threshold", 0.6)
         self._exit_threshold = p.get("exit_threshold", 0.4)
         self._lookback = p.get("lookback", 252)
-        self._retrain_interval = p.get("retrain_interval", 10080)  # bars
+        self._retrain_interval = p.get("retrain_interval", 10080)  # max_age_hours hint only
         self._model_path = p.get("model_path", "models/ml_ensemble.joblib")
+        self._bars_per_year = float(p.get("bars_per_year", 252.0))
+        self._max_age_hours = float(p.get("max_age_hours", 720.0))
 
         self._model: Any = None
         self._meta_model: Any = None
+        self._manifest: ModelArtifactManifest | None = None
+        self._meta_manifest: ModelArtifactManifest | None = None
+        self._model_error: str | None = None
         self._feature_cols: list[str] = []
         self._bars: list[Bar] = []
         self._max_bars = self._lookback + 50
         self._bar_count = 0
 
+        self._drift_monitor = drift_monitor or DefaultDriftMonitor(sink=monitoring_sink)
+        self._sink = monitoring_sink
+        self._fallback_action: FallbackAction = FallbackAction.ACTIVE
+        self._last_drift_report: DriftReport | None = None
+
+    @property
+    def fallback_action(self) -> FallbackAction:
+        return self._fallback_action
+
+    @property
+    def last_drift_report(self) -> DriftReport | None:
+        return self._last_drift_report
+
     def on_init(self, ctx: StrategyContext) -> None:
         ctx.params = self._params
         self._load_model()
+
+    def evaluate_drift(
+        self,
+        df: pd.DataFrame,
+        *,
+        realized_outcomes: np.ndarray | None = None,
+        now_ms: int = 0,
+    ) -> DriftReport | None:
+        """Evaluate covariate/label/concept drift and set FallbackAction (never auto-retrain)."""
+        if self._manifest is None or self._model is None:
+            return None
+        features = self._extract_features(df)
+        if features.empty:
+            return None
+        probas = _positive_class_probability(self._model, features)
+        recent_features = {col: features[col].to_numpy(dtype=float) for col in features.columns}
+        report = self._drift_monitor.evaluate(
+            manifest=self._manifest,
+            recent_features=recent_features,
+            recent_probas=probas,
+            realized_outcomes=realized_outcomes,
+            now_ms=now_ms,
+            sink=self._sink,
+        )
+        self._last_drift_report = report
+        self._fallback_action = report.recommended_action
+        return report
 
     def on_bar(self, ctx: StrategyContext, bar: Bar) -> None:
         self._bars.append(bar)
@@ -111,7 +168,9 @@ class MLEnsembleStrategy(StrategyBase):
         if len(self._bars) > self._max_bars:
             self._bars = self._bars[-self._max_bars :]
 
-        if self._model is None or len(self._bars) < self._lookback:
+        if (
+            self._model is None and self._fallback_action != FallbackAction.DETERMINISTIC_FALLBACK
+        ) or len(self._bars) < self._lookback:
             return
 
         df = self._bars_to_df()
@@ -123,25 +182,90 @@ class MLEnsembleStrategy(StrategyBase):
             return
 
         last_idx = len(entries) - 1
+        is_entry = bool(entries.iloc[last_idx])
+        is_exit = bool(exits.iloc[last_idx])
+        if not is_entry and not is_exit:
+            return
+
+        proba_val, conf_interval, attributions = self._signal_trust_snapshot(df)
+        lane = (
+            "deterministic_fallback"
+            if self._fallback_action == FallbackAction.DETERMINISTIC_FALLBACK
+            else "ml_verified"
+        )
+        model_version = self._manifest.model_id if self._manifest is not None else self.name
         symbol = bar.symbol
 
-        if entries.iloc[last_idx]:
+        if is_entry:
+            base_strength = max(0.05, min(1.0, proba_val))
+            if self._fallback_action == FallbackAction.THROTTLE_50:
+                base_strength = max(0.05, base_strength * 0.5)
             ctx.emit_signal(
-                symbol, Direction.LONG, strength=0.8, price=bar.close, strategy_id=self.name
+                symbol,
+                Direction.LONG,
+                strength=base_strength,
+                price=bar.close,
+                strategy_id=self.name,
+                confidence_interval=conf_interval,
+                top_attributions=attributions,
+                model_version=model_version,
+                ai_lane=lane,
             )
-        elif exits.iloc[last_idx]:
+        else:
+            exit_strength = max(0.05, min(1.0, 1.0 - proba_val))
             ctx.emit_signal(
-                symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
+                symbol,
+                Direction.FLAT,
+                strength=exit_strength,
+                price=bar.close,
+                strategy_id=self.name,
+                confidence_interval=conf_interval,
+                top_attributions=attributions,
+                model_version=model_version,
+                ai_lane=lane,
             )
 
+    def _signal_trust_snapshot(
+        self, df: pd.DataFrame
+    ) -> tuple[float, tuple[float, float], tuple[FactorAttribution, ...]]:
+        """Return calibrated probability, confidence interval, and top-3 local attributions."""
+        half_width = self._manifest.calibration_half_width if self._manifest is not None else 0.10
+        if self._fallback_action == FallbackAction.DETERMINISTIC_FALLBACK or self._model is None:
+            return 0.5, (max(0.0, 0.5 - half_width), min(1.0, 0.5 + half_width)), ()
+        features = self._extract_features(df)
+        if features.empty or not callable(getattr(self._model, "predict_proba", None)):
+            return 0.5, (max(0.0, 0.5 - half_width), min(1.0, 0.5 + half_width)), ()
+        proba = float(_positive_class_probability(self._model, features.iloc[[-1]])[0])
+        lo = max(0.0, proba - half_width)
+        hi = min(1.0, proba + half_width)
+        attributions = compute_local_attributions(
+            self._model,
+            features.iloc[-1],
+            list(features.columns),
+            top_k=3,
+        )
+        return proba, (lo, hi), attributions
+
     def generate_signals(self, df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
-        if len(df) < self._lookback or self._model is None:
-            empty = pd.Series(False, index=df.index)
+        empty = pd.Series(False, index=df.index)
+        if len(df) < self._lookback:
+            return empty, empty
+
+        if self._fallback_action == FallbackAction.DETERMINISTIC_FALLBACK:
+            close = df["close"]
+            fast_ma = close.rolling(10).mean()
+            slow_ma = close.rolling(30).mean()
+            base_long = fast_ma > slow_ma
+            base_short = fast_ma < slow_ma
+            entries = base_long & ~base_long.shift(1, fill_value=False)
+            exits = base_short & ~base_short.shift(1, fill_value=False)
+            return entries.fillna(False).astype(bool), exits.fillna(False).astype(bool)
+
+        if self._model is None:
             return empty, empty
 
         features = self._extract_features(df)
         if features.empty:
-            empty = pd.Series(False, index=df.index)
             return empty, empty
 
         try:
@@ -152,21 +276,22 @@ class MLEnsembleStrategy(StrategyBase):
                 long_proba = pd.Series(probas[:, 0], index=features.index)
         except Exception:
             logger.warning("Model prediction failed, returning no signals")
-            empty = pd.Series(False, index=df.index)
             return empty, empty
 
-        # Meta-labeling filter
         meta_labels = self._apply_meta_labeling(df, long_proba)
 
-        # Entry: high confidence + meta-label approval
-        entries = (long_proba > self._entry_threshold) & meta_labels
+        if self._fallback_action == FallbackAction.HALT_ENTRIES:
+            entries = empty
+        else:
+            entries = ((long_proba > self._entry_threshold) & meta_labels).reindex(
+                df.index, fill_value=False
+            )
 
-        # Exit: low confidence or meta-label rejection
         low_confidence = long_proba < self._exit_threshold
         meta_reject = ~meta_labels
-        exits = low_confidence | meta_reject
+        exits = (low_confidence | meta_reject).reindex(df.index, fill_value=False)
 
-        return entries.fillna(False), exits.fillna(False)
+        return entries.fillna(False).astype(bool), exits.fillna(False).astype(bool)
 
     def train_model(
         self,
@@ -174,21 +299,7 @@ class MLEnsembleStrategy(StrategyBase):
         labels: pd.Series,
         meta_labels: pd.Series | None = None,
     ) -> dict[str, Any]:
-        """Train the ensemble model on labeled data.
-
-        Parameters
-        ----------
-        df : pd.DataFrame
-            OHLCV + indicators DataFrame.
-        labels : pd.Series
-            Binary labels (1=up, 0=down) for supervised learning.
-        meta_labels : pd.Series | None
-            Meta-labels for trade filtering (1=take, 0=skip).
-
-        Returns
-        -------
-        dict with training metrics.
-        """
+        """Train primary + optional meta model and persist signed artifacts."""
         try:
             from sklearn.ensemble import GradientBoostingClassifier
         except ImportError as e:
@@ -198,7 +309,6 @@ class MLEnsembleStrategy(StrategyBase):
         if features.empty or len(features) != len(labels):
             return {"error": "Feature extraction failed or length mismatch"}
 
-        # Drop NaN rows
         valid = features.dropna()
         valid_labels = labels.loc[valid.index]
         splits = _time_series_splits(len(valid))
@@ -207,6 +317,7 @@ class MLEnsembleStrategy(StrategyBase):
 
         oos_pred = pd.Series(index=valid.index, dtype=int)
         oos_proba = pd.Series(index=valid.index, dtype=float)
+        fold_accs: list[float] = []
 
         for train_slice, test_slice in splits:
             fold_model = GradientBoostingClassifier(
@@ -217,8 +328,10 @@ class MLEnsembleStrategy(StrategyBase):
             test_x = valid.iloc[test_slice]
             fold_model.fit(train_x, train_y)
             fold_proba = _positive_class_probability(fold_model, test_x)
+            fold_pred = (fold_proba >= 0.5).astype(int)
             oos_proba.loc[test_x.index] = fold_proba
-            oos_pred.loc[test_x.index] = (fold_proba >= 0.5).astype(int)
+            oos_pred.loc[test_x.index] = fold_pred
+            fold_accs.append(float((valid_labels.iloc[test_slice].astype(int) == fold_pred).mean()))
 
         evaluated_idx = oos_proba.dropna().index
         if len(evaluated_idx) == 0:
@@ -230,8 +343,15 @@ class MLEnsembleStrategy(StrategyBase):
 
         forward_returns = df["close"].pct_change().shift(-1).reindex(evaluated_idx).fillna(0.0)
         signed_returns = forward_returns.where(pred_oos == 1, -forward_returns)
-        oos_sharpe = _safe_sharpe(signed_returns)
+        oos_sharpe = _safe_sharpe(signed_returns, bars_per_year=self._bars_per_year)
         metrics = _classification_metrics(y_oos, pred_oos, proba_oos)
+        cal_half_width = float(
+            np.clip(
+                np.quantile(np.abs(y_oos.to_numpy(dtype=float) - proba_oos.to_numpy()), 0.90),
+                0.02,
+                0.35,
+            )
+        )
 
         self._model = GradientBoostingClassifier(
             n_estimators=100, max_depth=4, learning_rate=0.1, random_state=42
@@ -239,7 +359,7 @@ class MLEnsembleStrategy(StrategyBase):
         self._model.fit(valid, valid_labels)
         self._feature_cols = list(valid.columns)
 
-        # Train meta-labeling model from primary OOS predictions when available.
+        meta_features: pd.DataFrame | None = None
         if meta_labels is not None:
             meta_valid = meta_labels.loc[evaluated_idx]
             meta_features = pd.DataFrame(
@@ -254,21 +374,42 @@ class MLEnsembleStrategy(StrategyBase):
             )
             self._meta_model.fit(meta_features, meta_valid)
 
-        # Save model
+        dag_hash = DefaultCanonicalFeaturePipeline().dag_hash(preset="ml_ensemble")
         try:
-            from joblib import dump
-
-            Path(self._model_path).parent.mkdir(parents=True, exist_ok=True)
-            dump(self._model, self._model_path)
-            if self._meta_model is not None:
-                dump(self._meta_model, self._model_path.replace(".joblib", "_meta.joblib"))
+            primary_path = Path(self._model_path)
+            manifest, _ = save_signed_artifact(
+                model=self._model,
+                model_id=primary_path.stem,
+                weights_path=primary_path,
+                pipeline_dag_hash=dag_hash,
+                features=valid,
+                baseline_positive_rate=float(np.mean(valid_labels.astype(float) > 0.5)),
+                baseline_brier_score=metrics["brier_score"],
+                calibration_half_width=cal_half_width,
+                max_age_hours=self._max_age_hours,
+            )
+            self._manifest = manifest
+            if self._meta_model is not None and meta_features is not None:
+                meta_path = Path(str(primary_path).replace(".joblib", "_meta.joblib"))
+                meta_manifest, _ = save_signed_artifact(
+                    model=self._meta_model,
+                    model_id=meta_path.stem,
+                    weights_path=meta_path,
+                    pipeline_dag_hash=dag_hash,
+                    features=meta_features,
+                    baseline_positive_rate=0.5,
+                    baseline_brier_score=metrics["brier_score"],
+                    calibration_half_width=cal_half_width,
+                    max_age_hours=self._max_age_hours,
+                )
+                self._meta_manifest = meta_manifest
         except Exception as e:
-            logger.warning("Failed to save model: %s", e)
+            logger.warning("Failed to save signed model artifact: %s", e)
 
         return {
             "validation_method": "time_series_expanding_oos",
             "cv_accuracy_mean": metrics["accuracy"],
-            "cv_accuracy_std": 0.0,
+            "cv_accuracy_std": float(np.std(fold_accs)) if len(fold_accs) > 1 else 0.0,
             "oos_accuracy": metrics["accuracy"],
             "oos_precision": metrics["precision"],
             "oos_recall": metrics["recall"],
@@ -277,6 +418,7 @@ class MLEnsembleStrategy(StrategyBase):
             "n_features": len(self._feature_cols),
             "n_samples": len(valid),
             "n_oos_samples": len(evaluated_idx),
+            "pipeline_dag_hash": dag_hash,
         }
 
     def compute_meta_labels(
@@ -287,83 +429,39 @@ class MLEnsembleStrategy(StrategyBase):
         profit_take_pct: float = 0.02,
         stop_loss_pct: float = 0.01,
     ) -> pd.Series:
-        """Compute meta-labels from trade outcomes using triple barrier method.
-
-        Returns
-        -------
-        pd.Series
-            Binary meta-labels (1=profitable trade, 0=unprofitable).
-        """
+        """Compute meta-labels from trade outcomes using triple barrier method."""
         close = df["close"]
         meta = pd.Series(0, index=df.index, dtype=int)
 
         in_position = False
         entry_price = 0.0
+        entry_idx = -1
 
         for i in range(len(close)):
             if entries.iloc[i] and not in_position:
                 in_position = True
                 entry_price = close.iloc[i]
+                entry_idx = i
             elif in_position:
                 ret = (close.iloc[i] - entry_price) / entry_price
                 if ret >= profit_take_pct or ret <= -stop_loss_pct or exits.iloc[i]:
-                    meta.iloc[i] = 1 if ret > 0 else 0
+                    meta.iloc[entry_idx] = 1 if ret > 0 else 0
                     in_position = False
 
         return meta
 
     def _extract_features(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Extract feature matrix from OHLCV + indicators DataFrame."""
-        close = df["close"]
-        high = df.get("high", close)
-        low = df.get("low", close)
-        volume = df.get("volume", pd.Series(1.0, index=df.index))
-
-        features = pd.DataFrame(index=df.index)
-
-        # Momentum features
-        for period in [5, 10, 20]:
-            features[f"roc_{period}"] = close.pct_change(period)
-
-        # Volatility features
-        features["atr_14"] = (high - low).rolling(14).mean()
-        for period in [10, 20]:
-            features[f"volatility_{period}"] = close.pct_change().rolling(period).std()
-
-        # Volume features
-        features["volume_ratio"] = volume / volume.rolling(20).mean().replace(0, 1e-10)
-
-        # Moving average features
-        for period in [10, 20, 50]:
-            features[f"ma_ratio_{period}"] = close / close.rolling(period).mean()
-
-        # RSI-like feature
-        delta = close.diff()
-        gain = delta.clip(lower=0).rolling(14).mean()
-        loss = -delta.clip(upper=0).rolling(14).mean()
-        features["rsi_14"] = 100 - (100 / (1 + gain / loss.replace(0, 1e-10)))
-
-        # MACD-like feature
-        ema12 = close.ewm(span=12).mean()
-        ema26 = close.ewm(span=26).mean()
-        features["macd_hist"] = (ema12 - ema26) - (ema12 - ema26).ewm(span=9).mean()
-
-        # BB position
-        bb_mid = close.rolling(20).mean()
-        bb_std = close.rolling(20).std()
-        features["bb_position"] = (close - bb_mid) / (2 * bb_std.replace(0, 1e-10))
-
-        # Use only available feature columns
-        return features.dropna()
+        """Extract canonical feature matrix via Single-DAG CanonicalFeaturePipeline."""
+        frame = DefaultCanonicalFeaturePipeline().compute_preset(df, "ml_ensemble")
+        return frame.df.dropna()
 
     def _apply_meta_labeling(
         self,
         df: pd.DataFrame,
         primary_proba: pd.Series,
     ) -> pd.Series:
-        """Apply meta-labeling filter to primary model predictions."""
+        """Apply meta-labeling filter to primary model predictions (fail-closed on error)."""
         if self._meta_model is None:
-            # Without meta-model, approve all predictions
             return pd.Series(True, index=primary_proba.index)
 
         try:
@@ -377,13 +475,6 @@ class MLEnsembleStrategy(StrategyBase):
             meta_labels = self._meta_model.predict(meta_features)
             return pd.Series(meta_labels.astype(bool), index=primary_proba.index)
         except Exception as e:
-            # ISS-039 fail-closed (odyssey-review RP1): a meta-model that EXISTS
-            # but raises on predict is a configured risk filter that just failed.
-            # Returning True (approve-all) here would silently disable meta-
-            # labeling — every primary signal would pass unfiltered. Reject-all
-            # (False) instead: no entries until the operator sees zero trades and
-            # investigates. This is distinct from the `_meta_model is None` branch
-            # above, where no filter was configured and approve-all is by design.
             logger.error(
                 "Meta-model predict failed — fail-closed reject-all (no entries "
                 "will be generated until resolved): %s",
@@ -392,19 +483,43 @@ class MLEnsembleStrategy(StrategyBase):
             return pd.Series(False, index=primary_proba.index)
 
     def _load_model(self) -> None:
-        """Load pre-trained model from disk."""
-        try:
-            from joblib import load
+        """Load signed pre-trained model artifacts via ModelArtifactLoader (no bare joblib.load)."""
+        path = Path(self._model_path)
+        m_path = manifest_path_for_weights(path)
+        if not path.exists() and not m_path.exists():
+            return
 
-            path = Path(self._model_path)
-            if path.exists():
-                self._model = load(path)
-                meta_path = str(path).replace(".joblib", "_meta.joblib")
-                if Path(meta_path).exists():
-                    self._meta_model = load(meta_path)
-                logger.info("Loaded ML model from %s", path)
-        except Exception as e:
-            logger.warning("Failed to load model: %s", e)
+        loader = ModelArtifactLoader()
+        dag_hash = DefaultCanonicalFeaturePipeline().dag_hash(preset="ml_ensemble")
+        try:
+            model, manifest = loader.load(
+                m_path,
+                base_dir=path.parent,
+                expected_pipeline_dag_hash=dag_hash,
+            )
+            self._model = model
+            self._manifest = manifest
+            self._feature_cols = list(manifest.feature_columns)
+
+            meta_path = Path(str(path).replace(".joblib", "_meta.joblib"))
+            meta_m_path = manifest_path_for_weights(meta_path)
+            if meta_m_path.exists():
+                meta_model, meta_manifest = loader.load(
+                    meta_m_path,
+                    base_dir=meta_path.parent,
+                    expected_pipeline_dag_hash=dag_hash,
+                    require_predict_proba=False,
+                )
+                self._meta_model = meta_model
+                self._meta_manifest = meta_manifest
+            logger.info("Loaded verified ML model artifact from %s", path)
+        except (ModelArtifactError, Exception) as e:
+            self._model = None
+            self._meta_model = None
+            self._manifest = None
+            self._meta_manifest = None
+            self._model_error = str(e)
+            logger.warning("Failed to verify/load ML model artifact (fail-closed): %s", e)
 
     def _bars_to_df(self) -> pd.DataFrame:
         if not self._bars:

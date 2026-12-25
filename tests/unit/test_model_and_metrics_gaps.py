@@ -278,7 +278,8 @@ class TestRiskMetricsGaps:
         assert conditional_var(pd.Series([0.01, np.nan])) == 0.0
         assert sharpe_ratio(pd.Series([0.01])) == 0.0
         assert sortino_ratio(pd.Series([0.01, 0.02, 0.03])) == 0.0
-        assert sortino_ratio(pd.Series([-0.01, -0.01, -0.01])) == 0.0
+        # W0-PR3: true target downside deviation is 0.01 for constant -0.01 returns.
+        assert sortino_ratio(pd.Series([-0.01, -0.01, -0.01])) < 0.0
         assert calmar_ratio(pd.Series([0.01]), pd.Series([100.0])) == 0.0
         assert calmar_ratio(pd.Series([0.01, 0.02, 0.03]), pd.Series([100.0, 110.0, 120.0])) == 0.0
 

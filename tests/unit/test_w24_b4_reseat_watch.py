@@ -11,15 +11,15 @@ from unittest.mock import AsyncMock, MagicMock
 import pandas as pd
 import pytest
 
-from quantflow.strategy.research.elliott_cost_grid_contract import (
+from quantflow.strategy.validation.cost_fidelity import require_cost_grid, require_funding_tca
+from quantflow.trading.elliott_cost_grid_contract import (
     build_elliott_cost_grid_package,
 )
-from quantflow.strategy.validation.cost_fidelity import require_cost_grid, require_funding_tca
 
 
 class TestW24aB4Runner:
     def test_dry_run_writes_baseline4_not_baseline3(self, tmp_path: Path) -> None:
-        import scripts.run_baseline4_challenger as b4
+        import scripts.research.run_baseline4_challenger as b4
 
         out = tmp_path / "paper_replay" / "baseline4" / "dry"
         rc = b4.main(["--dry-run", "--out-dir", str(out)])
@@ -35,7 +35,7 @@ class TestW24aB4Runner:
         assert adj["promotion"] == "KEEP_BASELINE_0"
 
     def test_refuses_baseline3_out_dir(self, tmp_path: Path) -> None:
-        import scripts.run_baseline4_challenger as b4
+        import scripts.research.run_baseline4_challenger as b4
 
         bad = tmp_path / "paper_replay" / "baseline3" / "oops"
         rc = b4.main(["--dry-run", "--out-dir", str(bad)])
@@ -43,7 +43,7 @@ class TestW24aB4Runner:
         assert not (bad / "run_meta.json").exists()
 
     def test_synthetic_smoke(self, tmp_path: Path) -> None:
-        import scripts.run_baseline4_challenger as b4
+        import scripts.research.run_baseline4_challenger as b4
 
         out = tmp_path / "baseline4" / "syn"
         rc = b4.main(["--synthetic", "--n-bars", "60", "--out-dir", str(out)])

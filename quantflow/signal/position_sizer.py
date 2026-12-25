@@ -78,7 +78,7 @@ class PositionSizer:
         # first handful of bars after warmup.
         if len(self._returns_history) < self._vol_window:
             return None
-        values = [float(x) for x in self._returns_history if not math.isnan(x)]
+        values = [float(x) for x in self._returns_history if math.isfinite(x)]
         if len(values) < 2:
             return None
         sigma = statistics.stdev(values)
@@ -131,7 +131,20 @@ class PositionSizer:
         Never flips direction — callers must not encode side in this factor.
         """
         total_value = portfolio.total_value
-        if total_value <= 0:
+        if (
+            not all(
+                math.isfinite(float(v))
+                for v in (
+                    total_value,
+                    signal.strength,
+                    allocation,
+                    reference_multiplier,
+                    win_rate,
+                    win_loss_ratio,
+                )
+            )
+            or total_value <= 0
+        ):
             return 0.0
 
         actual_win_rate = self._blend_win_rate(signal, win_rate, strategy_win_rates)
@@ -169,6 +182,8 @@ class PositionSizer:
         # Deduct existing position in same symbol
         pos = portfolio.positions.get(signal.symbol)
         if pos is not None:
+            if not (math.isfinite(pos.quantity) and math.isfinite(pos.current_price)):
+                return 0.0
             existing = abs(pos.quantity * pos.current_price)
             same_direction = (pos.quantity > 0 and signal.direction.value > 0) or (
                 pos.quantity < 0 and signal.direction.value < 0

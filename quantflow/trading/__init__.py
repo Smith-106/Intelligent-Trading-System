@@ -1,5 +1,5 @@
 """QuantFlow trading — re-exports from canonical modules."""
 
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 
 __all__ = ["TradingSession"]

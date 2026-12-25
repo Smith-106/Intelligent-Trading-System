@@ -40,13 +40,12 @@ def test_run_station_installs_setup_logging(monkeypatch) -> None:
 
 
 # --- SEC-3 ---------------------------------------------------------------
-def test_redis_log_uses_safe_endpoint(monkeypatch) -> None:
-    from quantflow.data.redis_cache import RedisCache
+def test_redis_url_password_is_redacted() -> None:
+    from quantflow.common.redaction import redact_secrets
 
-    cache = RedisCache(url="redis://:s3cr3t@127.0.0.1:6379")
-    safe = cache._safe_redis_endpoint("redis://:s3cr3t@127.0.0.1:6379/0")
+    safe = redact_secrets("redis://:s3cr3t@127.0.0.1:6379/0")
     assert "s3cr3t" not in safe
-    assert safe == "redis://127.0.0.1:6379"
+    assert "127.0.0.1:6379" in safe
 
 
 def test_reconciler_logs_are_redacted() -> None:
@@ -91,8 +90,8 @@ def test_session_start_symbol_validation() -> None:
     from quantflow.web.session_manager import SessionStartRequest
 
     good = SessionStartRequest(symbol="BTC/USDT")
-    # validate_symbol normalises the separator to the storage form.
-    assert good.symbol == "BTC_USDT"
+    # W3-PR2: validate_symbol checks syntax without mutating the CCXT "/" separator.
+    assert good.symbol == "BTC/USDT"
     with pytest.raises(ValidationError):
         SessionStartRequest(symbol="../../etc/passwd")
 
@@ -108,6 +107,4 @@ def test_rdagent_subprocess_env_is_whitelisted() -> None:
         src = fh.read()
     assert "os.environ.copy()" not in src
     assert '"PATH"' in src  # whitelist keeps PATH
-    assert 'env = {' in src  # whitelist block exists
-
-
+    assert "env = {" in src  # whitelist block exists

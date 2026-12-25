@@ -91,17 +91,16 @@ async def retry_call(
     from quantflow.common.exceptions import DataError
 
     delay = BASE_BACKOFF_S
-    last_exc: Exception | None = None
-    for attempt in range(MAX_RETRIES + 1):
+    attempt = 0
+    while True:
         try:
             await limiter.acquire()
             return await asyncio.wait_for(factory(), timeout=CALL_TIMEOUT)
         except Exception as e:
             if not is_retryable_error(e):
                 raise DataError(f"{op} failed: {e}") from e
-            last_exc = e
             if attempt >= MAX_RETRIES:
-                break
+                raise DataError(f"{op} failed after {MAX_RETRIES} retries: {e}") from e
             jitter = random.uniform(0.0, 0.1 * delay)
             if logger_ is not None:
                 logger_.warning(
@@ -114,7 +113,7 @@ async def retry_call(
                 )
             await asyncio.sleep(delay + jitter)
             delay *= 2
-    raise DataError(f"{op} failed after {MAX_RETRIES} retries: {last_exc}") from last_exc
+            attempt += 1
 
 
 def to_float(value: Any, default: float = 0.0) -> float:

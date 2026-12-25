@@ -107,10 +107,14 @@ class TestExecutionEngineExtra:
         live_engine = ExecutionEngine()
         await live_engine.start(mode="live", gateway_config={"sandbox": False})
 
+        sandbox_engine = ExecutionEngine()
+        await sandbox_engine.start(mode="sandbox", gateway_config={"sandbox": True})
+
         fallback_engine = ExecutionEngine()
         await fallback_engine.start(mode="sim", gateway_config={"name": "fallback"})
 
         assert ("okx", False) in created
+        assert ("okx", True) in created
         assert ("paper", {"name": "fallback"}) in created
 
     @pytest.mark.asyncio
@@ -381,3 +385,9 @@ class TestExecutionEngineExtra:
         assert engine.position_manager.has_position("BTC/USDT") is True
         # The L4 book itself reflects the update (single source of truth).
         assert portfolio.get_position("BTC/USDT").quantity == pytest.approx(1.0)
+
+    @pytest.mark.asyncio
+    async def test_stop_without_gateway_is_noop(self) -> None:
+        engine = ExecutionEngine()
+        await engine.stop()
+        assert engine.gateway is None

@@ -1,15 +1,15 @@
 """IAF correlation prune → CPCV research pipeline (never hard-bind entry).
 
-Pipeline:
-1. Compute IAF factor frame
-2. ``prune_correlated_factors`` (research-only)
-3. Build a **lagged** research signal from kept factors (majority z-score)
-4. Run CPCV on that signal with honest n_trials
-5. Always set ``hard_bind_entry=False`` and ``promotion_eligible=False``
+W2-PR3 anti-leakage upgrade:
+- Feature correlation pruning (``prune_correlated_factors``) is executed
+  strictly INSIDE each CPCV training fold via ``fold_fit_fn`` so no OOS
+  correlation information ever leaks into feature selection.
+- Always sets ``hard_bind_entry=False`` and ``promotion_eligible=False``.
 """
 
 from __future__ import annotations
 
+from math import comb
 from typing import Any
 
 import numpy as np
@@ -18,6 +18,7 @@ import pandas as pd
 from quantflow.strategy.research.iaf_prune import (
     IAF_FACTOR_NAMES,
     PruneConfig,
+    PruneResult,
     prune_correlated_factors,
 )
 from quantflow.strategy.research.n_trials_budget import TrialsBreakdown, account_n_trials
@@ -30,9 +31,6 @@ def _compute_iaf_frame(df: pd.DataFrame) -> pd.DataFrame:
     eng = IndicatorEngine()
     factors = eng.batch_calculate(df)
     cols = [c for c in IAF_FACTOR_NAMES if c in factors.columns]
-    if not cols:
-        # engine may return full frame; try intersect
-        cols = [c for c in factors.columns if c in IAF_FACTOR_NAMES]
     if not cols:
         raise ValueError("no IAF factor columns available (fail-closed)")
     return factors[cols].copy()
@@ -57,15 +55,12 @@ def research_signal_from_kept_factors(
         raise ValueError("kept factors not present in frame")
 
     z = factor_frame[use].astype(float)
-    # rolling z-score per column (expanding-safe: use rolling 100)
     mu = z.rolling(100, min_periods=30).mean()
     sd = z.rolling(100, min_periods=30).std().replace(0.0, np.nan)
     zz = (z - mu) / sd
     score = zz.mean(axis=1)
-    # lag decision
     score_lag = score.shift(lag)
     long = (score_lag > 0).fillna(False).astype(bool)
-    # entries: transition to long; exits: transition to flat
     prev = long.shift(1).fillna(False).astype(bool)
     entries = long & ~prev
     exits = (~long) & prev
@@ -82,55 +77,77 @@ def run_iaf_prune_cpcv(
     fee: float = 0.001,
     lag: int = 1,
 ) -> dict[str, Any]:
-    """Prune IAF factors then CPCV the research signal — never bind entry."""
+    """Run in-fold IAF feature pruning inside CPCV — never bind entry."""
     if df is None or df.empty or "close" not in df.columns:
         raise ValueError("df with close required (fail-closed)")
 
     frame = _compute_iaf_frame(df)
-    prune = prune_correlated_factors(
-        frame,
-        columns=list(frame.columns),
-        config=PruneConfig(threshold=threshold, method=method),
-    )
-    entries, exits = research_signal_from_kept_factors(frame, prune.kept, lag=lag)
-    # align to close index
     close = df["close"].astype(float)
-    if len(entries) != len(close):
-        # reindex if factor engine used different index
-        entries = entries.reindex(close.index).fillna(False).astype(bool)
-        exits = exits.reindex(close.index).fillna(False).astype(bool)
-        if len(entries) != len(
-            close
-        ):  # pragma: no cover - reindex always equalizes length to close.index
-            # positional fallback
-            n = min(len(entries), len(close))
-            entries = pd.Series(entries.to_numpy()[:n], index=close.index[:n])
-            exits = pd.Series(exits.to_numpy()[:n], index=close.index[:n])
-            close = close.iloc[:n]
+    aligned_frame = frame.reindex(close.index)
+    factor_cols = list(aligned_frame.columns)
+    prune_cfg = PruneConfig(threshold=threshold, method=method)
 
-    from math import comb
+    # W2-PR3: feature pruning runs strictly inside each CPCV training fold.
+    fold_prunes: list[PruneResult] = []
+
+    def _fit_fold(train_frame: pd.DataFrame) -> dict[str, Any]:
+        rep = prune_correlated_factors(
+            train_frame[factor_cols],
+            columns=factor_cols,
+            config=prune_cfg,
+        )
+        fold_prunes.append(rep)
+        return {"kept": list(rep.kept)}
+
+    def _signal_fold(slice_frame: pd.DataFrame, **params: Any) -> tuple[pd.Series, pd.Series]:
+        kept_cols = list(params.get("kept") or factor_cols)
+        return research_signal_from_kept_factors(slice_frame[factor_cols], kept_cols, lag=lag)
 
     cpcv_paths = comb(cpcv_groups, cpcv_test_groups) if cpcv_groups >= cpcv_test_groups else 0
-    # Fixed research signal — no param grid search inside CPCV
     breakdown = TrialsBreakdown(
         barrier_grid=0,
         optimize_trials=0,
         cpcv_paths=int(cpcv_paths),
         wfo_windows=0,
-        manual_sweeps=1,  # one prune config / threshold choice
+        manual_sweeps=1,
         other=0,
     )
     acc = account_n_trials(breakdown)
 
+    # Placeholder boolean arrays — real signals are generated per fold via signal_fn + fold_fit_fn.
+    empty_sig = pd.Series(False, index=close.index)
+    data_with_close = aligned_frame.copy()
+    data_with_close["close"] = close.to_numpy()
+
     cpcv = cpcv_backtest(
         close,
-        entries,
-        exits,
+        empty_sig,
+        empty_sig,
         n_groups=cpcv_groups,
         n_test_groups=cpcv_test_groups,
         fee=fee,
-        # fixed signal — no signal_fn/param_space optimize
+        signal_fn=_signal_fold,
+        data=data_with_close,
+        fold_fit_fn=_fit_fold,
     )
+
+    if fold_prunes:
+        summary_prune = fold_prunes[0]
+        per_fold_kept = [list(r.kept) for r in fold_prunes]
+    else:
+        # Mocked cpcv_backtest fallback: summarize on first 70% train slice only (never full sample).
+        train_cut = max(30, int(len(aligned_frame) * 0.7))
+        summary_prune = prune_correlated_factors(
+            aligned_frame.iloc[:train_cut],
+            columns=factor_cols,
+            config=prune_cfg,
+        )
+        per_fold_kept = [list(summary_prune.kept)]
+
+    ref_entries, ref_exits = research_signal_from_kept_factors(
+        aligned_frame, summary_prune.kept, lag=lag
+    )
+
     pbo = float(cpcv.get("pbo", 1.0) or 1.0)
     cpcv_pass = bool(cpcv.get("passed", pbo < 0.5))
 
@@ -138,17 +155,22 @@ def run_iaf_prune_cpcv(
         "promotion_eligible": False,
         "hard_bind_entry": False,
         "research_only": True,
+        "in_fold_pruning": True,
         "note": (
             "IAF prune→CPCV is research evidence only; "
             "do NOT hard-bind kept factors into live/paper entry defaults or freeze contracts"
         ),
-        "prune": prune.to_dict(),
+        "prune": {
+            **summary_prune.to_dict(),
+            "in_fold_pruning": True,
+            "per_fold_kept": per_fold_kept,
+        },
         "signal": {
             "type": "lagged_majority_zscore",
             "lag": lag,
-            "kept": list(prune.kept),
-            "n_entries": int(entries.sum()),
-            "n_exits": int(exits.sum()),
+            "kept": list(summary_prune.kept),
+            "n_entries": int(ref_entries.sum()),
+            "n_exits": int(ref_exits.sum()),
         },
         "n_trials_accounted": acc.n_trials_accounted,
         "n_trials_breakdown": acc.breakdown,
@@ -163,8 +185,8 @@ def run_iaf_prune_cpcv(
                     "pbo",
                     "passed",
                     "n_paths",
-                    "mean_oos_sharpe",
-                    "mean_is_sharpe",
+                    "oos_sharpe_mean",
+                    "is_sharpe_mean",
                     "optimized",
                 )
                 if k in cpcv

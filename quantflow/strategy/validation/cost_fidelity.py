@@ -10,7 +10,7 @@ narratives (fail-closed when ``require_funding_tca`` is on — default for
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 # Default production cost pair (Baseline-0 contract).
 DEFAULT_TAKER_FEE = 0.001
@@ -68,7 +68,7 @@ def grid_has_fee_slip(
         rf = row.get("taker_fee", row.get("fee"))
         rs = row.get("slippage", row.get("slip"))
         try:
-            if abs(float(rf) - fee) <= tol and abs(float(rs) - slip) <= tol:
+            if abs(float(cast(Any, rf)) - fee) <= tol and abs(float(cast(Any, rs)) - slip) <= tol:
                 return True
         except (TypeError, ValueError):
             continue
@@ -130,8 +130,8 @@ def reject_zero_cost_only_go(report: dict[str, Any] | None) -> None:
             r
             for r in grid
             if isinstance(r, dict)
-            and abs(float(r.get("taker_fee", r.get("fee", -1))) - 0.0) < 1e-12
-            and abs(float(r.get("slippage", r.get("slip", -1))) - 0.0) < 1e-12
+            and abs(float(cast(Any, r.get("taker_fee", r.get("fee", -1)))) - 0.0) < 1e-12
+            and abs(float(cast(Any, r.get("slippage", r.get("slip", -1)))) - 0.0) < 1e-12
         ),
         None,
     )
@@ -140,8 +140,10 @@ def reject_zero_cost_only_go(report: dict[str, Any] | None) -> None:
             r
             for r in grid
             if isinstance(r, dict)
-            and abs(float(r.get("taker_fee", r.get("fee", -1))) - DEFAULT_TAKER_FEE) < 1e-12
-            and abs(float(r.get("slippage", r.get("slip", -1))) - DEFAULT_SLIPPAGE) < 1e-12
+            and abs(float(cast(Any, r.get("taker_fee", r.get("fee", -1)))) - DEFAULT_TAKER_FEE)
+            < 1e-12
+            and abs(float(cast(Any, r.get("slippage", r.get("slip", -1)))) - DEFAULT_SLIPPAGE)
+            < 1e-12
         ),
         None,
     )
@@ -349,12 +351,63 @@ def summarize_measured_funding(
     }
 
 
+def extract_implementation_shortfall(report: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Pull Perold 4-component implementation_shortfall block from a report (W2-PR1)."""
+    if not isinstance(report, dict):
+        return None
+    block = report.get("implementation_shortfall")
+    if isinstance(block, dict) and block:
+        return block
+    cost = report.get("cost_fidelity")
+    if isinstance(cost, dict):
+        nested = cost.get("implementation_shortfall")
+        if isinstance(nested, dict) and nested:
+            return nested
+    checks = report.get("checks")
+    if isinstance(checks, dict):
+        cf = checks.get("cost_fidelity")
+        if isinstance(cf, dict):
+            nested = cf.get("implementation_shortfall")
+            if isinstance(nested, dict) and nested:
+                return nested
+    return None
+
+
+def require_implementation_shortfall(
+    report: dict[str, Any] | None,
+    *,
+    max_is_share_of_alpha: float = 0.50,
+) -> dict[str, Any]:
+    """Fail-closed gate for Perold 4-component Implementation Shortfall (W2-PR1).
+
+    Rejects reports missing IS attribution or where IS consumes more than
+    ``max_is_share_of_alpha`` (default 50%) of gross paper alpha.
+    """
+    block = extract_implementation_shortfall(report)
+    if not block:
+        raise CostFidelityError(
+            "implementation_shortfall missing: attach Perold 4-component IS attribution"
+        )
+    if block.get("blocks_live_promotion") is True:
+        raise CostFidelityError(
+            "implementation_shortfall blocks promotion: IS exceeds 50% of gross paper alpha"
+        )
+    share = block.get("is_share_of_alpha")
+    if share is not None and float(share) > max_is_share_of_alpha:
+        raise CostFidelityError(
+            f"implementation_shortfall share {float(share):.2%} exceeds "
+            f"limit {max_is_share_of_alpha:.2%}"
+        )
+    return block
+
+
 def attach_cost_fidelity(
     validation_report: dict[str, Any],
     *,
     fee_slip_grid: list[dict[str, Any]],
     risk_ablation: list[dict[str, Any]] | None = None,
     funding_tca: dict[str, Any] | None = None,
+    implementation_shortfall: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return a shallow-copied report with cost_fidelity attached under checks."""
     out = dict(validation_report)
@@ -367,6 +420,8 @@ def attach_cost_fidelity(
         block["risk_ablation"] = risk_ablation
     if funding_tca is not None:
         block["funding_tca"] = funding_tca
+    if implementation_shortfall is not None:
+        block["implementation_shortfall"] = implementation_shortfall
     checks["cost_fidelity"] = block
     out["checks"] = checks
     out["fee_slip_grid"] = fee_slip_grid
@@ -374,6 +429,8 @@ def attach_cost_fidelity(
         out["risk_ablation"] = risk_ablation
     if funding_tca is not None:
         out["funding_tca"] = funding_tca
+    if implementation_shortfall is not None:
+        out["implementation_shortfall"] = implementation_shortfall
     return out
 
 

@@ -78,11 +78,12 @@ def test_default_argv_keeps_baseline_overlay(monkeypatch) -> None:  # type: igno
     mod = _load_pds_module()
     monkeypatch.setattr(mod, "_preflight", lambda: 0)
     written: list[dict] = []
-    monkeypatch.setattr(
-        mod,
-        "_write_summary",
-        lambda payload: written.append(payload) or (REPO / "data" / "paper_sessions" / "x.json"),
-    )
+
+    def _record_write(payload: dict) -> Path:
+        written.append(payload)
+        return REPO / "data" / "paper_sessions" / "x.json"
+
+    monkeypatch.setattr(mod, "_write_summary", _record_write)
     monkeypatch.setattr(mod, "_maybe_alert", lambda *a, **k: None)
     monkeypatch.setattr(mod, "_attach_baseline_deviation", lambda s, **k: s)
     monkeypatch.setattr(

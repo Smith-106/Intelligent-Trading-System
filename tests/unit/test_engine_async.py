@@ -10,7 +10,7 @@ import pytest
 from quantflow.common.config import AppConfig
 from quantflow.common.models import Bar
 from quantflow.indicators.regime import MarketRegimeDetector
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 
 
 class TestEnsureMetricsServerStarted:
@@ -65,7 +65,6 @@ class TestTradingSessionStartWinRate:
 
         with (
             patch.object(session._execution, "start", new_callable=AsyncMock),
-            patch("quantflow.strategy.engine._ensure_metrics_server_started"),
         ):
             await session.start(mode="paper")
 
@@ -103,7 +102,6 @@ class TestTradingSessionStartWinRate:
 
         with (
             patch.object(session._execution, "start", new_callable=AsyncMock),
-            patch("quantflow.strategy.engine._ensure_metrics_server_started"),
         ):
             await session.start(mode="paper")
 
@@ -164,7 +162,6 @@ class TestTradingSessionOnBarRegimeGating:
 
         with (
             patch.object(session._execution, "start", new_callable=AsyncMock),
-            patch("quantflow.strategy.engine._ensure_metrics_server_started"),
             patch.object(MarketRegimeDetector, "update") as mock_regime,
             patch.object(session._execution, "update_market_price"),
             patch.object(session._signal_gen, "consolidate_signals", return_value=None),
@@ -231,7 +228,6 @@ class TestTradingSessionPositionSizingClamp:
         submitted = []
         with (
             patch.object(session._execution, "start", new_callable=AsyncMock),
-            patch("quantflow.strategy.engine._ensure_metrics_server_started"),
             patch.object(MarketRegimeDetector, "update") as mock_regime,
             patch.object(session._execution, "update_market_price"),
             patch.object(session._execution, "submit_order", new_callable=AsyncMock) as mock_submit,
@@ -294,7 +290,6 @@ class TestTradingSessionRunDataLoop:
             patch.object(session, "check_health"),
             patch.object(session._execution, "check_timeouts"),
             patch.object(session._execution, "start", new_callable=AsyncMock),
-            patch("quantflow.strategy.engine._ensure_metrics_server_started"),
             patch("asyncio.sleep", new_callable=AsyncMock),
         ):
             await session.start(mode="paper")
@@ -335,7 +330,6 @@ class TestTradingSessionRunDataLoop:
             patch.object(session, "check_health"),
             patch.object(session._execution, "check_timeouts"),
             patch.object(session._execution, "start", new_callable=AsyncMock),
-            patch("quantflow.strategy.engine._ensure_metrics_server_started"),
             patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
         ):
             # Stop after 2 iterations
@@ -374,7 +368,6 @@ class TestTradingSessionRunDataLoop:
             patch.object(session, "check_health"),
             patch.object(session._execution, "check_timeouts"),
             patch.object(session._execution, "start", new_callable=AsyncMock),
-            patch("quantflow.strategy.engine._ensure_metrics_server_started"),
             patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
         ):
             # Stop after 2 sleep iterations
@@ -486,7 +479,6 @@ class TestTradingSessionLiveKillSwitchEnforcement:
 
         with (
             patch.object(session._execution, "start", new_callable=AsyncMock),
-            patch("quantflow.strategy.engine._ensure_metrics_server_started"),
         ):
             with pytest.raises(RuntimeError, match="Kill switch must be enabled"):
                 await session.start(mode="live")
@@ -518,7 +510,6 @@ class TestTradingSessionLiveKillSwitchEnforcement:
 
         with (
             patch.object(session._execution, "start", new_callable=AsyncMock),
-            patch("quantflow.strategy.engine._ensure_metrics_server_started"),
         ):
             await session.start(mode="live")
 
@@ -547,7 +538,6 @@ class TestTradingSessionLiveKillSwitchEnforcement:
 
         with (
             patch.object(session._execution, "start", new_callable=AsyncMock),
-            patch("quantflow.strategy.engine._ensure_metrics_server_started"),
         ):
             await session.start(mode="paper")
 

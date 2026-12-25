@@ -97,8 +97,10 @@ class TestBacktestEngine:
         result = engine.run_backtest(close, entries, exits)
 
         assert np.isfinite(result.equity_curve).all()
-        assert result.equity_curve.iloc[1] == pytest.approx(result.initial_capital)
-        assert result.equity_curve.iloc[4] == pytest.approx(result.initial_capital)
+        # W2-PR1 bar-by-bar MtM: bar 1 enters at close[1]=101*(1+fee) and
+        # marks to close[1], while bar 4 marks open position to close[4]=104.
+        assert result.equity_curve.iloc[1] < result.initial_capital
+        assert result.equity_curve.iloc[4] > result.initial_capital
 
     def test_drawdown_is_negative(self):
         # Create a declining series

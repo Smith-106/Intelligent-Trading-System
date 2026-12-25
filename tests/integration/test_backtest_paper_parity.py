@@ -25,9 +25,9 @@ from quantflow.common.config import AppConfig
 from quantflow.common.event_bus import EVENT_SIGNAL
 from quantflow.common.models import Bar, Direction
 from quantflow.strategy.base import StrategyBase
-from quantflow.strategy.engine import TradingSession
 from quantflow.strategy.templates.funding_rate import FundingRateStrategy
 from quantflow.strategy.templates.trend_following import TrendFollowingStrategy
+from quantflow.trading.session import TradingSession
 
 SYMBOL = "BTC/USDT"
 _BASE_TS = 1_700_000_000_000

@@ -34,9 +34,15 @@ SECRET_ENV_NAMES: tuple[str, ...] = (
     # echoing the URL would otherwise persist it to last_error → snapshots.
     "TELEGRAM_BOT_TOKEN",
     "LINE_CHANNEL_ACCESS_TOKEN",
-    # Infrastructure credentials
+    "LINE_NOTIFY_TOKEN",
+    # Infrastructure & audit credentials
     "REDIS_PASSWORD",
+    "QUANTFLOW_REDIS_PASSWORD",
+    "QUANTFLOW_AUDIT_HMAC_KEY",
     "GRAFANA_ADMIN_PASSWORD",
+    # LLM / AI provider credentials
+    "OPENAI_API_KEY",
+    "LITELLM_API_KEY",
 )
 
 # Bot-token-shaped regexes: match the Telegram bot token format
@@ -53,8 +59,8 @@ _BOT_TOKEN_BARE = re.compile(r"(?<![\w])(\d{6,}:[A-Za-z0-9_-]{30,})")
 # in proxied/echoed error text. Matches "Bearer <token>" (RFC 6750).
 _BEARER_PATTERN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+=/]{20,}")
 
-# redis://user:password@host URL credential portion.
-_REDIS_URL_PASSWORD_PATTERN = re.compile(r"(redis://[^:/@]+:)[^@/]+(@)")
+# redis:// or rediss:// URL credential portion (supports both user:pass@ and :pass@).
+_REDIS_URL_PASSWORD_PATTERN = re.compile(r"(?i)(rediss?://[^:/@]*:)[^@/]+(@)")
 
 REDACTED_PLACEHOLDER = "***REDACTED***"
 

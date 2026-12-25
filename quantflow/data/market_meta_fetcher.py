@@ -38,6 +38,7 @@ import pandas as pd
 
 from quantflow.common.config import DataConfig
 from quantflow.common.exceptions import GatewayConnectionError
+from quantflow.common.feature_protocol import normalize_open_interest_record
 from quantflow.common.netretry import (
     CALL_TIMEOUT,
     MIN_ENDPOINT_INTERVAL_S,
@@ -81,7 +82,16 @@ FUNDING_HISTORY_PAGE_MAX = 100
 OI_HISTORY_PAGE_MAX = 1000
 
 FUNDING_HISTORY_COLUMNS = ["timestamp", "funding_rate", "realized_rate", "funding_time"]
-OI_HISTORY_COLUMNS = ["timestamp", "open_interest", "open_interest_ccy", "open_interest_usd"]
+OI_HISTORY_COLUMNS = [
+    "timestamp",
+    "open_interest",
+    "open_interest_ccy",
+    "open_interest_usd",
+    "oi_contracts",
+    "oi_base_ccy",
+    "oi_usd",
+    "oi_venue",
+]
 
 
 @dataclass(frozen=True)
@@ -154,7 +164,7 @@ class MarketMetaFetcher:
             # connector leaks (connect() raised before self._exchange was set).
             try:
                 await exchange.close()
-            except Exception:  # pragma: no cover - best-effort cleanup
+            except Exception:
                 logger.debug("Meta fetcher close after connect failure", exc_info=True)
             raise GatewayConnectionError(f"Failed to connect meta fetcher: {e}") from e
 
@@ -163,7 +173,7 @@ class MarketMetaFetcher:
         if self._exchange is not None and self._owns_exchange:
             try:
                 await self._exchange.close()
-            except Exception:  # pragma: no cover - teardown best-effort
+            except Exception:
                 logger.debug("Meta fetcher close failed", exc_info=True)
         self._exchange = None
 
@@ -386,12 +396,14 @@ class MarketMetaFetcher:
             if not math.isfinite(oi_amount):
                 oi_amount = _to_float(entry.get("openInterest"), math.nan)
             oi_value = _to_float(entry.get("openInterestValue"), math.nan)
-            rows[ts] = {
-                "timestamp": ts,
-                "open_interest": oi_value if math.isfinite(oi_value) else oi_amount,
-                "open_interest_ccy": oi_amount,
-                "open_interest_usd": oi_value,
-            }
+            rec = normalize_open_interest_record(
+                symbol=symbol,
+                venue="okx",
+                timestamp_ms=ts,
+                oi_base_ccy=oi_amount if math.isfinite(oi_amount) else None,
+                oi_usd=oi_value if math.isfinite(oi_value) else None,
+            )
+            rows[ts] = rec.to_store_row()
 
         if not rows:
             return pd.DataFrame(columns=OI_HISTORY_COLUMNS)

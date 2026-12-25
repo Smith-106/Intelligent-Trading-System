@@ -111,7 +111,8 @@ def test_dsr_no_trials_fails_closed() -> None:
 
 
 def test_dsr_expected_max_single_trial_fail_closed() -> None:
-    assert dsr_mod._expected_max_sharpe(1) == float("inf")
+    assert dsr_mod._expected_max_sharpe(1) == 0.0
+    assert dsr_mod._expected_max_sharpe(0) == float("inf")
 
 
 def test_pbo_sanitize_wrapper_and_failure_paths() -> None:
@@ -432,8 +433,8 @@ class _IndicatorProbeStrategy:
 
     def generate_signals(self, df):
         self.rsi.compute()  # Attribute.value is Attribute -> hasattr -> 98
-        engine.compute()  # noqa: F821 — deliberate AST probe, never executed
-        IndicatorEngine.compute_all()  # noqa: F821 — deliberate AST probe
+        engine.compute()  # type: ignore[name-defined]  # noqa: F821 — deliberate AST probe
+        IndicatorEngine.compute_all()  # type: ignore[name-defined]  # noqa: F821 — deliberate AST probe
         return df
 
 

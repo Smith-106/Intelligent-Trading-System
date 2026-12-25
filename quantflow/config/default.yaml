@@ -5,7 +5,7 @@
 data:
   parquet_dir: "./data/parquet"        # K线数据存储目录（Hive分区格式）
   duckdb_path: "./data/quantflow.duckdb" # DuckDB 数据库路径（:memory 为内存模式）
-  redis_url: "redis://localhost:6379"   # Redis 连接地址（实时行情缓存）
+  redis_url: "redis://localhost:6379"   # 遗留兼容字段（Redis 容器已于 W1-PR5 退役，保留以兼容旧配置）
   exchange: "okx"                       # 交易所（目前仅支持 okx）
   sandbox: false                        # 是否使用 OKX sandbox（测试网）
   rate_limit: 10                        # API 请求频率限制（次/秒）
@@ -96,6 +96,15 @@ risk:
     min_fills: 20                       # 最短成交笔数
     min_orders: 0                       # 0 = 不单独约束订单数
     require_evidence: true              # promote 时必须提供 paper_evidence
+  # W1-PR3: L5 网关级不可绕过硬风控（默认关闭保 paper/回测零变化；实盘按需开启）
+  hard_limits:
+    enabled: false
+    max_order_notional: 50000.0
+    max_gross_notional: 200000.0
+    price_collar_pct: 0.05
+    daily_loss_limit: -0.05
+    max_drawdown: -0.15
+    max_orders_per_minute: 30
 
 # ==================== 执行层 ====================
 execution:
@@ -131,6 +140,8 @@ state:
   enabled: false                        # 是否启用 checkpoint 恢复（默认关闭）
   checkpoint_dir: "./data/checkpoints"  # checkpoint 存放目录
   checkpoint_interval_minutes: 5        # checkpoint 保存间隔（分钟）
+  wal_path: "./data/oms_wal.sqlite"     # W1-PR3 SQLite WAL 订单日志路径
+  audit_log_path: "./data/audit/decisions.jsonl"  # W1-PR3 9 字段哈希链审计日志路径
 
 # ==================== AI 层 ====================
 # s3-ai-research-pipeline (wave2): RD-Agent 因子挖掘 + 模型注册。

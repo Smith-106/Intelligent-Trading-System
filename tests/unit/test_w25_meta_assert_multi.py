@@ -11,7 +11,7 @@ import pytest
 
 class TestW25aMetaWindow:
     def test_meta_window_writes_run_id_under_baseline4(self, tmp_path: Path) -> None:
-        import scripts.run_baseline4_challenger as b4
+        import scripts.research.run_baseline4_challenger as b4
 
         base = tmp_path / "paper_replay" / "baseline4"
         rc = b4.main(
@@ -37,7 +37,7 @@ class TestW25aMetaWindow:
         assert "baseline3" not in str(out).replace("\\", "/")
 
     def test_meta_refuses_baseline3(self, tmp_path: Path) -> None:
-        import scripts.run_baseline4_challenger as b4
+        import scripts.research.run_baseline4_challenger as b4
 
         bad = tmp_path / "baseline3"
         rc = b4.main(["--meta-window", "--run-id", "x", "--out-dir", str(bad)])

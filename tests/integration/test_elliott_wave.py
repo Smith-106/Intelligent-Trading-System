@@ -13,13 +13,13 @@ from quantflow.indicators.fibonacci import FibonacciCalculator
 from quantflow.indicators.wave_identifier import WaveIdentifier
 from quantflow.indicators.wave_models import AnalysisMode, WaveCount, WavePattern
 from quantflow.indicators.zigzag import PivotDirection, PivotPoint, PivotSequence, ZigZagIndicator
-from quantflow.signal.wave_signal_generator import WaveInvalidationChecker, WaveSignalGenerator
 from quantflow.strategy.elliott_wave_strategy import LiuYudongWaveStrategy
 from quantflow.strategy.research.elliott_wave_backtest import (
     BacktestResult,
     generate_synthetic_wave_data,
     run_backtest,
 )
+from quantflow.strategy.wave_signal_generator import WaveInvalidationChecker, WaveSignalGenerator
 
 
 @pytest.fixture

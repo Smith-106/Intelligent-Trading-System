@@ -11,7 +11,7 @@ from quantflow.indicators.engine import IndicatorEngine
 def _make_ohlcv(n: int = 60) -> pd.DataFrame:
     """Create a simple OHLCV DataFrame for testing."""
     rng = np.random.default_rng(42)
-    close = pd.Series(100.0 + rng.normal(0, 2, n).cumsum())
+    close = pd.Series(100.0 + np.cumsum(rng.normal(0, 2, n)))
     close = close.clip(lower=10)
     return pd.DataFrame(
         {

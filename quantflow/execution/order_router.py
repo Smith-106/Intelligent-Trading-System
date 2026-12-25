@@ -23,10 +23,17 @@ call would have surfaced.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from typing import Any
 
+from quantflow.common.audit import DecisionAuditSink, NullDecisionAuditSink
+from quantflow.common.clock import IdProvider, UuidIdProvider
 from quantflow.common.models import Order, OrderRequest, OrderSide, Position
+from quantflow.common.pretrade import PreTradeCheckRequest, PreTradeHardGuard
 from quantflow.common.validators import POSITION_EPSILON
 from quantflow.execution.gateway_base import GatewayBase
+from quantflow.execution.pretrade_guard import PreTradeRejectedError
+from quantflow.execution.wal import SqliteOrderWal
 
 logger = logging.getLogger(__name__)
 
@@ -41,11 +48,25 @@ class OrderRouter:
     unchanged.
     """
 
-    def __init__(self, gateway: GatewayBase | None = None) -> None:
+    def __init__(
+        self,
+        gateway: GatewayBase | None = None,
+        *,
+        pretrade_guard: PreTradeHardGuard | None = None,
+        wal: SqliteOrderWal | None = None,
+        audit_sink: DecisionAuditSink | None = None,
+        context_provider: Callable[[str], dict[str, Any]] | None = None,
+        id_provider: IdProvider | None = None,
+    ) -> None:
         # arch-017 lazy binding: ExecutionEngine is constructed before its
         # gateway exists (start() builds it), so accept None and rebind via
         # set_gateway — mirroring ExecutionEngine.set_portfolio's pattern.
         self._gateway: GatewayBase | None = gateway
+        self._pretrade_guard: PreTradeHardGuard | None = pretrade_guard
+        self._wal: SqliteOrderWal | None = wal
+        self._audit: DecisionAuditSink = audit_sink or NullDecisionAuditSink()
+        self._context_provider = context_provider
+        self._id_provider: IdProvider = id_provider or UuidIdProvider()
 
     def set_gateway(self, gateway: GatewayBase) -> None:
         """Rebind the gateway after ExecutionEngine.start builds it (arch-017).
@@ -56,26 +77,93 @@ class OrderRouter:
         """
         self._gateway = gateway
 
+    def set_pretrade_guard(self, guard: PreTradeHardGuard | None) -> None:
+        """Attach or replace the unbypassable L5 PreTradeHardGuard."""
+        self._pretrade_guard = guard
+
+    def set_wal(self, wal: SqliteOrderWal | None) -> None:
+        """Attach or replace the crash-safe SQLite WAL journal."""
+        self._wal = wal
+
+    def set_audit_sink(self, audit_sink: DecisionAuditSink) -> None:
+        """Attach or replace the 9-field hash-chained decision audit sink."""
+        self._audit = audit_sink
+
+    def set_context_provider(self, provider: Callable[[str], dict[str, Any]] | None) -> None:
+        """Attach portfolio/mark-price snapshot provider for pre-trade checks."""
+        self._context_provider = provider
+
     @property
     def gateway(self) -> GatewayBase | None:
         return self._gateway
 
     async def route(self, order: Order) -> str:
-        """Dispatch an Order to the gateway and return the exchange order id.
+        """Enforce L5 PreTradeHardGuard, persist WAL intent, then dispatch.
 
-        Raises RuntimeError if no gateway is bound — the same "call start()
-        first" contract ExecutionEngine.submit enforced inline before.
+        Raises RuntimeError if no gateway is bound, or PreTradeRejectedError
+        BEFORE any WAL write / gateway send_order when hard guard rejects.
         """
         if self._gateway is None:
             raise RuntimeError("Gateway not initialized — call start() first")
-        return await self._gateway.send_order(order)
+
+        if self._wal is not None and not (order.client_order_id or order.order_id):
+            generated = self._id_provider.next_id("ORD")
+            order.client_order_id = generated
+            order.params.setdefault("clientOrderId", generated)
+
+        if self._pretrade_guard is not None:
+            ctx = self._context_provider(order.symbol) if self._context_provider is not None else {}
+            req = PreTradeCheckRequest(
+                symbol=order.symbol,
+                side=order.side.value,
+                quantity=float(order.quantity),
+                price=float(order.price or 0.0),
+                reference_price=ctx.get("reference_price"),
+                reduce_only=bool(order.params.get("reduceOnly", False)),
+                strategy_id=order.strategy_id,
+                client_order_id=order.client_order_id or order.order_id,
+                correlation_id=order.correlation_id,
+                current_gross_notional=float(ctx.get("current_gross_notional", 0.0)),
+                current_daily_pnl_pct=float(ctx.get("current_daily_pnl_pct", 0.0)),
+                current_drawdown_pct=float(ctx.get("current_drawdown_pct", 0.0)),
+            )
+            decision = self._pretrade_guard.check(req)
+            if not decision.allowed:
+                raise PreTradeRejectedError(decision)
+
+        if self._wal is not None:
+            self._wal.log_intent(order)
+            self._audit.record(
+                decision="ORDER_INTENT",
+                reason="wal_intent_logged",
+                symbol=order.symbol,
+                strategy_id=order.strategy_id,
+                correlation_id=order.correlation_id,
+                payload={
+                    "client_order_id": order.client_order_id or order.order_id,
+                    "side": order.side.value,
+                    "quantity": order.quantity,
+                    "price": order.price,
+                },
+            )
+
+        exchange_id = await self._gateway.send_order(order)
+        if self._wal is not None:
+            self._wal.mark_dispatched(order.client_order_id or order.order_id, exchange_id)
+        return exchange_id
 
     def build_order(self, request: OrderRequest) -> Order:
         """Construct an Order from an OrderRequest (the shaping concern).
 
         Pure transformation — no side effects. ``params`` is copied so the
         caller's request is not mutated by downstream order.params writes.
+        Propagates ``client_order_id`` (and mirrors to ``params['clientOrderId']``
+        when present) plus ``correlation_id`` (W0-PR2).
         """
+        params = dict(request.params)
+        client_order_id = request.client_order_id or str(params.get("clientOrderId", "") or "")
+        if client_order_id and "clientOrderId" not in params:
+            params["clientOrderId"] = client_order_id
         return Order(
             order_id="",
             symbol=request.symbol,
@@ -84,7 +172,9 @@ class OrderRouter:
             quantity=request.quantity,
             price=request.price,
             strategy_id=request.strategy_id,
-            params=dict(request.params),
+            params=params,
+            client_order_id=client_order_id,
+            correlation_id=request.correlation_id,
         )
 
     def build_close_request(self, position: Position) -> OrderRequest:

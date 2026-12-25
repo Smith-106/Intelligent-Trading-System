@@ -32,8 +32,10 @@ _CN_SYMBOL = {
     "以太": "ETH/USDT",
     "狗狗": "DOGE/USDT",
     "索拉纳": "SOL/USDT",
-    "sol": "SOL/USDT",
 }
+_ASCII_SYMBOL_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(?<![A-Za-z0-9])sol(?![A-Za-z0-9])"), "SOL/USDT"),
+)
 
 _ENTRY_PAT = re.compile(
     r"(?i)(?:entry|进场|入场|开仓|现价|price|@)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)"
@@ -65,7 +67,7 @@ def _normalize_symbol(raw: str, quote: str | None = None) -> str:
 def extract_symbol(text: str) -> tuple[str, float]:
     """Return (symbol, confidence). Empty symbol if none found."""
     for cn, sym in _CN_SYMBOL.items():
-        if cn in text.lower() or cn in text:
+        if cn in text:
             return sym, 0.7
     for pat in _SYMBOL_PATS:
         m = pat.search(text)
@@ -74,6 +76,9 @@ def extract_symbol(text: str) -> tuple[str, float]:
         if pat.groups == 2 and m.lastindex and m.lastindex >= 2:
             return _normalize_symbol(m.group(1), m.group(2)), 0.9
         return _normalize_symbol(m.group(1)), 0.75
+    for pat, sym in _ASCII_SYMBOL_PATS:
+        if pat.search(text):
+            return sym, 0.7
     return "", 0.0
 
 

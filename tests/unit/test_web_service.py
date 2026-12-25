@@ -707,7 +707,7 @@ class TestResultPayload:
         from quantflow.web.service import _result_payload
 
         dates = pd.date_range("2024-01-01", periods=50, freq="D")
-        pd.Series(100.0 + np.random.default_rng(42).normal(0, 1, 50).cumsum(), index=dates)
+        pd.Series(100.0 + np.cumsum(np.random.default_rng(42).normal(0, 1, 50)), index=dates)
         result = BacktestResult(
             strategy_id="test",
             symbol="BTC/USDT",

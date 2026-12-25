@@ -24,8 +24,13 @@ _ALL_SECRET_ENVS = (
     "QUANTFLOW_STATION_TOKEN",
     "TELEGRAM_BOT_TOKEN",
     "LINE_CHANNEL_ACCESS_TOKEN",
+    "LINE_NOTIFY_TOKEN",
     "REDIS_PASSWORD",
+    "QUANTFLOW_REDIS_PASSWORD",
+    "QUANTFLOW_AUDIT_HMAC_KEY",
     "GRAFANA_ADMIN_PASSWORD",
+    "OPENAI_API_KEY",
+    "LITELLM_API_KEY",
 )
 
 
@@ -79,11 +84,17 @@ def test_redacts_bearer_authorization_header(clean_secret_env):
 
 
 def test_redacts_redis_url_password(clean_secret_env):
-    """redis://user:password@host URLs have the password portion scrubbed."""
-    url = "redis://default:s3cret-pw@127.0.0.1:6379/0"
-    redacted = redact_secrets(url)
-    assert "s3cret-pw" not in redacted
-    assert "127.0.0.1:6379" in redacted  # host preserved for diagnostics
+    """redis:// and rediss:// URLs (with or without username) scrub passwords."""
+    for url, secret in [
+        ("redis://default:s3cret-pw@127.0.0.1:6379/0", "s3cret-pw"),
+        ("redis://:bare-pw-123@127.0.0.1:6379/0", "bare-pw-123"),
+        ("rediss://:tls-bare-pw@redis.example.com:6380/0", "tls-bare-pw"),
+        ("rediss://ops:tls-user-pw@redis.example.com:6380/1", "tls-user-pw"),
+    ]:
+        redacted = redact_secrets(url)
+        assert secret not in redacted
+        assert REDACTED_PLACEHOLDER in redacted
+        assert ":63" in redacted  # host/port preserved for diagnostics
 
 
 def test_does_not_mangle_normal_text(clean_secret_env):
@@ -152,7 +163,7 @@ _CREDENTIAL_BEARING_MODULES = (
     "quantflow/execution/kill_switch.py",
     "quantflow/execution/engine.py",
     "quantflow/execution/okx_gateway.py",
-    "quantflow/strategy/engine.py",
+    "quantflow/trading/session.py",
     "quantflow/monitoring/alerts.py",
     "quantflow/monitoring/metrics.py",
     "quantflow/cli/main.py",
@@ -196,7 +207,7 @@ def test_redaction_processor_exists_in_chain() -> None:
 
 
 def test_redaction_processor_scrubs_string_fields() -> None:
-    """Verify _redact_processor sanitizes string values in event dict."""
+    """Verify _redact_processor recursively sanitizes strings, dicts, lists, and tuples."""
     from quantflow.monitoring.logger import _redact_processor
 
     os.environ["OKX_API_KEY"] = "FAKE_OKX_API_KEY_12345"
@@ -205,13 +216,56 @@ def test_redaction_processor_scrubs_string_fields() -> None:
             "event": "Connection failed (key=FAKE_OKX_API_KEY_12345)",
             "level": "error",
             "trade_count": 42,  # non-string field must be untouched
+            "nested": {
+                "url": "rediss://:supersecret@redis.internal:6380/0",
+                "items": ["key=FAKE_OKX_API_KEY_12345", 7],
+                "pair": ("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature", True),
+            },
         }
         result = _redact_processor(None, "error", event_dict)
         assert "FAKE_OKX_API_KEY_12345" not in result["event"]
         assert REDACTED_PLACEHOLDER in result["event"]
         assert result["trade_count"] == 42  # numeric field preserved
+        assert "supersecret" not in result["nested"]["url"]
+        assert REDACTED_PLACEHOLDER in result["nested"]["url"]
+        assert "FAKE_OKX_API_KEY_12345" not in result["nested"]["items"][0]
+        assert result["nested"]["items"][1] == 7
+        assert isinstance(result["nested"]["pair"], tuple)
+        assert "eyJhbGciOiJIUzI1NiJ9" not in result["nested"]["pair"][0]
+        assert result["nested"]["pair"][1] is True
     finally:
         os.environ.pop("OKX_API_KEY", None)
+
+
+@pytest.mark.parametrize("json_format", [True, False])
+def test_setup_logging_redacts_formatted_exception_traceback(
+    clean_secret_env: None, json_format: bool
+) -> None:
+    """W0-PR1: format_exc_info runs BEFORE _redact_processor so exc tracebacks are scrubbed."""
+    import io
+    import logging
+
+    from quantflow.monitoring.logger import setup_logging
+
+    os.environ["OKX_SECRET"] = "TOP_SECRET_EXCHANGE_KEY_999"
+    setup_logging(level="ERROR", json_format=json_format)
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.getLogger().handlers[0].formatter)
+    logging.getLogger().handlers = [handler]
+
+    log = logging.getLogger("quantflow.test.cwe532")
+    try:
+        raise RuntimeError(
+            "gateway failed with TOP_SECRET_EXCHANGE_KEY_999 and redis://:pw999@127.0.0.1:6379/0"
+        )
+    except RuntimeError:
+        log.exception("order_submit_failed")
+
+    output = stream.getvalue()
+    assert "TOP_SECRET_EXCHANGE_KEY_999" not in output
+    assert "pw999" not in output
+    assert REDACTED_PLACEHOLDER in output
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +295,10 @@ class TestRedactionAdversarial:
         assert "Normal log message" in result
 
     def test_redis_url_without_password_not_redacted(self, clean_secret_env: None) -> None:
-        """redis://localhost:6379 (no password) should pass through unchanged."""
-        text = "Connected to redis://localhost:6379/0"
-        result = redact_secrets(text)
-        assert "redis://localhost:6379/0" in result
+        """redis:// and rediss:// without password should pass through unchanged."""
+        for text in (
+            "Connected to redis://localhost:6379/0",
+            "Connected to rediss://localhost:6380/0",
+        ):
+            result = redact_secrets(text)
+            assert text == result

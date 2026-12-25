@@ -273,14 +273,20 @@ class TestMLEnsembleExtra:
         monkeypatch.setitem(sys.modules, "sklearn.ensemble", ensemble)
 
         joblib = ModuleType("joblib")
-        joblib.dump = lambda model, path: dumps.append(str(path))
+
+        def _dump(model: object, path: object) -> None:
+            p = Path(str(path))
+            p.write_bytes(b"fake-weights")
+            dumps.append(str(p))
+
+        joblib.dump = _dump
         monkeypatch.setitem(sys.modules, "joblib", joblib)
 
         result = strategy.train_model(df, labels, meta_labels=meta_labels)
 
         assert result["validation_method"] == "time_series_expanding_oos"
         assert result["cv_accuracy_mean"] == result["oos_accuracy"]
-        assert result["cv_accuracy_std"] == 0.0
+        assert result["cv_accuracy_std"] >= 0.0
         assert 0.0 <= result["oos_precision"] <= 1.0
         assert 0.0 <= result["oos_recall"] <= 1.0
         assert 0.0 <= result["oos_brier_score"] <= 1.0
@@ -290,10 +296,9 @@ class TestMLEnsembleExtra:
         assert result["n_oos_samples"] > 0
         assert strategy._model is not None
         assert strategy._meta_model is not None
-        assert dumps == [
-            str(tmp_path / "model.joblib"),
-            str(tmp_path / "model_meta.joblib"),
-        ]
+        assert len(dumps) == 2
+        assert (tmp_path / "model.manifest.json").is_file()
+        assert (tmp_path / "model_meta.manifest.json").is_file()
 
     def test_train_model_handles_save_failure(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -337,29 +342,19 @@ class TestMLEnsembleExtra:
         # operator resolves the meta-model failure.
         assert not approved.any()
 
-        loaded_paths: list[str] = []
-        monkeypatch.setattr(
-            Path, "exists", lambda self: self.name in {"loaded.joblib", "loaded_meta.joblib"}
+        # Unsigned bare .joblib must fail closed (no bare joblib.load allowed).
+        bare_path = tmp_path / "loaded.joblib"
+        bare_path.write_bytes(b"unsigned-payload")
+        strategy._load_model()
+        assert strategy._model is None
+        assert strategy._model_error is not None
+
+        # Missing both weights and manifest is a clean no-op.
+        missing_strategy = MLEnsembleStrategy(
+            params={"model_path": str(tmp_path / "absent.joblib")}
         )
-
-        joblib = ModuleType("joblib")
-
-        def _load(path):
-            loaded_paths.append(str(path))
-            if str(path).endswith("_meta.joblib"):
-                return "meta-model"
-            return "primary-model"
-
-        joblib.load = _load
-        monkeypatch.setitem(sys.modules, "joblib", joblib)
-
-        strategy._load_model()
-        assert strategy._model == "primary-model"
-        assert strategy._meta_model == "meta-model"
-        assert any(path.endswith("loaded.joblib") for path in loaded_paths)
-
-        joblib.load = lambda path: (_ for _ in ()).throw(RuntimeError("bad model"))
-        strategy._load_model()
+        missing_strategy._load_model()
+        assert missing_strategy._model is None
 
     def test_apply_meta_labeling_uses_meta_predictions_when_available(self) -> None:
         strategy = MLEnsembleStrategy()

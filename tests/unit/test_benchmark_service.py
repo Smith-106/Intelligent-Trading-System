@@ -426,7 +426,7 @@ class TestBenchmarkServiceRuntimeLayer:
         from quantflow.common.models import Bar
         from quantflow.monitoring.sink import create_default_sink
         from quantflow.strategy.base import StrategyBase, StrategyContext
-        from quantflow.strategy.engine import TradingSession
+        from quantflow.trading.session import TradingSession
 
         class TestStrategy(StrategyBase):
             def __init__(self) -> None:

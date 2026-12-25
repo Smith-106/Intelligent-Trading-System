@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -243,7 +244,7 @@ class TestAiTrainTail4:
         assert result.exit_code == 0
         assert "IndicatorEngine features" in result.output
 
-    def test_ai_train_go_with_fee_slip_grid(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_ai_train_go_with_fee_slip_grid(self, tmp_path: Path) -> None:
         """L1369: GO + fee_slip_grid present → skip warning branch."""
         fj = tmp_path / "factors.json"
         fj.write_text(json.dumps({"factors": [{"name": "f1", "formula": "x"}]}), encoding="utf-8")
@@ -324,7 +325,7 @@ class TestAiBypassTail4:
 
 class TestKolIngestTail4:
     def test_kol_poll_no_channel(self) -> None:
-        with patch("scripts.kol_discord_ingest.main", return_value=0):
+        with patch("quantflow.strategy.kol_signals.cli_service.run_kol_ingest", return_value=0):
             result = runner.invoke(app, ["kol-ingest", "poll"])
         assert result.exit_code == 0
         assert "kol-ingest poll done" in result.output

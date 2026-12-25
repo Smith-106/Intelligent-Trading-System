@@ -20,6 +20,7 @@ from typing import Any
 
 import pandas as pd
 from filelock import FileLock
+from filelock import Timeout as FileLockTimeout
 
 from quantflow.common.exceptions import DataError
 from quantflow.common.validators import validate_symbol
@@ -68,19 +69,22 @@ class TradesStore:
             # — in-process thread lock + cross-process FileLock + tmp atomic
             # replace. Concurrent writers previously raced read-merge-write and
             # silently dropped each other's batches; readers could see halves.
-            with partition_lock(path), FileLock(f"{path}.lock", timeout=300):
-                existing = pd.read_parquet(path) if path.exists() else pd.DataFrame()
-                combined = pd.concat([existing, group[list(TRADE_COLS)]], ignore_index=True)
-                combined = combined.drop_duplicates(
-                    subset=["timestamp", "price", "amount", "side"], keep="first"
-                ).sort_values("timestamp")
-                tmp_path = path.with_name(path.name + f".tmp{os.getpid()}")
-                try:
-                    combined.to_parquet(tmp_path, index=False, compression="zstd")
-                    os.replace(tmp_path, path)
-                finally:
-                    with contextlib.suppress(OSError):
-                        Path(tmp_path).unlink(missing_ok=True)
+            try:
+                with partition_lock(path), FileLock(f"{path}.lock", timeout=300):
+                    existing = pd.read_parquet(path) if path.exists() else pd.DataFrame()
+                    combined = pd.concat([existing, group[list(TRADE_COLS)]], ignore_index=True)
+                    combined = combined.drop_duplicates(
+                        subset=["timestamp", "price", "amount", "side"], keep="first"
+                    ).sort_values("timestamp")
+                    tmp_path = path.with_name(path.name + f".tmp{os.getpid()}")
+                    try:
+                        combined.to_parquet(tmp_path, index=False, compression="zstd")
+                        os.replace(tmp_path, path)
+                    finally:
+                        with contextlib.suppress(OSError):
+                            Path(tmp_path).unlink(missing_ok=True)
+            except FileLockTimeout as exc:
+                raise DataError(f"trades partition lock timeout: {path}") from exc
         logger.info("TradesStore saved trades for %s (%d input rows)", symbol, len(df))
         return len(df)
 
@@ -134,13 +138,12 @@ def build_cvd_feature_frame(
     if "timestamp" not in out.columns:
         raise DataError("ohlcv must include timestamp for CVD features")
 
-    has_trades = (
+    if (
         prefer_trades
         and trades is not None
         and not trades.empty
         and all(c in trades.columns for c in ("timestamp", "price", "amount", "side"))
-    )
-    if has_trades:
+    ):
         t = trades.sort_values("timestamp")
         cvd_line = cvd_from_trades(t["price"], t["amount"], t["side"])
         # Align last trade-CVD observed at or before each bar timestamp
@@ -178,9 +181,10 @@ def save_cvd_features(
     trades: pd.DataFrame | None = None,
     *,
     prefer_trades: bool = True,
+    timeframe: str | None = None,
 ) -> pd.DataFrame:
-    """Compute CVD features and write via FeatureStore.save_features."""
+    """Compute CVD features and write via FeatureStore under isolated group='cvd'."""
     frame = build_cvd_feature_frame(ohlcv, trades, prefer_trades=prefer_trades)
     if not frame.empty:
-        feature_store.save_features(symbol, frame)
+        feature_store.save_features(symbol, frame, feature_group="cvd", timeframe=timeframe)
     return frame

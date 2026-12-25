@@ -191,10 +191,10 @@ def classify_impulse(
     # Rule 3: Wave 2 ≠ Wave 4 in pattern (alternation rule - relaxed)
     # Rule 4: Wave 4 does not overlap Wave 1 territory
     if is_bullish:
-        if prices[4] >= prices[1]:  # W4 low >= W1 high → overlap
+        if prices[4] <= prices[1]:  # W4 low <= W1 high → overlap
             return None
     else:
-        if prices[4] <= prices[1]:  # W4 high <= W1 low → overlap
+        if prices[4] >= prices[1]:  # W4 high >= W1 low → overlap
             return None
 
     # Valid impulse — assign labels

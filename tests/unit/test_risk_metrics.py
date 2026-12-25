@@ -38,8 +38,9 @@ class TestConditionalVar:
         returns = pd.Series(np.random.normal(0.001, 0.02, 1000))
         var = value_at_risk(returns)
         cvar = conditional_var(returns)
-        # CVaR magnitude should be >= VaR magnitude (both negative)
-        assert abs(cvar) >= abs(var)
+        # W0-PR3: CVaR and VaR both use signed negative tail-return convention.
+        assert var < 0
+        assert cvar <= var < 0
 
 
 class TestBootstrapCvar:
@@ -66,9 +67,10 @@ class TestBootstrapCvar:
     def test_ci_brackets_point_estimate(self):
         """The point estimate should fall within (or near) the bootstrap CI."""
         res = bootstrap_cvar(self._returns(), n_bootstrap=500, seed=2)
-        # CVaR is a loss MAGNITUDE (positive, matching conditional_var's
-        # -np.mean(r[r<=var]) convention). ci_low is the milder bound,
-        # ci_high the more severe; the full-sample point sits inside.
+        # W0-PR3: CVaR uses signed negative return convention matching VaR
+        # and RiskEngine.calculate_cvar; ci_low is the deeper (more negative)
+        # loss bound and ci_high is the milder (less negative) bound.
+        assert res["point"] < 0
         assert (
             res["ci_low"] <= res["point"] <= res["ci_high"]
             or abs(res["point"] - res["ci_low"]) < 0.01
@@ -77,8 +79,8 @@ class TestBootstrapCvar:
 
     def test_ci_high_is_more_severe_than_ci_low(self):
         res = bootstrap_cvar(self._returns(), n_bootstrap=300, seed=3)
-        # both positive loss magnitudes; ci_high is the deeper loss (> ci_low)
-        assert res["ci_high"] >= res["ci_low"]
+        # Signed negative convention: ci_low <= ci_high < 0 (ci_low is deeper loss).
+        assert res["ci_low"] <= res["ci_high"] < 0
 
     def test_reproducible_with_seed(self):
         a = bootstrap_cvar(self._returns(), n_bootstrap=100, seed=7)
@@ -98,8 +100,8 @@ class TestBootstrapCvar:
         with_nan = pd.Series([0.01, float("nan"), -0.02, 0.04] * 100)
         res = bootstrap_cvar(with_nan, n_bootstrap=50, seed=1)
         assert res["n_bootstrap"] == 50
-        # CVaR is a positive loss magnitude; worst tail here is the -0.02 bars
-        assert res["point"] > 0
+        # Signed negative tail return convention: worst tail is the -0.02 bars.
+        assert res["point"] < 0
 
     def test_wide_ci_for_small_sample_straddles_threshold(self):
         """Small samples should yield a WIDER CI — the diagnostic's whole point."""

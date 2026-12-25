@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
+from quantflow.common.audit import DecisionAuditSink, NullDecisionAuditSink
+from quantflow.common.clock import Clock, IdProvider, SystemClock, UuidIdProvider
 from quantflow.common.event_bus import Event, EventBus
 from quantflow.common.models import (
     Order,
@@ -16,8 +19,10 @@ from quantflow.common.models import (
     OrderStatus,
 )
 from quantflow.common.monitoring_sink import MonitoringSink, NullMonitoringSink
+from quantflow.common.pretrade import DegradationTier, PreTradeHardGuard
 from quantflow.common.redaction import redact_secrets
 from quantflow.common.validators import POSITION_EPSILON
+from quantflow.execution.degradation import DegradationController
 from quantflow.execution.gateway_base import GatewayBase, GatewayError
 from quantflow.execution.kill_switch import KillSwitch
 from quantflow.execution.okx_gateway import OKXGateway
@@ -25,6 +30,7 @@ from quantflow.execution.order_manager import OrderManager
 from quantflow.execution.order_router import OrderRouter
 from quantflow.execution.paper_gateway import PaperGateway
 from quantflow.execution.position_manager import PositionManager
+from quantflow.execution.wal import SqliteOrderWal, WalOrderState
 
 if TYPE_CHECKING:
     from quantflow.signal.portfolio import PortfolioManager
@@ -50,18 +56,41 @@ class ExecutionEngine:
         monitoring_sink: MonitoringSink | None = None,
         portfolio: PortfolioManager | None = None,
         health_monitor: Any | None = None,
+        clock: Clock | None = None,
+        id_provider: IdProvider | None = None,
+        wal: SqliteOrderWal | None = None,
+        pretrade_guard: PreTradeHardGuard | None = None,
+        audit_sink: DecisionAuditSink | None = None,
+        degradation: DegradationController | None = None,
     ) -> None:
         self._gateway = gateway
+        self._clock: Clock = clock or SystemClock()
+        self._id_provider: IdProvider = id_provider or UuidIdProvider()
         # T-s1-04: duck-typed ExchangeHealthMonitor seam forwarded to
         # OKXGateway at start() so REST errors / 50011 / WS disconnects feed
         # the circuit breaker. None = disabled (zero behavior change).
         self._health_monitor = health_monitor
+        self._wal: SqliteOrderWal | None = wal
+        self._audit: DecisionAuditSink = audit_sink or NullDecisionAuditSink(
+            clock=self._clock,
+            id_provider=self._id_provider,
+        )
+        self._degradation: DegradationController | None = degradation
+        self._reconnect_reconcile_pending: bool = False
+        self._last_prices: dict[str, float] = {}
         # ISS-20260723-003: OrderRouter owns gateway dispatch + Order/Request
         # construction (the two order-shaping concerns submit/submit_order/
         # close_position previously inlined). arch-017 lazy binding — the
         # gateway is built by start() after the engine exists, so the router
         # starts unbound and is rebound via set_gateway on start.
-        self._router = OrderRouter(gateway)
+        self._router = OrderRouter(
+            gateway,
+            pretrade_guard=pretrade_guard,
+            wal=self._wal,
+            audit_sink=self._audit,
+            context_provider=self._build_pretrade_context,
+            id_provider=self._id_provider,
+        )
         self._event_bus = event_bus
         self._timeout = timeout
         # ISS-20260723-011 (OBS-M): OrderManager shares the injected sink so
@@ -70,6 +99,8 @@ class ExecutionEngine:
         self._order_mgr = OrderManager(
             timeout=int(timeout),
             monitoring_sink=monitoring_sink,
+            clock=self._clock,
+            id_provider=self._id_provider,
         )
         # L5 PositionManager is a thin delegate over L4 (ISS-20260720-004 Wave 2).
         # When TradingSession constructs the engine before PortfolioManager
@@ -109,20 +140,96 @@ class ExecutionEngine:
         self._portfolio = portfolio
         self._position_mgr.bind_portfolio(portfolio)
 
+    def set_wal(self, wal: SqliteOrderWal | None) -> None:
+        """Inject or replace the SQLite WAL journal."""
+        self._wal = wal
+        self._router.set_wal(wal)
+
+    def set_pretrade_guard(self, guard: PreTradeHardGuard | None) -> None:
+        """Inject or replace the unbypassable L5 PreTradeHardGuard."""
+        self._router.set_pretrade_guard(guard)
+
+    def set_audit_sink(self, audit_sink: DecisionAuditSink) -> None:
+        """Inject or replace the decision audit sink."""
+        self._audit = audit_sink
+        self._router.set_audit_sink(audit_sink)
+
+    def set_degradation(self, degradation: DegradationController | None) -> None:
+        """Inject or replace the 4-tier degradation controller."""
+        self._degradation = degradation
+
+    @property
+    def reconnect_reconcile_pending(self) -> bool:
+        """True after a gateway reconnect until reconciliation clears the freeze."""
+        return self._reconnect_reconcile_pending
+
+    def _on_gateway_reconnect(self) -> None:
+        """Freeze new entries (TIER_2_CANCEL_ONLY) after any exchange reconnect."""
+        self._reconnect_reconcile_pending = True
+        if self._degradation is not None:
+            self._degradation.set_condition(
+                "reconnect_reconcile",
+                DegradationTier.TIER_2_CANCEL_ONLY,
+                "post-reconnect reconciliation pending",
+            )
+        logger.warning(
+            "Gateway reconnected — new entries frozen (TIER_2_CANCEL_ONLY) until reconciliation"
+        )
+
+    def clear_reconnect_freeze(self) -> None:
+        """Lift the post-reconnect CANCEL_ONLY gate after clean reconciliation."""
+        self._reconnect_reconcile_pending = False
+        if self._degradation is not None:
+            self._degradation.clear_condition(
+                "reconnect_reconcile",
+                reason="reconciliation_verified",
+            )
+
+    def _build_pretrade_context(self, symbol: str) -> dict[str, Any]:
+        """Snapshot live reference price, gross notional, daily PnL, drawdown."""
+        ref_px = self._last_prices.get(symbol)
+        if self._portfolio is None:
+            return {"reference_price": ref_px}
+        gross = self._portfolio.total_pending_exposure
+        for pos in self._portfolio.positions.values():
+            mark = pos.current_price if pos.current_price > 0 else pos.entry_price
+            gross += abs(pos.quantity) * mark
+        if ref_px is None:
+            pos_sym = self._portfolio.get_position(symbol)
+            if pos_sym is not None and pos_sym.current_price > 0:
+                ref_px = pos_sym.current_price
+        pf = self._portfolio.portfolio
+        daily_pnl_pct = (
+            (self._portfolio.total_value - pf.daily_baseline) / pf.daily_baseline
+            if (not math.isnan(pf.daily_baseline) and pf.daily_baseline > 0)
+            else 0.0
+        )
+        return {
+            "reference_price": ref_px,
+            "current_gross_notional": gross,
+            "current_daily_pnl_pct": daily_pnl_pct,
+            "current_drawdown_pct": self._portfolio.current_drawdown,
+        }
+
     async def start(
         self, mode: str = "paper", gateway_config: dict[str, Any] | None = None
     ) -> None:
         """Initialize gateway based on mode."""
         if self._gateway is not None:
+            if hasattr(self._gateway, "set_on_reconnect"):
+                self._gateway.set_on_reconnect(self._on_gateway_reconnect)
             await self._gateway.connect(gateway_config)
             await self._maybe_start_order_stream(gateway_config)
             return
 
-        if mode == "paper":
-            self._gateway = PaperGateway(gateway_config)
-        elif mode in ("live", "okx"):
+        if mode in ("live", "okx", "sandbox"):
+            sandbox = (
+                True
+                if mode == "sandbox"
+                else (gateway_config.get("sandbox", True) if gateway_config else True)
+            )
             self._gateway = OKXGateway(
-                sandbox=gateway_config.get("sandbox", True) if gateway_config else True,
+                sandbox=sandbox,
                 # ISS-20260723-005: propagate market_type so connect() defaultType
                 # and query_positions() branch agree on spot vs swap scope.
                 market_type=gateway_config.get("market_type", "spot") if gateway_config else "spot",
@@ -134,8 +241,13 @@ class ExecutionEngine:
                 # REST/WS outcomes feed the circuit breaker (None = disabled).
                 health_monitor=self._health_monitor,
             )
+            if hasattr(self._gateway, "set_on_reconnect"):
+                self._gateway.set_on_reconnect(self._on_gateway_reconnect)
         else:
-            self._gateway = PaperGateway(gateway_config)
+            gw: GatewayBase = PaperGateway(gateway_config)
+            if hasattr(gw, "set_clock"):
+                gw.set_clock(self._clock)
+            self._gateway = gw
 
         # ISS-20260723-003: bind the freshly built gateway to the router so
         # submit()'s route() calls can dispatch (arch-017 lazy binding).
@@ -178,6 +290,15 @@ class ExecutionEngine:
                 # One malformed push must not kill the stream consumer.
                 logger.warning("ws order update skipped: %s", redact_secrets(str(e)))
 
+    async def _emit_event(self, event: Event) -> None:
+        """Emit an event sequentially via ``publish_async`` in replay mode."""
+        if not self._event_bus:
+            return
+        if self._event_bus.deterministic_replay:
+            await self._event_bus.publish_async(event)
+        else:
+            self._event_bus.publish(event)
+
     async def _apply_order_update(self, raw: dict[str, Any]) -> None:
         oid = str(raw.get("id", "") or "")
         if not oid:
@@ -202,24 +323,49 @@ class ExecutionEngine:
             )
             return
 
+        exec_id = str(
+            raw.get("exec_id") or raw.get("tradeId") or (raw.get("info") or {}).get("tradeId") or ""
+        )
+        if self._wal is not None and exec_id:
+            venue = str(raw.get("venue") or getattr(self._gateway, "_exchange_obj_label", "paper"))
+            if not self._wal.record_exec_if_new(venue, exec_id, tracked.client_order_id or oid):
+                logger.info(
+                    "Duplicate execution callback ignored: venue=%s exec_id=%s oid=%s",
+                    venue,
+                    exec_id,
+                    oid,
+                )
+                return
+
         ccxt_status = str(raw.get("status", "") or "").lower()
         if ccxt_status in ("canceled", "cancelled", "expired"):
             self._order_mgr.update(oid, OrderStatus.CANCELLED)
-            if self._event_bus:
-                self._event_bus.publish(
-                    Event(
-                        type=EVENT_ORDER,
-                        data={
-                            "order_id": oid,
-                            "symbol": tracked.symbol,
-                            "side": tracked.side.value,
-                            "status": OrderStatus.CANCELLED.value,
-                        },
-                    )
+            if self._wal is not None:
+                self._wal.mark_terminal(
+                    tracked.client_order_id or oid,
+                    WalOrderState.CANCELLED,
+                    exchange_order_id=oid,
                 )
+            await self._emit_event(
+                Event(
+                    type=EVENT_ORDER,
+                    data={
+                        "order_id": oid,
+                        "symbol": tracked.symbol,
+                        "side": tracked.side.value,
+                        "status": OrderStatus.CANCELLED.value,
+                    },
+                )
+            )
             return
         if ccxt_status == "rejected":
             self._order_mgr.update(oid, OrderStatus.REJECTED)
+            if self._wal is not None:
+                self._wal.mark_terminal(
+                    tracked.client_order_id or oid,
+                    WalOrderState.REJECTED,
+                    exchange_order_id=oid,
+                )
             return
 
         filled_qty = float(raw.get("filled", 0.0) or 0.0)
@@ -232,15 +378,17 @@ class ExecutionEngine:
 
         # Stamp cumulative ccxt values onto the tracked order, then route
         # through _handle_fill (delta application, idempotent by construction).
-        tracked.filled_quantity = filled_qty
+        # Do NOT mutate tracked.status to FILLED before _handle_fill calls
+        # _order_mgr.update() — otherwise OrderManager's terminal-state guard
+        # ignores the transition and leaks the order in _pending (W0-PR2).
+        tracked.filled_quantity = max(tracked.filled_quantity, filled_qty)
         avg_price = float(raw.get("average", 0.0) or 0.0)
         if avg_price > 0:
             tracked.filled_price = avg_price
         fee = raw.get("fee") or {}
         if fee.get("cost") is not None:
-            tracked.fee = float(fee.get("cost") or 0.0)
-        tracked.status = new_status
-        await self._handle_fill(tracked, oid)
+            tracked.fee = max(tracked.fee, float(fee.get("cost") or 0.0))
+        await self._handle_fill(tracked, oid, target_status=new_status)
 
     async def stop(self) -> None:
         """Stop the execution engine and disconnect gateway.
@@ -356,18 +504,17 @@ class ExecutionEngine:
                 side=order.side.value,
                 strategy_id=order.strategy_id,
             )
-            if self._event_bus:
-                self._event_bus.publish(
-                    Event(
-                        type=EVENT_ORDER,
-                        data={
-                            "order_id": order.order_id,
-                            "symbol": order.symbol,
-                            "side": order.side.value,
-                            "status": OrderStatus.REJECTED.value,
-                        },
-                    )
+            await self._emit_event(
+                Event(
+                    type=EVENT_ORDER,
+                    data={
+                        "order_id": order.order_id,
+                        "symbol": order.symbol,
+                        "side": order.side.value,
+                        "status": OrderStatus.REJECTED.value,
+                    },
                 )
+            )
             return order
         order.order_id = exchange_id
 
@@ -387,6 +534,8 @@ class ExecutionEngine:
                 quantity=order.quantity,
                 price=order.price,
                 strategy_id=order.strategy_id,
+                client_order_id=order.client_order_id,
+                correlation_id=order.correlation_id,
             ),
             OrderResult(
                 order_id=exchange_id,
@@ -405,18 +554,17 @@ class ExecutionEngine:
             strategy_id=order.strategy_id,
         )
 
-        if self._event_bus:
-            self._event_bus.publish(
-                Event(
-                    type=EVENT_ORDER,
-                    data={
-                        "order_id": exchange_id,
-                        "symbol": order.symbol,
-                        "side": order.side.value,
-                        "status": order.status.value,
-                    },
-                )
+        await self._emit_event(
+            Event(
+                type=EVENT_ORDER,
+                data={
+                    "order_id": exchange_id,
+                    "symbol": order.symbol,
+                    "side": order.side.value,
+                    "status": order.status.value,
+                },
             )
+        )
 
         # For paper/market orders, gateway fills immediately; OKX REST returns
         # final state for market orders. PARTIAL is reachable when a future ws
@@ -424,18 +572,24 @@ class ExecutionEngine:
         # cumulative filled_quantity below the requested qty.
         if order.status in (OrderStatus.FILLED, OrderStatus.PARTIAL):
             await self._handle_fill(order, exchange_id)
-            # T-s1-02: mirror the applied ledger onto the OrderManager's
-            # tracked copy so the ws path (which reads the tracked order)
-            # computes zero delta for a fill the REST response already
-            # booked — REST/ws double reports stay idempotent.
+            # T-s1-02 / W0-PR2: mirror applied qty + fee ledgers onto the
+            # OrderManager's tracked copy so the ws path computes zero delta
+            # for fills and fees the REST response already booked.
             tracked = self._order_mgr.get_order(exchange_id)
             if tracked is not None and tracked is not order:
                 tracked.applied_filled_qty = order.applied_filled_qty
+                tracked.applied_fee = order.applied_fee
 
         self._record_order_latency(order.symbol, started_at)
         return order
 
-    async def _handle_fill(self, order: Order, exchange_id: str) -> None:
+    async def _handle_fill(
+        self,
+        order: Order,
+        exchange_id: str,
+        *,
+        target_status: OrderStatus | None = None,
+    ) -> None:
         """Apply a FILLED/PARTIAL result to OrderManager + L4 + emit events.
 
         ISS-20260723-007: extracted from ``submit`` so the fill-handling
@@ -443,16 +597,16 @@ class ExecutionEngine:
         event/metric emission) is a named, testable unit instead of a deeply
         nested block inside the submit flow.
 
-        ISS-20260720-004 Wave 4: ccxt/OKX report ``filled`` as a cumulative
-        total; apply only the incremental delta (cumulative - already-applied)
-        to L4 so repeated partial fills do not double-count. POSITION_EPSILON
-        guards a zero delta (e.g. a repeated callback with no new fill).
-        PARTIAL stays non-terminal (OrderManager keeps it pending) so
-        downstream does not mistake a partial for a complete fill.
+        ISS-20260720-004 Wave 4 & W0-PR2: ccxt/OKX report ``filled`` and
+        ``fee`` as cumulative totals; apply only incremental deltas
+        (``filled_quantity - applied_filled_qty`` and
+        ``max(0.0, fee - applied_fee)``) to L4 so repeated partial fills
+        never double-count position quantity or fees.
         """
+        effective_status = target_status or order.status
         self._order_mgr.update(
             exchange_id,
-            order.status,
+            effective_status,
             filled_quantity=order.filled_quantity,
             filled_price=order.filled_price,
             fee=order.fee,
@@ -460,42 +614,76 @@ class ExecutionEngine:
         delta_filled = order.filled_quantity - order.applied_filled_qty
         if delta_filled > POSITION_EPSILON:
             qty_signed = delta_filled if order.side == OrderSide.BUY else -delta_filled
-            # Wave 2: PositionManager delegates to L4; fee is the cumulative
-            # fee reported with this fill. Cash is debited once per delta.
+            delta_fee = max(0.0, order.fee - order.applied_fee)
             self._position_mgr.update_position(
                 order.symbol,
                 qty_signed,
                 order.filled_price,
-                fee=order.fee,
+                fee=delta_fee,
                 strategy_id=order.strategy_id,
             )
             order.applied_filled_qty = order.filled_quantity
+            order.applied_fee = max(order.applied_fee, order.fee)
+
+        if self._wal is not None:
+            wal_key = order.client_order_id or exchange_id
+            if effective_status == OrderStatus.FILLED:
+                self._wal.mark_terminal(
+                    wal_key,
+                    WalOrderState.FILLED,
+                    filled_qty=order.filled_quantity,
+                    filled_price=order.filled_price,
+                    fee=order.fee,
+                    exchange_order_id=exchange_id,
+                )
+            else:
+                self._wal.update_partial(
+                    wal_key,
+                    filled_qty=order.filled_quantity,
+                    filled_price=order.filled_price,
+                    fee=order.fee,
+                )
 
         # FILLED emits the fill event + records the metric; PARTIAL stays
         # non-terminal (OrderManager keeps it pending).
-        if order.status == OrderStatus.FILLED:
+        if effective_status == OrderStatus.FILLED:
+            self._audit.record(
+                decision="ORDER_FILLED",
+                reason="filled",
+                symbol=order.symbol,
+                strategy_id=order.strategy_id,
+                correlation_id=order.correlation_id,
+                payload={
+                    "order_id": exchange_id,
+                    "side": order.side.value,
+                    "filled_quantity": order.filled_quantity,
+                    "filled_price": order.filled_price,
+                    "fee": order.fee,
+                },
+            )
             self._sink.record_order_filled(
                 symbol=order.symbol,
                 side=order.side.value,
                 strategy_id=order.strategy_id,
             )
 
-            if self._event_bus:
-                self._event_bus.publish(
-                    Event(
-                        type=EVENT_FILL,
-                        data={
-                            "order_id": exchange_id,
-                            "symbol": order.symbol,
-                            "side": order.side.value,
-                            "quantity": order.filled_quantity,
-                            "price": order.filled_price,
-                        },
-                    )
+            await self._emit_event(
+                Event(
+                    type=EVENT_FILL,
+                    data={
+                        "order_id": exchange_id,
+                        "symbol": order.symbol,
+                        "side": order.side.value,
+                        "quantity": order.filled_quantity,
+                        "price": order.filled_price,
+                    },
                 )
+            )
 
     def update_market_price(self, symbol: str, price: float) -> None:
         """Update local mark price and propagate it to gateways that need a reference price."""
+        if price > 0:
+            self._last_prices[symbol] = float(price)
         self._position_mgr.update_market_price(symbol, price)
         # Call the declared base method directly (odyssey-improve ARCH-M2):
         # previously getattr/callable duck-typed past the interface into
@@ -548,6 +736,14 @@ class ExecutionEngine:
         success = await self._gateway.cancel_order(order_id, symbol)
         if success:
             self._order_mgr.update(order_id, OrderStatus.CANCELLED)
+            if self._wal is not None:
+                tracked = self._order_mgr.get_order(order_id)
+                wal_key = (tracked.client_order_id or order_id) if tracked else order_id
+                self._wal.mark_terminal(
+                    wal_key,
+                    WalOrderState.CANCELLED,
+                    exchange_order_id=order_id,
+                )
         return success
 
     async def close_position(self, symbol: str) -> Order | None:

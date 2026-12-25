@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from quantflow.common.url_safety import UnsafeUrlError, validate_outbound_url
 from quantflow.strategy.kol_signals.models import AttachmentMeta
 from quantflow.strategy.kol_signals.parser import parse_trade_text
 
@@ -19,6 +20,13 @@ logger = logging.getLogger(__name__)
 
 _CHART_NAME = re.compile(r"(?i)(tradingview|chart|screenshot|tv_|binance|bybit|okx|kline|candl)")
 _IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+ALLOWED_ATTACHMENT_HOSTS: frozenset[str] = frozenset(
+    {
+        "cdn.discordapp.com",
+        "media.discordapp.net",
+    }
+)
+MAX_ATTACHMENT_BYTES: int = 10 * 1024 * 1024  # 10 MiB
 
 
 def is_chart_likely(filename: str = "", content_type: str = "", url: str = "") -> bool:
@@ -38,13 +46,30 @@ def download_attachment(
     *,
     filename: str = "",
     timeout: float = 20.0,
+    max_bytes: int = MAX_ATTACHMENT_BYTES,
+    allowed_hosts: frozenset[str] = ALLOWED_ATTACHMENT_HOSTS,
 ) -> Path | None:
-    """Download attachment to dest_dir. Returns local path or None on failure."""
+    """Download attachment to dest_dir. Returns local path or None on failure.
+
+    Enforces HTTPS, SSRF protection, Discord CDN host allowlist, and a strict
+    response byte cap (default 10 MiB) to prevent SSRF / local-file disclosure
+    and OOM DoS.
+    """
     if not url:
+        return None
+    try:
+        validate_outbound_url(url, require_https=True)
+    except UnsafeUrlError as exc:
+        logger.warning("attachment URL rejected (SSRF guard): %s", exc)
+        return None
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in allowed_hosts:
+        logger.warning("attachment host not in allowlist: %s", host)
         return None
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
-    name = filename or Path(urlparse(url).path).name or "attachment.bin"
+    name = filename or Path(parsed.path).name or "attachment.bin"
     # sanitize
     name = re.sub(r"[^\w.\-]+", "_", name)[:180]
     path = dest / name
@@ -56,10 +81,13 @@ def download_attachment(
             headers={"User-Agent": "QuantFlow-KOL-Ingest/0.1"},
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = resp.read()
+            data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            logger.warning("attachment exceeds max size (%d bytes): %s", max_bytes, host)
+            return None
         path.write_bytes(data)
         return path
-    except Exception as exc:  # pragma: no cover - network
+    except Exception as exc:
         logger.warning("attachment download failed: %s", exc)
         return None
 
@@ -88,8 +116,8 @@ def ocr_image(
         return "", "vision_stub"
     if b in ("auto", "tesseract"):
         try:
-            import pytesseract  # type: ignore
-            from PIL import Image  # type: ignore
+            import pytesseract  # type: ignore[import-not-found]
+            from PIL import Image
 
             text = pytesseract.image_to_string(Image.open(p))
             return (text or "").strip(), "tesseract"
@@ -97,7 +125,7 @@ def ocr_image(
             if b == "tesseract":
                 logger.warning("pytesseract/Pillow not installed")
             return "", "none"
-        except Exception as exc:  # pragma: no cover
+        except Exception as exc:
             logger.warning("tesseract OCR failed: %s", exc)
             return "", "none"
     return "", "none"

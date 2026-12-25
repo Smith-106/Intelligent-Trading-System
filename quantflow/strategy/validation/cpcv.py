@@ -1,12 +1,17 @@
-"""CPCV — Combinatorial Purged Cross-Validation.
+"""CPCV — Combinatorial Purged Cross-Validation (W2-PR3).
 
-Implements the de Prado method for generating multiple backtest paths
-with information leakage prevention via embargo periods.
+Implements Bailey & López de Prado's CPCV with:
+- Purge and embargo coupled to ``max(label_horizon, max_warmup)``
+- Independent evaluation of contiguous OOS/IS segments (never concatenating
+  discontinuous months into a single synthetic price path)
+- Optional in-fold fitting hook (``fold_fit_fn``) so feature pruning / parameter
+  selection happens strictly inside each training fold.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable
 from itertools import combinations
 from typing import Any
@@ -23,11 +28,21 @@ from quantflow.strategy.validation.signal_quality import (
 
 logger = logging.getLogger(__name__)
 SignalFunction = Callable[..., tuple[pd.Series, pd.Series]]
+FoldFitFunction = Callable[[pd.DataFrame], dict[str, Any]]
 
 
 def _sanitize_metric_array(values: list[float]) -> npt.NDArray[np.float64]:
     """Normalize validation metrics to finite floats (delegates to _common)."""
     return sanitize_metric_array(values)
+
+
+def _contiguous_segments(indices: np.ndarray) -> list[np.ndarray]:
+    """Split a sorted integer index array into contiguous runs (no gap stitching)."""
+    if len(indices) == 0:
+        return []
+    ordered = np.sort(indices)
+    breaks = np.where(np.diff(ordered) > 1)[0] + 1
+    return [seg for seg in np.split(ordered, breaks) if len(seg) > 0]
 
 
 def _cpcv_failure_result(
@@ -59,11 +74,16 @@ def split_cpcv(
     n_groups: int = 8,
     n_test_groups: int = 2,
     embargo_pct: float = 0.01,
+    *,
+    label_horizon: int = 0,
+    max_warmup: int = 0,
+    purge_bars: int | None = None,
+    embargo_bars: int | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Generate CPCV train/test index splits.
+    """Generate CPCV train/test index splits with horizon/warmup-coupled purge & embargo.
 
-    Returns list of (train_indices, test_indices) for each combination
-    of test groups. With n_groups=8, n_test_groups=2 → C(8,2)=28 paths.
+    Returns list of ``(train_indices, test_indices)`` for each combination of
+    test groups. With ``n_groups=8, n_test_groups=2`` -> ``C(8,2)=28`` paths.
     """
     if n_bars < 2:
         raise ValueError("CPCV requires at least 2 bars.")
@@ -76,41 +96,104 @@ def split_cpcv(
     if n_bars < n_groups:
         raise ValueError(f"CPCV requires at least {n_groups} bars, got {n_bars}.")
 
-    group_size = n_bars // n_groups
-    if (
-        group_size <= 0
-    ):  # pragma: no cover — unreachable: n_bars >= n_groups guarantees group_size >= 1
-        raise ValueError(
-            f"CPCV group size collapsed to 0 for {n_bars} bars across {n_groups} groups."
-        )
-    # Distribute bars as evenly as possible so group sizes differ by at most 1.
-    # Dumping all remainder bars into the last group biased OOS test sizes
-    # (the last group could be much larger than the others).
     groups = [arr for arr in np.array_split(np.arange(n_bars), n_groups)]
 
-    embargo_bars = max(1, int(n_bars * embargo_pct))
-    splits = []
+    horizon_warmup_floor = max(int(label_horizon), int(max_warmup), 0)
+    pct_embargo = max(1, int(n_bars * embargo_pct)) if embargo_pct > 0.0 else 0
+    eff_embargo = (
+        max(0, int(embargo_bars))
+        if embargo_bars is not None
+        else max(horizon_warmup_floor, pct_embargo)
+    )
+    eff_purge = max(0, int(purge_bars)) if purge_bars is not None else horizon_warmup_floor
+    pre_gap = max(eff_purge, eff_embargo)
+    post_gap = eff_embargo
 
+    splits: list[tuple[np.ndarray, np.ndarray]] = []
     for test_combo in combinations(range(n_groups), n_test_groups):
         test_idx = np.concatenate([groups[i] for i in test_combo])
         train_idx = np.concatenate([groups[i] for i in range(n_groups) if i not in test_combo])
 
-        # Apply embargo: remove train samples within embargo distance of test
-        embargo_mask = np.zeros(len(train_idx), dtype=bool)
-        for t in test_idx:
-            embargo_mask |= np.abs(train_idx - t) <= embargo_bars
-        train_idx = train_idx[~embargo_mask]
-
+        # Apply asymmetric purge (before each test segment) and embargo (after each test segment).
+        excluded = np.zeros(len(train_idx), dtype=bool)
+        for seg in _contiguous_segments(test_idx):
+            seg_start = int(seg[0])
+            seg_end = int(seg[-1])
+            if pre_gap > 0:
+                excluded |= (train_idx >= seg_start - pre_gap) & (train_idx < seg_start)
+            if post_gap > 0:
+                excluded |= (train_idx > seg_end) & (train_idx <= seg_end + post_gap)
+        train_idx = train_idx[~excluded]
         splits.append((train_idx, test_idx))
 
     logger.info(
-        "CPCV: %d groups × %d test = %d paths (embargo=%d bars)",
+        "CPCV: %d groups × %d test = %d paths (purge=%d, embargo=%d bars)",
         n_groups,
         n_test_groups,
         len(splits),
-        embargo_bars,
+        pre_gap,
+        post_gap,
     )
     return splits
+
+
+def _eval_segmented_backtest(
+    engine: Any,
+    close: pd.Series,
+    entries: pd.Series,
+    exits: pd.Series,
+    indices: np.ndarray,
+    *,
+    initial_capital: float,
+    fee: float,
+    strategy_id: str,
+) -> tuple[float, float, float, int, float]:
+    """Evaluate contiguous segments independently without stitching price gaps.
+
+    Returns ``(weighted_sharpe, compounded_return, max_dd, total_trades, weighted_win_rate)``.
+    """
+    segments = _contiguous_segments(indices)
+    if not segments:
+        return float("nan"), float("nan"), float("nan"), 0, float("nan")
+
+    seg_weights: list[float] = []
+    seg_sharpes: list[float] = []
+    compounded = 1.0
+    max_dd = 0.0
+    total_trades = 0
+    weighted_wins = 0.0
+
+    for seg_i, seg in enumerate(segments):
+        seg_close = close.iloc[seg]
+        seg_entries = entries.iloc[seg]
+        seg_exits = exits.iloc[seg]
+        res = engine.run_backtest(
+            seg_close,
+            seg_entries,
+            seg_exits,
+            initial_capital=initial_capital,
+            fee=fee,
+            strategy_id=f"{strategy_id}_seg{seg_i}",
+        )
+        seg_weights.append(float(len(seg)))
+        seg_sharpes.append(float(res.sharpe_ratio))
+        compounded *= 1.0 + float(res.total_return)
+        max_dd = max(max_dd, float(res.max_drawdown))
+        trades = int(res.num_trades)
+        total_trades += trades
+        weighted_wins += float(res.win_rate) * trades
+
+    if len(segments) == 1:
+        win_rate = float(res.win_rate)
+        sharpe = seg_sharpes[0]
+        total_return = float(res.total_return)
+    else:
+        w = np.asarray(seg_weights, dtype=float)
+        sh = np.asarray(seg_sharpes, dtype=float)
+        sharpe = float(np.sum(w * sh) / np.sum(w))
+        total_return = compounded - 1.0
+        win_rate = (weighted_wins / total_trades) if total_trades > 0 else 0.0
+    return sharpe, total_return, max_dd, total_trades, win_rate
 
 
 def cpcv_backtest(
@@ -128,18 +211,30 @@ def cpcv_backtest(
     n_trials: int = 50,
     method: str = "bayesian",
     objective: str = "sharpe",
+    *,
+    label_horizon: int = 0,
+    max_warmup: int = 0,
+    purge_bars: int | None = None,
+    embargo_bars: int | None = None,
+    fold_fit_fn: FoldFitFunction | None = None,
 ) -> dict[str, Any]:
-    """Run CPCV validation: backtest on all OOS paths.
-
-    Returns dict with per-path results and aggregated PBO.
-    """
+    """Run CPCV validation with segmented OOS evaluation (zero cross-gap stitching)."""
     from quantflow.strategy.research.backtest import BacktestEngine
     from quantflow.strategy.research.optimizer import StrategyOptimizer
 
     n_bars = len(close)
     optimized = signal_fn is not None and param_space is not None
     try:
-        splits = split_cpcv(n_bars, n_groups, n_test_groups, embargo_pct)
+        splits = split_cpcv(
+            n_bars,
+            n_groups,
+            n_test_groups,
+            embargo_pct,
+            label_horizon=label_horizon,
+            max_warmup=max_warmup,
+            purge_bars=purge_bars,
+            embargo_bars=embargo_bars,
+        )
     except ValueError as exc:
         logger.warning("CPCV skipped: %s", exc)
         return _cpcv_failure_result(
@@ -154,35 +249,36 @@ def cpcv_backtest(
     quality_rows: list[dict[str, Any]] = []
 
     engine = BacktestEngine()
-    # ISS-20260613-001: avoid full copy — source_data is read-only;
-    # iloc with integer-array indexer already returns a copy in pandas.
     source_data = data if data is not None else pd.DataFrame({"close": close}, index=close.index)
     uses_oos_signal_generation = signal_fn is not None
 
     for i, (train_idx, test_idx) in enumerate(splits):
         train_close = close.iloc[train_idx]
         test_close = close.iloc[test_idx]
-        # ISS-20260613-001: iloc[array] already copies in pandas — drop
-        # the redundant .copy() that doubled per-split memory allocation.
         train_frame = source_data.iloc[train_idx]
-        test_frame = source_data.iloc[test_idx]
         best_params: dict[str, Any] = {}
+
+        if fold_fit_fn is not None:
+            best_params.update(fold_fit_fn(train_frame))
 
         if signal_fn is not None and param_space is not None:
             optimized_signal_fn = signal_fn
             optimized_param_space = param_space
             optimizer = StrategyOptimizer(engine=engine)
+            fixed_fold_params = dict(best_params)
 
             def _train_signal_fn(
                 train_close_slice: pd.Series,
                 train_data: pd.DataFrame = train_frame,
                 train_signal_fn: SignalFunction = optimized_signal_fn,
+                base_params: dict[str, Any] = fixed_fold_params,
                 **params: Any,
             ) -> tuple[pd.Series, pd.Series]:
                 train_slice = train_data.copy()
                 if "close" in train_slice.columns:
                     train_slice["close"] = train_close_slice.to_numpy()
-                generated_entries, generated_exits = train_signal_fn(train_slice, **params)
+                merged = {**base_params, **params}
+                generated_entries, generated_exits = train_signal_fn(train_slice, **merged)
                 return (
                     generated_entries.reindex(train_slice.index).fillna(False).astype(bool),
                     generated_exits.reindex(train_slice.index).fillna(False).astype(bool),
@@ -199,96 +295,104 @@ def cpcv_backtest(
                     fee=fee,
                     objective=objective,
                 )
-                best_params = dict(optimization.get("best_params", {}))
+                best_params.update(dict(optimization.get("best_params", {})))
             except Exception as exc:
                 logger.warning("CPCV path %d train optimization failed: %s", i, exc)
-                best_params = {}
 
+        # Build aligned full-length or segment-local entries/exits cleanly.
         if signal_fn is not None:
+            full_entries = pd.Series(False, index=close.index)
+            full_exits = pd.Series(False, index=close.index)
             try:
-                train_entries, train_exits = signal_fn(train_frame, **best_params)
-                train_entries = train_entries.reindex(train_frame.index).fillna(False).astype(bool)
-                train_exits = train_exits.reindex(train_frame.index).fillna(False).astype(bool)
+                for seg in _contiguous_segments(train_idx):
+                    seg_frame = source_data.iloc[seg]
+                    se, sx = signal_fn(seg_frame, **best_params)
+                    full_entries.iloc[seg] = (
+                        se.reindex(seg_frame.index).fillna(False).astype(bool).to_numpy()
+                    )
+                    full_exits.iloc[seg] = (
+                        sx.reindex(seg_frame.index).fillna(False).astype(bool).to_numpy()
+                    )
             except Exception as exc:
                 logger.warning("CPCV path %d train signal generation failed: %s", i, exc)
-                train_entries = pd.Series(False, index=train_frame.index)
-                train_exits = pd.Series(False, index=train_frame.index)
             try:
-                test_entries, test_exits = signal_fn(test_frame, **best_params)
-                test_entries = test_entries.reindex(test_frame.index).fillna(False).astype(bool)
-                test_exits = test_exits.reindex(test_frame.index).fillna(False).astype(bool)
+                for seg in _contiguous_segments(test_idx):
+                    seg_frame = source_data.iloc[seg]
+                    se, sx = signal_fn(seg_frame, **best_params)
+                    full_entries.iloc[seg] = (
+                        se.reindex(seg_frame.index).fillna(False).astype(bool).to_numpy()
+                    )
+                    full_exits.iloc[seg] = (
+                        sx.reindex(seg_frame.index).fillna(False).astype(bool).to_numpy()
+                    )
             except Exception as exc:
                 logger.warning("CPCV path %d OOS signal generation failed: %s", i, exc)
-                test_entries = pd.Series(False, index=test_frame.index)
-                test_exits = pd.Series(False, index=test_frame.index)
+            eval_entries = full_entries
+            eval_exits = full_exits
         else:
-            train_entries = entries.iloc[train_idx]
-            train_exits = exits.iloc[train_idx]
-            test_entries = entries.iloc[test_idx]
-            test_exits = exits.iloc[test_idx]
+            eval_entries = entries
+            eval_exits = exits
 
-        # In-sample backtest
+        # In-sample segmented backtest (no gap stitching)
         try:
-            is_result = engine.run_backtest(
-                train_close,
-                train_entries,
-                train_exits,
+            is_sh, _is_ret, _is_dd, _is_tr, _is_wr = _eval_segmented_backtest(
+                engine,
+                close,
+                eval_entries,
+                eval_exits,
+                train_idx,
                 initial_capital=initial_capital,
                 fee=fee,
                 strategy_id=f"cpcv_is_{i}",
             )
-            is_sharpes.append(is_result.sharpe_ratio)
+            is_sharpes.append(is_sh)
         except Exception:
-            # ISS-030: failure path returns a value NO legitimate result produces
-            # — NaN, excluded from PBO via the finite mask below. The prior 0.0
-            # was a fail-silent sentinel that biased aggregates (a 0.0 IS never
-            # exceeds OOS, silently lowering the overfitting estimate; a 0.0 OOS
-            # always loses, raising it). See memory antipattern #13.
             is_sharpes.append(float("nan"))
 
-        # Out-of-sample backtest
+        # Out-of-sample segmented backtest (each contiguous OOS block evaluated independently)
+        test_entries = eval_entries.iloc[test_idx]
+        test_exits = eval_exits.iloc[test_idx]
         try:
-            oos_result = engine.run_backtest(
-                test_close,
-                test_entries,
-                test_exits,
+            oos_sh, oos_ret, oos_dd, oos_trades, oos_wr = _eval_segmented_backtest(
+                engine,
+                close,
+                eval_entries,
+                eval_exits,
+                test_idx,
                 initial_capital=initial_capital,
                 fee=fee,
                 strategy_id=f"cpcv_oos_{i}",
             )
-            oos_sharpes.append(oos_result.sharpe_ratio)
+            oos_sharpes.append(oos_sh)
             signal_quality = signal_quality_metrics(
                 test_close,
                 test_entries,
                 test_exits,
-                oos_sharpe=oos_result.sharpe_ratio,
+                oos_sharpe=oos_sh,
             )
             quality_rows.append(signal_quality)
             path_results.append(
                 {
                     "path": i,
-                    "oos_sharpe": oos_result.sharpe_ratio,
-                    "oos_return": oos_result.total_return,
-                    "oos_max_dd": oos_result.max_drawdown,
-                    "oos_trades": oos_result.num_trades,
+                    "oos_sharpe": oos_sh,
+                    "oos_return": oos_ret,
+                    "oos_max_dd": oos_dd,
+                    "oos_trades": oos_trades,
+                    "oos_win_rate": oos_wr,
+                    "n_oos_segments": len(_contiguous_segments(test_idx)),
                     "best_params": best_params,
                     "optimized": optimized,
                     "oos_recomputed": uses_oos_signal_generation,
                     "signal_quality": signal_quality,
-                    "failed": False,
+                    "failed": not math.isfinite(oos_sh),
                 }
             )
         except Exception:
-            # ISS-030: NaN sentinel (excluded from PBO) instead of 0.0.
             oos_sharpes.append(float("nan"))
             signal_quality = signal_quality_metrics(
                 test_close, test_entries, test_exits, oos_sharpe=float("nan")
             )
             quality_rows.append(signal_quality)
-            # ISS-029: unified path_result schema — failure paths carry the
-            # same keys (oos_return/oos_max_dd/oos_trades) as success paths so
-            # downstream consumers (gate best_oos_sharpe, reports) don't hit
-            # KeyError. NaN/0 mark "this path failed".
             path_results.append(
                 {
                     "path": i,
@@ -296,6 +400,8 @@ def cpcv_backtest(
                     "oos_return": float("nan"),
                     "oos_max_dd": float("nan"),
                     "oos_trades": 0,
+                    "oos_win_rate": float("nan"),
+                    "n_oos_segments": len(_contiguous_segments(test_idx)),
                     "best_params": best_params,
                     "optimized": optimized,
                     "oos_recomputed": uses_oos_signal_generation,
@@ -304,22 +410,12 @@ def cpcv_backtest(
                 }
             )
 
-    # ISS-030: PBO is computed over FINITE paths only (NaN failure sentinels
-    # excluded via the finite mask) so a failed path neither inflates nor
-    # deflates the overfitting estimate. nanmean/nanstd/nanmin report only paths
-    # that ran. (sanitize_metric_array is no longer called here — it NaN→0.0's,
-    # which would re-introduce the bias; raw arrays preserve the sentinel.)
     is_raw = np.asarray(is_sharpes, dtype=float)
     oos_raw = np.asarray(oos_sharpes, dtype=float)
     finite = np.isfinite(is_raw) & np.isfinite(oos_raw)
     n_valid_paths = int(finite.sum())
 
-    # PBO: fraction of FINITE paths where IS > OOS (overfitting indicator).
-    # If no path produced finite sharpes, PBO is undefined → fail-closed 1.0
-    # (forces NO-GO) rather than 0.0 (would pass a strategy that never ran).
     pbo = float(np.mean(is_raw[finite] > oos_raw[finite])) if n_valid_paths > 0 else 1.0
-
-    # OOS efficiency (finite paths only)
     if n_valid_paths > 0:
         oos_efficiency = float(np.mean(oos_raw[finite]) / max(float(np.mean(is_raw[finite])), 1e-6))
     else:

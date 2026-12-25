@@ -108,24 +108,40 @@ def audit_compute_features_pit(
     indicator_names: list[str] | None = None,
     raw_store: DataStore,
     meta_store: Any | None = None,
+    timeframe: str | None = None,
 ) -> PITAuditResult:
     """Run FeatureStore.compute_features and audit raw+output timestamps."""
     reasons: list[str] = []
     details: dict[str, Any] = {"symbol": symbol, "cutoff_ms": int(cutoff_ms)}
 
     # Probe raw query independently (same end=cutoff contract)
-    raw = raw_store.query(symbol, end=cutoff_ms)
+    raw = (
+        raw_store.query(symbol, end=cutoff_ms, timeframe=timeframe)
+        if timeframe is not None
+        else raw_store.query(symbol, end=cutoff_ms)
+    )
     raw_audit = audit_frame_no_future(raw, cutoff_ms=cutoff_ms, scope="raw_ohlcv")
     details["raw"] = raw_audit.details
     if not raw_audit.passed:
         reasons.extend(raw_audit.reasons)
 
-    features = feature_store.compute_features(
-        symbol,
-        cutoff_ms,
-        indicator_names or [],
-        raw_store=raw_store,
-        meta_store=meta_store,
+    features = (
+        feature_store.compute_features(
+            symbol,
+            cutoff_ms,
+            indicator_names or [],
+            raw_store=raw_store,
+            meta_store=meta_store,
+            timeframe=timeframe,
+        )
+        if timeframe is not None
+        else feature_store.compute_features(
+            symbol,
+            cutoff_ms,
+            indicator_names or [],
+            raw_store=raw_store,
+            meta_store=meta_store,
+        )
     )
     feat_audit = audit_frame_no_future(features, cutoff_ms=cutoff_ms, scope="features_output")
     details["features"] = feat_audit.details
@@ -165,9 +181,14 @@ def audit_load_features_pit(
     symbol: str,
     end_ms: int,
     start_ms: int | None = None,
+    timeframe: str | None = None,
 ) -> PITAuditResult:
     """Load features with end cutoff and ensure no future rows."""
-    loaded = feature_store.load_features(symbol, start=start_ms, end=end_ms)
+    loaded = (
+        feature_store.load_features(symbol, start=start_ms, end=end_ms, timeframe=timeframe)
+        if timeframe is not None
+        else feature_store.load_features(symbol, start=start_ms, end=end_ms)
+    )
     result = audit_frame_no_future(loaded, cutoff_ms=end_ms, scope="load_features")
     result.details["symbol"] = symbol
     result.details["start_ms"] = start_ms
@@ -183,6 +204,7 @@ def run_pit_audit_suite(
     indicator_names: list[str] | None = None,
     meta_store: Any | None = None,
     also_load: bool = True,
+    timeframe: str | None = None,
 ) -> PITAuditResult:
     """Aggregate compute (+ optional load) audits into one result."""
     reasons: list[str] = []
@@ -194,13 +216,16 @@ def run_pit_audit_suite(
         indicator_names=indicator_names,
         raw_store=raw_store,
         meta_store=meta_store,
+        timeframe=timeframe,
     )
     details["compute"] = compute.to_dict()
     if not compute.passed:
         reasons.extend(compute.reasons)
 
     if also_load:
-        load = audit_load_features_pit(feature_store, symbol=symbol, end_ms=cutoff_ms)
+        load = audit_load_features_pit(
+            feature_store, symbol=symbol, end_ms=cutoff_ms, timeframe=timeframe
+        )
         details["load"] = load.to_dict()
         if not load.passed:
             reasons.extend(load.reasons)

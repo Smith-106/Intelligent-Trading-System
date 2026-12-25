@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -25,20 +26,20 @@ from quantflow.web.session_manager import StationSessionManager
 
 # ------------------------------------------------------------------- history
 class TestHistoryTail:
-    def test_append_research_summary_not_dict(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_append_research_summary_not_dict(self, tmp_path: Path) -> None:
         """L78: summary not a dict → synthesized summary."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         rec = store.append_research_run({"result": {"decision": "GO"}, "summary": "plain"})
         assert rec["record_id"]
 
-    def test_load_workbench_state_non_dict(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_load_workbench_state_non_dict(self, tmp_path: Path) -> None:
         """L144: workbench_state.json exists but data not a dict → None."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         store.save_workbench_state({"a": 1})
         (tmp_path / "h" / "workbench_state.json").write_text("[1,2]", encoding="utf-8")
         assert store.load_workbench_state() is None
 
-    def test_append_triggers_rotate(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_append_triggers_rotate(self, tmp_path: Path) -> None:
         """L169: file exceeds cap → _rotate truncates."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         path = tmp_path / "h" / "session_events.jsonl"
@@ -49,9 +50,7 @@ class TestHistoryTail:
         store.append_session_event({"session_id": "s1", "event_type": "signal"})
         assert path.stat().st_size <= _MAX_JSONL_BYTES
 
-    def test_append_rotate_oserror(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_append_rotate_oserror(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """L170-171: path.stat() OSError → pass."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         monkeypatch.setattr(
@@ -60,12 +59,12 @@ class TestHistoryTail:
         )
         store.append_session_event({"session_id": "s1", "event_type": "signal"})
 
-    def test_list_missing_category(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_list_missing_category(self, tmp_path: Path) -> None:
         """L234: category file missing → []."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         assert store.list_session_events(limit=5, session_id="nope") == []
 
-    def test_list_skips_blank_and_corrupt_lines(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_list_skips_blank_and_corrupt_lines(self, tmp_path: Path) -> None:
         """L245-257: blank/corrupt lines skipped."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         path = tmp_path / "h" / "session_events.jsonl"
@@ -73,7 +72,7 @@ class TestHistoryTail:
         path.write_text("\n{not-json}\n\n", encoding="utf-8")
         assert store.list_session_events(limit=5) == []
 
-    def test_read_tail_multiple_chunks(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_read_tail_multiple_chunks(self, tmp_path: Path) -> None:
         """L269-291: multi-chunk tail read."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         path = tmp_path / "h" / "session_events.jsonl"
@@ -102,7 +101,11 @@ class TestSecurityTail:
                 headers={"Origin": "http://[::1", "Host": "localhost:8080"},
                 app={},
             )
-            resp = await same_origin_guard(request, lambda r: web.Response(text="ok"))
+
+            async def _ok(r: object) -> web.StreamResponse:
+                return web.Response(text="ok")
+
+            resp = await same_origin_guard(request, _ok)
             assert resp.status == 403
 
         import asyncio
@@ -176,7 +179,7 @@ class TestServiceTail:
         assert tag == "demo"
         assert not frame.empty
 
-    def test_save_workbench_state_not_serializable(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_save_workbench_state_not_serializable(self, tmp_path: Path) -> None:
         """L1367-1368: non-serializable payload → ValueError."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         service = StationService(history_store=store)
@@ -211,7 +214,7 @@ class TestAppTail2:
             assert resp.status == 404
 
     def test_create_app_with_dist_dir(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pytest.TempPathFactory
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         """L372-375: dist_dir exists → static route added."""
         from quantflow.web import app as app_mod
@@ -230,7 +233,7 @@ class TestAppTail2:
 class TestSessionManagerTail:
     @pytest.mark.asyncio
     async def test_start_kill_switch_required(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """L167-168: live mode without kill switch → ValueError."""
         from quantflow.common.config import AppConfig
@@ -247,7 +250,7 @@ class TestSessionManagerTail:
             await mgr.start(req)
 
     @pytest.mark.asyncio
-    async def test_snapshot_runtime_none(self, tmp_path: pytest.TempPathFactory) -> None:
+    async def test_snapshot_runtime_none(self, tmp_path: Path) -> None:
         """L322-324: runtime None → empty snapshot."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         mgr = StationSessionManager(history_store=store)
@@ -255,7 +258,7 @@ class TestSessionManagerTail:
         assert snap["session_id"] is None
 
     @pytest.mark.asyncio
-    async def test_stop_with_active_tasks(self, tmp_path: pytest.TempPathFactory) -> None:
+    async def test_stop_with_active_tasks(self, tmp_path: Path) -> None:
         """L246-250 / L263-267: active loop_task + flush_task cancelled."""
         from quantflow.web.session_manager import SessionRuntime, SessionStartRequest
 
@@ -291,7 +294,7 @@ class TestSessionManagerTail:
         assert flush_task.cancelled()
 
     @pytest.mark.asyncio
-    async def test_stop_with_done_tasks(self, tmp_path: pytest.TempPathFactory) -> None:
+    async def test_stop_with_done_tasks(self, tmp_path: Path) -> None:
         """L246-250 / L263-267: loop_task done + flush_task None → skip cancel."""
         from quantflow.web.session_manager import SessionRuntime, SessionStartRequest
 
@@ -327,7 +330,7 @@ class TestSessionManagerTail:
         assert snap["session_id"] == "s3"
 
     @pytest.mark.asyncio
-    async def test_snapshot_with_runtime(self, tmp_path: pytest.TempPathFactory) -> None:
+    async def test_snapshot_with_runtime(self, tmp_path: Path) -> None:
         """L322-324 / L394-395: runtime present → built snapshot; kill_switch None default."""
         from quantflow.web.session_manager import SessionRuntime, SessionStartRequest
 

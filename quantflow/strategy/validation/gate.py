@@ -1,10 +1,13 @@
-"""GO/NO-GO Decision Gate — unified validation pipeline.
+"""GO/NO-GO Decision Gate — unified statistical & benchmark-excess pipeline.
 
-Runs the full validation sequence:
-1. CPCV multi-path validation (PBO < 0.5)
-2. DSR statistical correction (DSR > 0.95)
-3. Walk-Forward OOS efficiency (> 50%)
-All must pass for GO decision.
+Runs the complete anti-overfitting validation sequence:
+1. Optional hash-chained ``TrialLedger`` integrity + honest ``(N_trials, V[{SR_n}])``
+2. Segmented CPCV multi-path validation (PBO < 0.5) + optional multi-strategy CSCV-PBO
+3. Per-bar DSR statistical correction (DSR > 0.95) & per-bar MinTRL diagnostic/gate
+4. Optional Triple-Barrier label quality audit
+5. Purged Walk-Forward OOS efficiency (> 50%, rolling & anchored)
+6. Optional Model-5 Benchmark Excess gate (net of compute/latency/IS drag > 0)
+All enabled checks must pass for GO decision.
 """
 
 from __future__ import annotations
@@ -16,8 +19,21 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from quantflow.common.trial_ledger import TrialLedger
+from quantflow.strategy.research.backtest import BacktestEngine
+from quantflow.strategy.research.benchmark_excess import (
+    buy_hold_equity_from_close,
+    excess_vs_benchmark,
+    gate_beats_benchmark,
+)
+from quantflow.strategy.validation.barriers import (
+    minimum_track_record_length,
+    summarize_triple_barrier_labels,
+    triple_barrier_labels,
+)
 from quantflow.strategy.validation.cpcv import cpcv_backtest
 from quantflow.strategy.validation.dsr import deflated_sharpe_ratio
+from quantflow.strategy.validation.pbo import compute_cscv_pbo
 from quantflow.strategy.validation.wfo import walk_forward_optimization
 
 logger = logging.getLogger(__name__)
@@ -41,6 +57,23 @@ def validation_gate(
     optimize_method: str = "bayesian",
     optimize_objective: str = "sharpe",
     win_rate_threshold: float | None = None,
+    *,
+    trial_ledger: TrialLedger | None = None,
+    strategy_id: str | None = None,
+    symbol: str | None = None,
+    annualize_factor: int = 252,
+    label_horizon: int = 0,
+    max_warmup: int = 0,
+    wfo_purge_bars: int = 0,
+    wfo_embargo_bars: int = 0,
+    require_min_trl: bool = False,
+    strategy_returns_matrix: pd.DataFrame | np.ndarray | None = None,
+    cscv_blocks: int = 8,
+    triple_barrier_config: dict[str, Any] | None = None,
+    benchmark_close: pd.Series | None = None,
+    compute_cost_pct: float = 0.0,
+    latency_cost_pct: float = 0.0,
+    is_drag_pct: float = 0.0,
 ) -> dict[str, Any]:
     """Run the full GO/NO-GO validation pipeline.
 
@@ -51,23 +84,44 @@ def validation_gate(
         "checks": {},
     }
 
-    # Step 1: CPCV
+    effective_n_trials = int(n_trials)
+    ledger_sr_var: float | None = None
+    if trial_ledger is not None:
+        if not trial_ledger.verify_chain():
+            results["decision"] = "NO-GO"
+            results["reason"] = "TrialLedger integrity check failed (hash chain tampered)"
+            results["checks"]["trial_ledger"] = {"passed": False, "chain_valid": False}
+            return results
+        summary = trial_ledger.query_summary(strategy_id=strategy_id, symbol=symbol)
+        effective_n_trials = max(effective_n_trials, summary.n_trials, 1)
+        if summary.sr_variance > 0.0:
+            ledger_sr_var = summary.sr_variance
+        results["checks"]["trial_ledger"] = {
+            "passed": True,
+            "chain_valid": True,
+            "ledger_trials": summary.n_trials,
+            "sr_variance": summary.sr_variance,
+            "effective_n_trials": effective_n_trials,
+        }
+
+    # Step 1: CPCV (segmented OOS, horizon/warmup-coupled purge & embargo)
     logger.info("=== Step 1: CPCV Validation ===")
-    cpcv_result = cpcv_backtest(
-        close,
-        entries,
-        exits,
-        n_groups=cpcv_groups,
-        n_test_groups=cpcv_test_groups,
-        initial_capital=initial_capital,
-        fee=fee,
-        signal_fn=signal_fn,
-        param_space=param_space,
-        data=data,
-        n_trials=optimize_trials,
-        method=optimize_method,
-        objective=optimize_objective,
-    )
+    cpcv_kwargs: dict[str, Any] = {
+        "n_groups": cpcv_groups,
+        "n_test_groups": cpcv_test_groups,
+        "initial_capital": initial_capital,
+        "fee": fee,
+        "signal_fn": signal_fn,
+        "param_space": param_space,
+        "data": data,
+        "n_trials": optimize_trials,
+        "method": optimize_method,
+        "objective": optimize_objective,
+    }
+    if label_horizon > 0 or max_warmup > 0:
+        cpcv_kwargs["label_horizon"] = label_horizon
+        cpcv_kwargs["max_warmup"] = max_warmup
+    cpcv_result = cpcv_backtest(close, entries, exits, **cpcv_kwargs)
     results["checks"]["cpcv"] = cpcv_result
     if not cpcv_result["passed"]:
         results["decision"] = "NO-GO"
@@ -76,13 +130,21 @@ def validation_gate(
         )
         return results
 
-    # Step 2: DSR
-    logger.info("=== Step 2: DSR Validation ===")
-    # ISS-029: best OOS Sharpe ignores failed paths (NaN sentinels). The prior
-    # max() took the largest *finite* value even when some paths failed to 0.0,
-    # which could pair with a DSR exception fallback to pass a fragile strategy.
-    # nanmax skips NaN; if ALL paths failed (no finite Sharpe), fail-closed NO-GO
-    # rather than feeding 0.0 to DSR (0.0 is a plausible legitimate Sharpe).
+    # Optional Step 1b: Multi-strategy (T x M) CSCV-PBO
+    if strategy_returns_matrix is not None:
+        cscv_res = compute_cscv_pbo(
+            strategy_returns_matrix,
+            n_blocks=cscv_blocks,
+            annualize_factor=float(annualize_factor),
+        )
+        results["checks"]["cscv_pbo"] = cscv_res
+        if not cscv_res["passed"]:
+            results["decision"] = "NO-GO"
+            results["reason"] = f"CSCV-PBO={cscv_res['pbo']:.3f} >= 0.5"
+            return results
+
+    # Step 2: Per-bar DSR + MinTRL
+    logger.info("=== Step 2: DSR & MinTRL Validation ===")
     oos_sharpes = np.asarray(
         [p.get("oos_sharpe", float("nan")) for p in cpcv_result["path_results"]],
         dtype=float,
@@ -93,22 +155,56 @@ def validation_gate(
         results["checks"]["dsr"] = {"passed": False, "reason": "no finite oos_sharpe"}
         return results
     best_oos_sharpe = float(np.nanmax(oos_sharpes))
-    dsr_result = deflated_sharpe_ratio(
-        observed_sharpe=best_oos_sharpe,
-        n_trials=n_trials,
-        sample_length=len(close),
-    )
+    dsr_kwargs: dict[str, Any] = {
+        "observed_sharpe": best_oos_sharpe,
+        "n_trials": effective_n_trials,
+        "sample_length": len(close),
+    }
+    if annualize_factor != 252:
+        dsr_kwargs["annualize_factor"] = annualize_factor
+    if ledger_sr_var is not None:
+        dsr_kwargs["sr_variance_trials"] = ledger_sr_var
+    dsr_result = deflated_sharpe_ratio(**dsr_kwargs)
     results["checks"]["dsr"] = dsr_result
     if not dsr_result["passed"]:
         results["decision"] = "NO-GO"
         results["reason"] = f"DSR={dsr_result['dsr']:.4f} < 0.95"
         return results
 
+    min_trl_res = minimum_track_record_length(
+        best_oos_sharpe,
+        annualize_factor=annualize_factor,
+        observed_length=len(close),
+    )
+    results["checks"]["min_trl"] = min_trl_res
+    if require_min_trl and not min_trl_res["passed"]:
+        results["decision"] = "NO-GO"
+        results["reason"] = f"MinTRL={min_trl_res['min_trl']} exceeds sample_length={len(close)}"
+        return results
+
+    # Optional: Triple-Barrier label quality check
+    if triple_barrier_config is not None:
+        tb_labels = triple_barrier_labels(
+            close,
+            profit_take_pct=float(triple_barrier_config.get("profit_take_pct", 0.02)),
+            stop_loss_pct=float(triple_barrier_config.get("stop_loss_pct", 0.02)),
+            max_holding=int(triple_barrier_config.get("max_holding", 20)),
+        )
+        tb_summary = summarize_triple_barrier_labels(tb_labels)
+        results["checks"]["triple_barrier"] = tb_summary
+        if not tb_summary["passed"]:
+            results["decision"] = "NO-GO"
+            results["reason"] = "Triple-barrier produced zero decisive profit/stop events"
+            return results
+
     # Optional: win_rate threshold check
     if win_rate_threshold is not None:
-        avg_wr = sum(p.get("oos_win_rate", 0.5) for p in cpcv_result["path_results"]) / len(
-            cpcv_result["path_results"]
+        wrs = np.asarray(
+            [p.get("oos_win_rate", float("nan")) for p in cpcv_result["path_results"]],
+            dtype=float,
         )
+        finite_wrs = wrs[np.isfinite(wrs)]
+        avg_wr = float(np.mean(finite_wrs)) if len(finite_wrs) > 0 else 0.0
         if avg_wr < win_rate_threshold:
             results["decision"] = "NO-GO"
             results["reason"] = f"CPCV avg win_rate={avg_wr:.3f} < {win_rate_threshold}"
@@ -124,8 +220,15 @@ def validation_gate(
             "passed": True,
         }
 
-    # Step 3: WFO
+    # Step 3: Purged Walk-Forward Validation
     logger.info("=== Step 3: Walk-Forward Validation ===")
+    wfo_extra: dict[str, Any] = {}
+    eff_wfo_purge = max(wfo_purge_bars, label_horizon, max_warmup)
+    if eff_wfo_purge > 0:
+        wfo_extra["purge_bars"] = eff_wfo_purge
+    if wfo_embargo_bars > 0:
+        wfo_extra["embargo_bars"] = wfo_embargo_bars
+
     wfo_rolling = walk_forward_optimization(
         close,
         entries,
@@ -140,6 +243,7 @@ def validation_gate(
         n_trials=optimize_trials,
         method=optimize_method,
         objective=optimize_objective,
+        **wfo_extra,
     )
     results["checks"]["wfo_rolling"] = wfo_rolling
 
@@ -157,10 +261,10 @@ def validation_gate(
         n_trials=optimize_trials,
         method=optimize_method,
         objective=optimize_objective,
+        **wfo_extra,
     )
     results["checks"]["wfo_anchored"] = wfo_anchored
 
-    # Both WFO modes must pass
     if not wfo_rolling["passed"] or not wfo_anchored["passed"]:
         results["decision"] = "NO-GO"
         results["reason"] = (
@@ -169,7 +273,38 @@ def validation_gate(
         )
         return results
 
-    # All checks passed
+    # Step 4 (Optional): Model-5 Benchmark Excess Gate (net of compute/latency/IS drag)
+    if benchmark_close is not None:
+        bt = BacktestEngine().run_backtest(
+            close,
+            entries,
+            exits,
+            initial_capital=initial_capital,
+            fee=fee,
+        )
+        bh_eq = buy_hold_equity_from_close(benchmark_close)
+        excess_rep = excess_vs_benchmark(
+            bt.equity_curve,
+            bh_eq,
+            label=strategy_id or "strategy",
+            benchmark_label="BENCHMARK_HODL",
+            bars_per_year=float(annualize_factor),
+            compute_cost_pct=compute_cost_pct,
+            latency_cost_pct=latency_cost_pct,
+            is_drag_pct=is_drag_pct,
+        )
+        excess_gate = gate_beats_benchmark(excess_rep)
+        results["checks"]["benchmark_excess"] = {
+            **excess_gate,
+            "passed": excess_gate["decision"] == "PASS",
+        }
+        if excess_gate["decision"] != "PASS":
+            results["decision"] = "NO-GO"
+            results["reason"] = (
+                f"Model-5 benchmark net excess={excess_rep.net_excess_return_pct:.4f}% <= 0"
+            )
+            return results
+
     results["decision"] = "GO"
     results["reason"] = "All validation checks passed"
     logger.info("=== VALIDATION GATE: GO ===")

@@ -32,6 +32,10 @@ class ExcessReport:
     information_ratio: float
     beats_benchmark: bool
     cost_drag_note: str = ""
+    compute_cost_pct: float = 0.0
+    latency_cost_pct: float = 0.0
+    is_drag_pct: float = 0.0
+    net_excess_return_pct: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -93,11 +97,21 @@ def excess_vs_benchmark(
     benchmark_label: str = "BTC_HODL",
     bars_per_year: float = BARS_PER_YEAR_1H,
     cost_drag_note: str = "",
+    compute_cost_pct: float = 0.0,
+    latency_cost_pct: float = 0.0,
+    is_drag_pct: float = 0.0,
 ) -> ExcessReport:
-    """Compare two equity curves (same length preferred; truncated to min length)."""
+    """Compare two equity curves with Model-5 net-of-cost excess attribution.
+
+    ``net_excess_return_pct = excess_return_pct - compute_cost_pct - latency_cost_pct - is_drag_pct``
+    """
     s = _as_float_series(strategy_equity)
     b = _as_float_series(benchmark_equity)
     n = int(min(len(s), len(b)))
+    c_cost = max(0.0, float(compute_cost_pct))
+    l_cost = max(0.0, float(latency_cost_pct))
+    i_cost = max(0.0, float(is_drag_pct))
+    total_drag = c_cost + l_cost + i_cost
     if n < 2:
         return ExcessReport(
             label=label,
@@ -113,6 +127,10 @@ def excess_vs_benchmark(
             information_ratio=0.0,
             beats_benchmark=False,
             cost_drag_note=cost_drag_note,
+            compute_cost_pct=c_cost,
+            latency_cost_pct=l_cost,
+            is_drag_pct=i_cost,
+            net_excess_return_pct=-total_drag,
         )
     s = s.iloc[:n].reset_index(drop=True)
     b = b.iloc[:n].reset_index(drop=True)
@@ -122,6 +140,7 @@ def excess_vs_benchmark(
     ss = equity_stats(s, bars_per_year=bars_per_year)
     bs = equity_stats(b, bars_per_year=bars_per_year)
     excess = float(ss["return_pct"] - bs["return_pct"])
+    net_excess = excess - total_drag
     # active returns for IR
     rs = s.pct_change().dropna()
     rb = b.pct_change().dropna()
@@ -144,8 +163,12 @@ def excess_vs_benchmark(
         strategy_sharpe=float(ss["sharpe"]),
         benchmark_sharpe=float(bs["sharpe"]),
         information_ratio=round(ir, 6),
-        beats_benchmark=excess > 0.0,
+        beats_benchmark=net_excess > 0.0,
         cost_drag_note=cost_drag_note,
+        compute_cost_pct=c_cost,
+        latency_cost_pct=l_cost,
+        is_drag_pct=i_cost,
+        net_excess_return_pct=round(net_excess, 6),
     )
 
 
@@ -155,9 +178,14 @@ def gate_beats_benchmark(
     require_positive_excess: bool = True,
     max_dd_not_worse_than_benchmark: bool = False,
 ) -> dict[str, Any]:
-    """Product-style gate: must beat benchmark on total return (default)."""
+    """Model-5 benchmark excess gate: net excess (after compute/latency/IS) > 0."""
+    effective_excess = (
+        report.excess_return_pct
+        if report.net_excess_return_pct is None
+        else report.net_excess_return_pct
+    )
     checks = {
-        "excess_return_gt_0": report.excess_return_pct > 0.0,
+        "excess_return_gt_0": effective_excess > 0.0,
     }
     if max_dd_not_worse_than_benchmark:
         checks["max_dd_le_benchmark"] = (
@@ -166,10 +194,6 @@ def gate_beats_benchmark(
     ok = (
         all(checks.values()) if require_positive_excess else checks.get("max_dd_le_benchmark", True)
     )
-    if require_positive_excess and max_dd_not_worse_than_benchmark:
-        ok = all(checks.values())
-    elif require_positive_excess:
-        ok = bool(checks["excess_return_gt_0"])
     return {
         "decision": "PASS" if ok else "FAIL",
         "checks": checks,

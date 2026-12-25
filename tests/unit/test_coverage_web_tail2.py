@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -17,13 +18,13 @@ from quantflow.web.service import StationService
 
 # ------------------------------------------------------------------ history
 class TestHistoryTail2:
-    def test_truncate_line_oserror(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_truncate_line_oserror(self, tmp_path: Path) -> None:
         """L207-208: read_text OSError → return."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         missing = tmp_path / "h" / "missing.jsonl"
         store._rotate(missing)
 
-    def test_truncate_line_blank_lines(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_truncate_line_blank_lines(self, tmp_path: Path) -> None:
         """L214-215: blank lines skipped."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         path = tmp_path / "h" / "session_events.jsonl"
@@ -32,13 +33,13 @@ class TestHistoryTail2:
         store._rotate(path)
         assert path.exists()
 
-    def test_read_tail_oserror(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_read_tail_oserror(self, tmp_path: Path) -> None:
         """L269-270: stat OSError → []."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         missing = tmp_path / "h" / "missing.jsonl"
         assert store._read_tail_lines(missing, max_lines=10) == []
 
-    def test_read_tail_leading_blank(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_read_tail_leading_blank(self, tmp_path: Path) -> None:
         """L290-291: leading empty line dropped."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         path = tmp_path / "h" / "session_events.jsonl"
@@ -79,14 +80,14 @@ class TestSecurityTail2:
 
 # ------------------------------------------------------------------ service
 class TestServiceTail2:
-    def test_workbench_state_too_large(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_workbench_state_too_large(self, tmp_path: Path) -> None:
         """L1369-1370: payload exceeds byte cap → ValueError."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         service = StationService(history_store=store)
         with pytest.raises(ValueError, match="exceeds"):
             service.save_workbench_state({"big": "x" * (64 * 1024)})
 
-    def test_finite_sum_none_and_bad(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_finite_sum_none_and_bad(self, tmp_path: Path) -> None:
         """L1821-1826: None / non-float values skipped."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
         service = StationService(history_store=store)
@@ -144,7 +145,7 @@ class TestServiceTail2:
         )
         assert summary["decision"] == "PASS"
 
-    def test_validation_history_payload_not_dict(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_validation_history_payload_not_dict(self, tmp_path: Path) -> None:
         """L1347-1355: payload not dict → no normalization."""
         import json as _json
 
@@ -156,7 +157,7 @@ class TestServiceTail2:
         items = service.validation_history(limit=5)
         assert isinstance(items, list)
 
-    def test_research_signal_fn(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_research_signal_fn(self, tmp_path: Path) -> None:
         """L2218-2219: validate() signal_fn invoked for cpcv."""
         from quantflow.web.service import ValidationRequest
 
@@ -218,7 +219,7 @@ class TestServiceTail2:
 # ------------------------------------------------------------------ overview
 class TestOverviewTail2:
     def test_overview_timestamps_empty(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """L963-968: timestamps all NaN → no date_range."""
 
@@ -244,12 +245,12 @@ class TestOverviewTail2:
 
 # ------------------------------------------------------------ data_snapshot
 class TestDataSnapshotTail2:
-    def _service(self, tmp_path: pytest.TempPathFactory) -> StationService:
+    def _service(self, tmp_path: Path) -> StationService:
         store = StationHistoryStore(base_dir=tmp_path / "h")
         return StationService(history_store=store)
 
     def test_data_snapshot_breakdown_not_dict(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """L1049-1062: source_breakdown not dict."""
 
@@ -273,9 +274,7 @@ class TestDataSnapshotTail2:
         result = service.data_snapshot()
         assert result["mode"] == "market"
 
-    def test_data_snapshot_no_ranges(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_data_snapshot_no_ranges(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """L1074-1086: range_start/range_end None."""
         service = self._service(tmp_path)
         overview = {
@@ -298,7 +297,7 @@ class TestDataSnapshotTail2:
         assert result["mode"] == "market"
 
     def test_data_snapshot_hybrid_mode(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """L1137-1158: hybrid mode highlight."""
         service = self._service(tmp_path)
@@ -322,7 +321,7 @@ class TestDataSnapshotTail2:
         assert result["mode"] == "hybrid"
 
     def test_data_snapshot_unknown_mode(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """L1155-1160: mode not in any highlight branch → no extra highlight."""
         service = self._service(tmp_path)
@@ -348,7 +347,7 @@ class TestDataSnapshotTail2:
 
 # --------------------------------------------------------- monitoring_snapshot
 class TestMonitoringSnapshotTail2:
-    def _service(self, tmp_path: pytest.TempPathFactory) -> StationService:
+    def _service(self, tmp_path: Path) -> StationService:
         store = StationHistoryStore(base_dir=tmp_path / "h")
         return StationService(history_store=store)
 
@@ -379,7 +378,7 @@ class TestMonitoringSnapshotTail2:
         }
 
     def test_monitoring_empty_decisions(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """L1530-1535: empty decision + loop exit."""
         service = self._service(tmp_path)
@@ -404,9 +403,7 @@ class TestMonitoringSnapshotTail2:
             )
             assert result["health"]["overall_tone"] == "accent"
 
-    def test_monitoring_no_go_danger(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_monitoring_no_go_danger(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """L1568-1571: NO-GO with health_tone already danger."""
         service = self._service(tmp_path)
         monkeypatch.setattr(service, "overview", lambda: self._overview())
@@ -435,7 +432,7 @@ class TestMonitoringSnapshotTail2:
             assert result["health"]["overall_tone"] == "danger"
 
     def test_monitoring_no_prometheus(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """L1573-1595 / L1694-1725: prometheus_service None."""
         service = self._service(tmp_path)
@@ -461,7 +458,7 @@ class TestMonitoringSnapshotTail2:
             assert result["health"]["overall_tone"] == "accent"
 
     def test_monitoring_no_latest_validation(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """L1646-1669: latest_validation None."""
         service = self._service(tmp_path)
@@ -490,7 +487,7 @@ class TestMonitoringSnapshotTail2:
 # --------------------------------------------------------- execution_snapshot
 class TestExecutionSnapshotTail2:
     def test_execution_hybrid_and_artifact(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """L1966-1969 / L1979-1981 / L2028-2035: custom mode + artifact fallbacks."""
         service = StationService(history_store=StationHistoryStore(base_dir=tmp_path / "h"))

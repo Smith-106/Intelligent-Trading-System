@@ -18,7 +18,7 @@ import pytest
 from quantflow.common.config import AppConfig
 from quantflow.common.models import Bar
 from quantflow.strategy.base import StrategyContext
-from quantflow.strategy.research.paper_replay import (
+from quantflow.trading.replay import (
     GATE_BUILDERS,
     RecordingSink,
     _DirectionGateWrapper,
@@ -230,23 +230,40 @@ async def test_replay_bar_hook_called_per_bar() -> None:
 
 
 def test_direction_gate_wrapper_closed_gate_suppresses() -> None:
+    from quantflow.common.models import Direction
+
     inner = MagicMock()
     inner.name = "mock"
     inner.required_regime = "any"
+    inner._in_position = False
+
+    def _emit_long(temp_ctx: StrategyContext, b: Bar) -> None:
+        temp_ctx.emit_signal(b.symbol, Direction.LONG, strength=0.8, price=b.close, strategy_id="m")
+        inner._in_position = True
+
+    inner.on_bar.side_effect = _emit_long
     allow = pd.Series([False, True, False])
     wrapper = _DirectionGateWrapper(inner, allow)
     ctx = StrategyContext()
     bar = Bar(symbol=SYMBOL, timestamp=1, open=1.0, high=1.0, low=1.0, close=1.0, volume=1.0)
     wrapper.on_init(ctx)
-    wrapper.on_bar(ctx, bar)  # gate closed -> suppressed
-    assert inner.on_bar.call_count == 0
-    wrapper.on_bar(ctx, bar)  # gate open -> delegated
-    assert inner.on_bar.call_count == 1
-    wrapper.on_bar(ctx, bar)  # gate closed again (allow[2] is False)
-    assert inner.on_bar.call_count == 1
+    wrapper.on_bar(
+        ctx, bar
+    )  # gate closed -> inner runs for state, LONG suppressed, _in_position reset
+    assert ctx.flush_signals() == []
+    assert inner._in_position is False
+    wrapper.on_bar(ctx, bar)  # gate open -> LONG emitted to ctx
+    assert len(ctx.flush_signals()) == 1
+    # Now in position: closed gate MUST forward FLAT exit
+    inner.on_bar.side_effect = lambda temp_ctx, b: temp_ctx.emit_signal(
+        b.symbol, Direction.FLAT, strength=0.5, price=b.close, strategy_id="m"
+    )
+    wrapper.on_bar(ctx, bar)  # gate closed (allow[2] is False) -> FLAT forwarded!
+    flushed = ctx.flush_signals()
+    assert len(flushed) == 1 and flushed[0].direction == Direction.FLAT
     # past the end of allow -> open (default True)
     wrapper.on_bar(ctx, bar)
-    assert inner.on_bar.call_count == 2
+    assert len(ctx.flush_signals()) == 1
 
 
 def test_direction_gate_wrapper_generate_signals_delegates() -> None:
@@ -302,7 +319,7 @@ def test_aggregate_empty_curve_uses_capital() -> None:
 
 def test_resolve_strategy_class_research_wave() -> None:
     """Cover the research-only liu_yudong_wave branch of _resolve_strategy_class."""
-    from quantflow.strategy.research.paper_replay import _resolve_strategy_class
+    from quantflow.trading.replay import _resolve_strategy_class
 
     cls = _resolve_strategy_class("liu_yudong_wave")
     assert cls.__name__ == "LiuYudongWaveStrategy"

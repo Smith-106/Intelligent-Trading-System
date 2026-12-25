@@ -19,7 +19,19 @@ from typing import Any
 
 
 class PaperReadinessError(ValueError):
-    """Raised when paper sample/duration thresholds are not met."""
+    """Raised when paper sample/duration thresholds are not met.
+
+    Mid-soak paper readiness failures are retryable: callers MUST keep the
+    candidate in ``STAGE_2_SHADOW`` / ``STATUS_PAPER`` instead of permanently
+    marking it rejected.
+    """
+
+    retryable: bool = True
+
+
+def is_retryable_soak_failure(result: Mapping[str, Any] | None) -> bool:
+    """Return True when a paper readiness check failed due to incomplete soak."""
+    return isinstance(result, Mapping) and not bool(result.get("passed", False))
 
 
 @dataclass(frozen=True)
@@ -95,7 +107,7 @@ def measure_paper_days(evidence: Mapping[str, Any]) -> float | None:
     for key in ("paper_days", "duration_days", "days"):
         if evidence.get(key) is not None:
             try:
-                return float(evidence[key])  # type: ignore[arg-type]
+                return float(evidence[key])
             except (TypeError, ValueError):
                 pass
 
@@ -118,7 +130,7 @@ def measure_fills(evidence: Mapping[str, Any]) -> int | None:
     for key in ("fills", "n_fills", "fill_count", "num_fills"):
         if evidence.get(key) is not None:
             try:
-                return int(evidence[key])  # type: ignore[arg-type]
+                return int(evidence[key])
             except (TypeError, ValueError):
                 pass
     return None
@@ -128,7 +140,7 @@ def measure_orders(evidence: Mapping[str, Any]) -> int | None:
     for key in ("orders", "n_orders", "order_count", "num_orders"):
         if evidence.get(key) is not None:
             try:
-                return int(evidence[key])  # type: ignore[arg-type]
+                return int(evidence[key])
             except (TypeError, ValueError):
                 pass
     return None

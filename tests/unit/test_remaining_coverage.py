@@ -1255,7 +1255,7 @@ class TestEngineRegimeGatingTrending:
     @pytest.mark.asyncio
     async def test_on_bar_trending_allows_trending_strategy(self):
         from quantflow.strategy.base import StrategyBase
-        from quantflow.strategy.engine import TradingSession
+        from quantflow.trading.session import TradingSession
 
         class TrendOnly(StrategyBase):
             def on_init(self, ctx):
@@ -1274,7 +1274,6 @@ class TestEngineRegimeGatingTrending:
 
         with (
             patch.object(session._execution, "start", new_callable=AsyncMock),
-            patch("quantflow.strategy.engine._ensure_metrics_server_started"),
             patch.object(MarketRegimeDetector, "update") as mock_regime,
             patch.object(session._execution, "update_market_price"),
             patch.object(session._signal_gen, "consolidate_signals", return_value=None),
@@ -1296,7 +1295,7 @@ class TestEngineCancelledError:
 
     @pytest.mark.asyncio
     async def test_run_data_loop_cancelled(self):
-        from quantflow.strategy.engine import TradingSession
+        from quantflow.trading.session import TradingSession
 
         config = AppConfig()
         session = TradingSession(config, [])
@@ -1332,7 +1331,6 @@ class TestEngineCancelledError:
             patch.object(session, "check_health"),
             patch.object(session._execution, "check_timeouts"),
             patch.object(session._execution, "start", new_callable=AsyncMock),
-            patch("quantflow.strategy.engine._ensure_metrics_server_started"),
             patch("asyncio.sleep", new_callable=AsyncMock),
         ):
             await session.start(mode="paper")
@@ -1606,21 +1604,6 @@ class TestOptimizerGridValuesRemainder:
 # ===================================================================
 
 
-class TestDataInitGetAttr:
-    """Lines 22-26: quantflow/data/__init__.py __getattr__ for RedisCache."""
-
-    def test_getattr_redis_cache(self):
-        from quantflow.data import RedisCache
-
-        assert RedisCache is not None
-
-    def test_getattr_nonexistent_raises(self):
-        import quantflow.data
-
-        with pytest.raises(AttributeError, match="has no attribute"):
-            _ = quantflow.data.NonExistentAttr
-
-
 class TestRegimeDetectAtrFallback:
     """Line 113 (update) and 166 (detect): atr_percentile = 0.5 when lookback < 5."""
 
@@ -1788,7 +1771,7 @@ class TestEngineRegimeGatingNotTrending:
     @pytest.mark.asyncio
     async def test_on_bar_not_trending_skips_trending_strategy(self):
         from quantflow.strategy.base import StrategyBase
-        from quantflow.strategy.engine import TradingSession
+        from quantflow.trading.session import TradingSession
 
         class TrendOnly(StrategyBase):
             def on_init(self, ctx):
@@ -1807,7 +1790,6 @@ class TestEngineRegimeGatingNotTrending:
 
         with (
             patch.object(session._execution, "start", new_callable=AsyncMock),
-            patch("quantflow.strategy.engine._ensure_metrics_server_started"),
             patch.object(MarketRegimeDetector, "update") as mock_regime,
             patch.object(session._execution, "update_market_price"),
             patch.object(session._signal_gen, "consolidate_signals", return_value=None),

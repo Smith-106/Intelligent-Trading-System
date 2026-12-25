@@ -271,7 +271,6 @@ class TestStationAuthAndCSRF:
     async def test_mutation_token_present_origin_missing_allowed(self):
         """SEC-RV19-002 corollary: valid Bearer + no Origin -> allowed (the
         token proves a non-browser client; browsers never auto-attach it)."""
-        monkeypatch = getattr(self, "_monkeypatch", None)
         import os
 
         old = os.environ.get("QUANTFLOW_STATION_TOKEN")
@@ -423,8 +422,10 @@ class TestStationAuthAndCSRF:
             resp = await self._post(client, "/api/session/stop")
             assert resp.status == 200
 
-    async def test_get_endpoints_not_blocked_by_auth(self, monkeypatch):
-        """Read-only GETs must remain open even when a token is set."""
+    async def test_get_api_endpoints_require_bearer_when_token_set(self, monkeypatch):
+        """W3-PR4: when QUANTFLOW_STATION_TOKEN is set, ALL /api/* GETs require
+        Bearer auth while the SPA shell (/) remains accessible so the UI can
+        open AuthTokenDialog."""
         monkeypatch.setenv("QUANTFLOW_STATION_TOKEN", "secret-token-value-123")
         history_store = StationHistoryStore()
         app = create_app(
@@ -432,8 +433,18 @@ class TestStationAuthAndCSRF:
             session_manager=StationSessionManager(history_store=history_store),
         )
         async with TestClient(TestServer(app)) as client:
-            resp = await client.get("/api/overview")
-            assert resp.status == 200
+            resp_no_auth = await client.get("/api/overview")
+            assert resp_no_auth.status == 401
+            assert "Bearer" in resp_no_auth.headers.get("WWW-Authenticate", "")
+
+            resp_authed = await client.get(
+                "/api/overview",
+                headers={"Authorization": "Bearer secret-token-value-123"},
+            )
+            assert resp_authed.status == 200
+
+            resp_index = await client.get("/")
+            assert resp_index.status == 200
 
 
 class TestRunStationNonLoopbackGuard:

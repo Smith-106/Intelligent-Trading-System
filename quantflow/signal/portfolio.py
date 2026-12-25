@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import logging
-import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
+from quantflow.common.clock import Clock, SystemClock
 from quantflow.common.models import Portfolio, Position, strategy_id_constituents
+from quantflow.common.numeric import decimal_notional, decimal_realized_pnl, to_decimal
 from quantflow.common.validators import POSITION_EPSILON
 
 logger = logging.getLogger(__name__)
@@ -16,12 +17,13 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class PendingEntry:
-    """A single pending exposure reservation (M4-5.1)."""
+    """A single pending exposure reservation (M4-5.1 / W0-PR3)."""
 
     symbol: str
     notional: float
     strategy_id: str
     reserved_at_ms: int
+    original_notional: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +42,13 @@ class PortfolioManager:
     and peak/drawdown tracking for risk engine integration.
     """
 
-    def __init__(self, initial_capital: float = 100000.0) -> None:
+    def __init__(
+        self,
+        initial_capital: float = 100000.0,
+        *,
+        clock: Clock | None = None,
+    ) -> None:
+        self._clock: Clock = clock or SystemClock()
         self._initial_capital = initial_capital
         self._cash = initial_capital
         self._positions: dict[str, Position] = {}
@@ -84,6 +92,16 @@ class PortfolioManager:
     @property
     def current_drawdown(self) -> float:
         return self._current_drawdown
+
+    @property
+    def peak_equity(self) -> float:
+        return self._peak_equity
+
+    def restore_peak_equity(self, peak_equity: float) -> None:
+        """Restore persisted peak equity across restart so drawdown is not reset."""
+        if peak_equity > 0:
+            self._peak_equity = max(float(peak_equity), self.total_value)
+            self._refresh_drawdown()
 
     @property
     def positions(self) -> dict[str, Position]:
@@ -157,13 +175,12 @@ class PortfolioManager:
             return
 
         # Cash follows trade notional directly; fee always reduces equity.
-        # Total cash movement is identical to the prior single-line semantics
-        # (ISS-20260720-004 Wave 1 conservative path: realized is attributed
-        # independently without recomputing cash, so existing cash assertions
-        # hold).
-        self._cash -= quantity_delta * price
+        # W1-PR1: compute cash delta via Decimal boundary to eliminate binary
+        # floating-point accumulation drift across long replays.
+        cash_dec = to_decimal(self._cash) - decimal_notional(price, quantity_delta)
         if fee:
-            self._cash -= fee
+            cash_dec -= to_decimal(fee)
+        self._cash = float(cash_dec)
 
         if existing is None:
             self._positions[symbol] = Position(
@@ -185,7 +202,8 @@ class PortfolioManager:
         if existing.quantity * quantity_delta < 0:
             closing_qty = min(abs(quantity_delta), abs(existing.quantity))
             sign = 1.0 if existing.quantity > 0 else -1.0
-            self._realized_pnl += (price - existing.entry_price) * closing_qty * sign
+            realized_delta = decimal_realized_pnl(existing.entry_price, price, closing_qty, sign)
+            self._realized_pnl = float(to_decimal(self._realized_pnl) + realized_delta)
 
         new_qty = existing.quantity + quantity_delta
         if abs(new_qty) < POSITION_EPSILON:
@@ -220,6 +238,8 @@ class PortfolioManager:
                 # ISS-20260723-002: single-owner unrealized-PnL formula via
                 # Position.with_current_price (shared with PaperGateway).
                 self._positions[symbol] = pos.with_current_price(price)
+        # W0-PR3: refresh drawdown whenever market prices update.
+        self._refresh_drawdown()
 
     def mark_to_market(self, price_feed: dict[str, float]) -> dict[str, float]:
         """Mark all positions to market and return unrealized P&L per symbol."""
@@ -425,8 +445,21 @@ class PortfolioManager:
             symbol=symbol,
             notional=notional,
             strategy_id=strategy_id,
-            reserved_at_ms=int(time.time() * 1000),
+            reserved_at_ms=self._clock.now_ms(),
+            original_notional=notional,
         )
+
+    def rekey_pending(self, old_order_id: str, new_order_id: str) -> None:
+        """Move a pending reservation from local_order_id to exchange order_id (W0-PR3).
+
+        Eliminates ledger key mismatch between TradingSession pre-submit
+        reservations and OrderManager timeout/fill callbacks.
+        """
+        if not new_order_id or old_order_id == new_order_id:
+            return
+        entry = self._pending.pop(old_order_id, None)
+        if entry is not None:
+            self._pending[new_order_id] = entry
 
     def confirm(self, order_id: str) -> None:
         """Release reservation after full fill confirmed.
@@ -437,15 +470,17 @@ class PortfolioManager:
         self._pending.pop(order_id, None)
 
     def partial_confirm(self, order_id: str, cumulative_filled_notional: float) -> None:
-        """Reduce reservation based on cumulative filled notional (M4-5.14).
+        """Reduce reservation based on cumulative filled notional (M4-5.14 / W0-PR3).
 
         Aligns with ccxt cumulative contract: filled_quantity * filled_price
-        gives the cumulative notional; remaining = original - cumulative.
+        gives the cumulative notional; remaining = original_notional - cumulative
+        so repeated partial fills never double-deduct.
         """
         entry = self._pending.get(order_id)
         if entry is None:
             return
-        remaining = entry.notional - cumulative_filled_notional
+        orig = entry.original_notional or entry.notional
+        remaining = orig - cumulative_filled_notional
         if remaining <= POSITION_EPSILON:
             del self._pending[order_id]
         else:
@@ -454,6 +489,7 @@ class PortfolioManager:
                 notional=remaining,
                 strategy_id=entry.strategy_id,
                 reserved_at_ms=entry.reserved_at_ms,
+                original_notional=orig,
             )
 
     def release(self, order_id: str) -> None:
@@ -495,7 +531,7 @@ class PortfolioManager:
         Returns released order_ids for logging/alerting. Called periodically
         as a last-resort guard when cancel+sync both fail (quadrant D).
         """
-        now_ms = int(time.time() * 1000)
+        now_ms = self._clock.now_ms()
         stale = [
             oid
             for oid, entry in self._pending.items()

@@ -208,6 +208,8 @@ class TestWalkForwardOptimizationFunction:
     def test_function_interface_handles_is_and_oos_exceptions(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        import math
+
         close = _close_series(12)
         entries, exits = _signal_series(12)
 
@@ -230,13 +232,23 @@ class TestWalkForwardOptimizationFunction:
 
         monkeypatch.setattr("quantflow.strategy.research.backtest.BacktestEngine", FakeEngine)
 
+        # W2-PR3: default fail_loud=True raises immediately instead of swallowing as 0.0
+        with pytest.raises(RuntimeError, match="is failed"):
+            walk_forward_optimization(
+                close, entries, exits, n_windows=2, mode="rolling", oos_ratio=0.5
+            )
+
+        # Explicit fail_loud=False records NaN & failed=True instead of fabricating 0.0
         result = walk_forward_optimization(
-            close, entries, exits, n_windows=2, mode="rolling", oos_ratio=0.5
+            close, entries, exits, n_windows=2, mode="rolling", oos_ratio=0.5, fail_loud=False
         )
 
         assert result["n_windows"] == 2
-        assert result["window_results"][0]["is_sharpe"] == 0.0
-        assert result["window_results"][0]["oos_sharpe"] == 0.0
+        assert result["failed_windows"] == 1
+        assert result["n_valid_windows"] == 1
+        assert math.isnan(result["window_results"][0]["is_sharpe"])
+        assert math.isnan(result["window_results"][0]["oos_sharpe"])
+        assert result["window_results"][0]["failed"] is True
         assert result["window_results"][0]["oos_trades"] == 0
         assert result["window_results"][1]["oos_return"] == pytest.approx(0.12)
 

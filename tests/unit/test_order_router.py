@@ -146,6 +146,39 @@ def test_build_order_copies_request_fields_and_params() -> None:
     assert "clientOrderId" not in request.params
 
 
+def test_build_order_propagates_client_order_id_and_correlation_id() -> None:
+    """W0-PR2: build_order forwards client_order_id + correlation_id and
+    mirrors client_order_id into params['clientOrderId'] without mutating request."""
+    router = OrderRouter()
+    req_explicit = OrderRequest(
+        symbol="BTC/USDT",
+        side=OrderSide.BUY,
+        order_type="limit",
+        quantity=0.5,
+        price=50000.0,
+        strategy_id="strat-a",
+        client_order_id="cid-123",
+        correlation_id="corr-456",
+    )
+    order_a = router.build_order(req_explicit)
+    assert order_a.client_order_id == "cid-123"
+    assert order_a.params["clientOrderId"] == "cid-123"
+    assert order_a.correlation_id == "corr-456"
+    assert "clientOrderId" not in req_explicit.params
+
+    req_from_params = OrderRequest(
+        symbol="BTC/USDT",
+        side=OrderSide.SELL,
+        order_type="limit",
+        quantity=0.5,
+        price=50000.0,
+        params={"clientOrderId": "cid-param"},
+    )
+    order_b = router.build_order(req_from_params)
+    assert order_b.client_order_id == "cid-param"
+    assert order_b.params["clientOrderId"] == "cid-param"
+
+
 # ---------------------------------------------------------------------------
 # build_close_request — opposing close OrderRequest (reduceOnly)
 # ---------------------------------------------------------------------------

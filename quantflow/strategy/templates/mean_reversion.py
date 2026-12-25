@@ -70,6 +70,7 @@ class MeanReversionStrategy(StrategyBase):
             return
 
         entry_direction, exit_ = self._latest_signal()
+        entered_this_bar = False
         if entry_direction is not None and not self._in_position:
             conditions_met = self._last_entry_conditions
             strength = min(0.4 + 0.25 * conditions_met, 0.9)
@@ -84,6 +85,7 @@ class MeanReversionStrategy(StrategyBase):
             self._entry_direction = entry_direction
             self._entry_price = bar.close
             self._bars_since_entry = 0
+            entered_this_bar = True
         elif exit_ and self._in_position:
             ctx.emit_signal(
                 bar.symbol,
@@ -93,9 +95,12 @@ class MeanReversionStrategy(StrategyBase):
                 strategy_id=self.name,
             )
             self._in_position = False
+            self._entry_direction = None
 
-        # on_bar exit mechanisms: profit target + max holding
-        self._check_position_exits(ctx, bar)
+        # on_bar exit mechanisms: profit target + stop loss + max holding.
+        # Skip on entry bar so a freshly opened position is not closed on bar 0.
+        if self._in_position and not entered_this_bar:
+            self._check_position_exits(ctx, bar)
 
     def _latest_signal(self) -> tuple[Direction | None, bool]:
         """Compute the latest event-mode signal without rebuilding a DataFrame."""
@@ -117,6 +122,20 @@ class MeanReversionStrategy(StrategyBase):
         long_count = int(vol_ok) + int(rsi < self._rsi_oversold) + int(close < bb_lower)
         short_count = int(vol_ok) + int(rsi > self._rsi_overbought) + int(close > bb_upper)
 
+        long_exit = (close > bb_upper * 0.98) and (rsi > self._exit_rsi_overbought)
+        short_exit = (close < bb_lower * 1.02) and (rsi < self._exit_rsi_oversold)
+
+        # W0-PR4: when holding an open position, gate exit strictly by the held
+        # direction so a LONG is never killed by short_exit (or masked by a
+        # simultaneous opposite-side entry count) and vice versa.
+        if self._in_position:
+            if self._entry_direction == Direction.LONG:
+                self._last_entry_conditions = 0
+                return None, long_exit
+            if self._entry_direction == Direction.SHORT:
+                self._last_entry_conditions = 0
+                return None, short_exit
+
         if long_count >= self._min_conditions:
             self._last_entry_conditions = long_count
             return Direction.LONG, False
@@ -124,16 +143,6 @@ class MeanReversionStrategy(StrategyBase):
             self._last_entry_conditions = short_count
             return Direction.SHORT, False
 
-        # Exit: no vol_ok requirement — reversals occur on low volume.
-        # Direction-aware: a LONG (entered at the lower band) exits when price
-        # reverts up toward the opposite band; a SHORT (entered at the upper
-        # band) exits when price reverts down toward the lower band. Exiting a
-        # short only when price falls BELOW the lower band (the old logic)
-        # would require continuation, not mean reversion, and made short exits
-        # near-impossible. This signal-series exit is OR-combined across both
-        # directions; the per-position exits below refine it on_bar.
-        long_exit = (close > bb_upper * 0.98) and (rsi > self._exit_rsi_overbought)
-        short_exit = (close < bb_lower * 1.02) and (rsi < self._exit_rsi_oversold)
         exit_ = long_exit or short_exit
         self._last_entry_conditions = 0
         return None, exit_
@@ -176,14 +185,13 @@ class MeanReversionStrategy(StrategyBase):
         short_entries = short_count >= self._min_conditions
         entries = long_entries | short_entries
 
-        # Direction-aware exits: longs (entered at lower band) exit on upward
-        # reversion toward the upper band; shorts (entered at upper band) exit
-        # on downward reversion toward the lower band. The old logic exited a
-        # short only when price fell BELOW the lower band (continuation), which
-        # made short exits near-impossible.
+        # Direction-aware exits (W0-PR4): track active position direction
+        # causally so a LONG entered at the lower band is NOT immediately exited
+        # by short_exit (close < bb_lower*1.02 & rsi < 40) and a SHORT entered
+        # at the upper band is NOT exited by long_exit. When flat, retain
+        # (long_exit | short_exit) for parity with stateless _latest_signal().
         long_exit = (close > bb_upper * 0.98) & (rsi > self._exit_rsi_overbought)
         short_exit = (close < bb_lower * 1.02) & (rsi < self._exit_rsi_oversold)
-        exits = long_exit | short_exit
 
         # Profit target exit — direction-aware
         long_profit_exits = profit_target_exit(
@@ -192,8 +200,6 @@ class MeanReversionStrategy(StrategyBase):
         short_profit_exits = profit_target_exit(
             close, short_entries, self._profit_take_pct, self._max_holding_bars, direction=-1
         )
-        profit_exits = long_profit_exits | short_profit_exits
-        exits = exits | profit_exits
 
         # Stop loss exit — direction-aware (ISS-20260720-003)
         if self._stop_loss_pct > 0.0:
@@ -203,7 +209,36 @@ class MeanReversionStrategy(StrategyBase):
             short_stop_exits = self._stop_loss_exit_series(
                 close, short_entries, self._stop_loss_pct, direction=-1
             )
-            exits = exits | long_stop_exits | short_stop_exits
+        else:
+            long_stop_exits = pd.Series(False, index=df.index, dtype=bool)
+            short_stop_exits = pd.Series(False, index=df.index, dtype=bool)
+
+        exits = pd.Series(False, index=df.index, dtype=bool)
+        active_dir = 0  # 0=flat, 1=LONG, -1=SHORT
+        for i in range(len(df)):
+            if active_dir == 0:
+                if bool(long_entries.iloc[i]):
+                    active_dir = 1
+                elif bool(short_entries.iloc[i]):
+                    active_dir = -1
+                elif bool(long_exit.iloc[i]) or bool(short_exit.iloc[i]):
+                    exits.iloc[i] = True
+            elif active_dir == 1:
+                if (
+                    bool(long_exit.iloc[i])
+                    or bool(long_profit_exits.iloc[i])
+                    or bool(long_stop_exits.iloc[i])
+                ):
+                    exits.iloc[i] = True
+                    active_dir = 0
+            else:
+                if (
+                    bool(short_exit.iloc[i])
+                    or bool(short_profit_exits.iloc[i])
+                    or bool(short_stop_exits.iloc[i])
+                ):
+                    exits.iloc[i] = True
+                    active_dir = 0
 
         return entries.fillna(False), exits.fillna(False)
 
@@ -273,6 +308,7 @@ class MeanReversionStrategy(StrategyBase):
                     bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
                 )
                 self._in_position = False
+                self._entry_direction = None
                 return
         elif self._entry_direction == Direction.SHORT:
             target_price = self._entry_price * (1.0 - self._profit_take_pct)
@@ -281,6 +317,7 @@ class MeanReversionStrategy(StrategyBase):
                     bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
                 )
                 self._in_position = False
+                self._entry_direction = None
                 return
 
         # Stop loss exit — direction-aware (ISS-20260720-003)
@@ -296,6 +333,7 @@ class MeanReversionStrategy(StrategyBase):
                         strategy_id=self.name,
                     )
                     self._in_position = False
+                    self._entry_direction = None
                     return
             elif self._entry_direction == Direction.SHORT:
                 stop_price = self._entry_price * (1.0 + self._stop_loss_pct)
@@ -308,6 +346,7 @@ class MeanReversionStrategy(StrategyBase):
                         strategy_id=self.name,
                     )
                     self._in_position = False
+                    self._entry_direction = None
                     return
 
         # Max holding bars exit
@@ -316,6 +355,7 @@ class MeanReversionStrategy(StrategyBase):
                 bar.symbol, Direction.FLAT, strength=0.5, price=bar.close, strategy_id=self.name
             )
             self._in_position = False
+            self._entry_direction = None
 
     def _bars_to_df(self) -> pd.DataFrame:
         if not self._bars:

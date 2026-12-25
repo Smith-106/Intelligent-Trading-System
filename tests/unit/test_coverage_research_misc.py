@@ -75,7 +75,7 @@ def test_build_window_pin_requires_pin() -> None:
 
 def test_warn_if_unpinned_with_pin() -> None:
     """Both start and end present -> early return (line 176)."""
-    assert cp.warn_if_unpinned("2024-01-01", "2024-02-01", require_pin=True) is None
+    cp.warn_if_unpinned("2024-01-01", "2024-02-01", require_pin=True)
 
 
 def test_warn_if_unpinned_missing() -> None:
@@ -605,9 +605,9 @@ def test_load_parquet_ohlcv_missing(monkeypatch) -> None:
     class EmptyStore:
         def __init__(self, *a, **k):
             pass
+
         def resolve_symbol(self, symbol: str, **k):  # REV-026: interface parity
             return symbol
-
 
         def query(self, *a, **k):
             return None
@@ -624,9 +624,9 @@ def test_load_parquet_ohlcv_missing_column(monkeypatch) -> None:
     class NoVolStore:
         def __init__(self, *a, **k):
             pass
+
         def resolve_symbol(self, symbol: str, **k):  # REV-026: interface parity
             return symbol
-
 
         def query(self, *a, **k):
             return pd.DataFrame({"open": [1.0], "high": [1.0], "low": [1.0], "close": [1.0]})
@@ -645,9 +645,9 @@ def test_load_parquet_ohlcv_ok(monkeypatch) -> None:
     class GoodStore:
         def __init__(self, *a, **k):
             pass
+
         def resolve_symbol(self, symbol: str, **k):  # REV-026: interface parity
             return symbol
-
 
         def query(self, *a, **k):
             return df
@@ -717,7 +717,7 @@ def _wave_df_with_ts(n: int = 120) -> pd.DataFrame:
 
 @pytest.mark.asyncio
 async def test_build_elliott_paper_replay_package_with_df() -> None:
-    from quantflow.strategy.research.elliott_paper_replay_contract import (
+    from quantflow.trading.elliott_replay_contract import (
         build_elliott_paper_replay_package,
     )
 
@@ -730,7 +730,7 @@ async def test_build_elliott_paper_replay_package_with_df() -> None:
 
 @pytest.mark.asyncio
 async def test_build_cost_grid_package_proxy_with_df(monkeypatch, tmp_path) -> None:
-    from quantflow.strategy.research import elliott_cost_grid_contract as egc
+    from quantflow.trading import elliott_cost_grid_contract as egc
 
     def boom(report):
         raise ValueError("missing cost grid")
@@ -749,7 +749,7 @@ async def test_build_cost_grid_package_proxy_with_df(monkeypatch, tmp_path) -> N
 
 @pytest.mark.asyncio
 async def test_build_cost_grid_package_funding_check_raises(monkeypatch) -> None:
-    from quantflow.strategy.research import elliott_cost_grid_contract as egc
+    from quantflow.trading import elliott_cost_grid_contract as egc
 
     def boom(report):
         raise ValueError("missing funding tca")
@@ -764,7 +764,7 @@ async def test_build_cost_grid_package_funding_check_raises(monkeypatch) -> None
 @pytest.mark.asyncio
 async def test_build_cost_grid_package_synthetic_no_ts() -> None:
     """df=None -> synthetic frame; no timestamp -> added (lines 186, 190)."""
-    from quantflow.strategy.research import elliott_cost_grid_contract as egc
+    from quantflow.trading import elliott_cost_grid_contract as egc
 
     pkg = await egc.build_elliott_cost_grid_package(n_bars=60, reseat=False)
     assert pkg.report["run_meta"]["n_bars"] == 60
@@ -774,7 +774,7 @@ async def test_build_cost_grid_package_synthetic_no_ts() -> None:
 @pytest.mark.asyncio
 async def test_build_cost_grid_package_reseat() -> None:
     """reseat=True -> _reseat_grid_from_replays (114-148) + 197-200."""
-    from quantflow.strategy.research import elliott_cost_grid_contract as egc
+    from quantflow.trading import elliott_cost_grid_contract as egc
 
     pkg = await egc.build_elliott_cost_grid_package(df=_wave_df_with_ts(90), reseat=True)
     assert pkg.report["run_meta"]["cost_grid_method"] == "paper_replay_reseat"

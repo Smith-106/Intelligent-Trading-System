@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,7 +16,6 @@ from quantflow.common.config import AppConfig
 from quantflow.common.models import Bar
 from quantflow.strategy.auto_loop import _metric_summary
 from quantflow.strategy.elliott_wave_strategy import LiuYudongWaveStrategy
-from quantflow.strategy.engine import TradingSession
 from quantflow.strategy.model_registry import ModelRegistry
 from quantflow.strategy.rd_agent import RDAgentRunner, load_discovered_factors
 from quantflow.strategy.validation.causal_preflight import run_causal_preflight
@@ -29,6 +29,7 @@ from quantflow.strategy.validation.paper_readiness import (
 from quantflow.strategy.validation.promotion_path import extract_data_fingerprint
 from quantflow.strategy.validation.recursive import scan_recursive
 from quantflow.strategy.validation.wfo import WalkForwardOptimization
+from quantflow.trading.session import TradingSession
 
 
 # ------------------------------------------------------------ causal_preflight
@@ -115,7 +116,7 @@ class TestRdAgentTail3:
         factors = agent.discover_factors(df)
         assert isinstance(factors, list)
 
-    def test_load_factors_empty_name_skipped(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_load_factors_empty_name_skipped(self, tmp_path: Path) -> None:
         """L503-499: factor with empty name skipped."""
         p = tmp_path / "factors.json"
         p.write_text(
@@ -166,7 +167,7 @@ class TestCpcvTail3:
 
 # ---------------------------------------------------------------- model_registry
 class TestModelRegistryTail3:
-    def test_promote_to_live_without_evidence(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_promote_to_live_without_evidence(self, tmp_path: Path) -> None:
         """L213-215: evidence None → no paper_evidence write."""
         reg = ModelRegistry(tmp_path / "r", paper_readiness=PaperReadinessConfig(enabled=False))
         reg.register("m1", "Cls", "h", {"passed": True, "decision": "GO"})
@@ -247,10 +248,11 @@ class TestElliottWaveTail3:
         assert len(s._bar_rows) >= 20
 
     def test_on_bar_exit_signal_emits_flat(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """L162-117: exits True on last bar → FLAT emit, elif skipped."""
+        """L162-171: exits True on last bar → FLAT emit via ctx.emit_signal."""
+        from quantflow.strategy.base import StrategyContext
+
         s = LiuYudongWaveStrategy()
-        emitted: list[Any] = []
-        monkeypatch.setattr(s, "emit_signal", lambda sig: emitted.append(sig), raising=False)
+        ctx = StrategyContext()
         monkeypatch.setattr(
             s,
             "generate_signals",
@@ -265,7 +267,8 @@ class TestElliottWaveTail3:
             ),
         )
         for bar in self._bars():
-            s.on_bar(SimpleNamespace(), bar)
+            s.on_bar(ctx, bar)
+        emitted = ctx.flush_signals()
         assert len(emitted) >= 1
         assert emitted[0].direction.name == "FLAT"
 

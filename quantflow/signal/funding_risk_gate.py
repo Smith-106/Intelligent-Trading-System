@@ -19,6 +19,7 @@ Default posture: gate **off** (zero behavior change).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -58,7 +59,8 @@ def evaluate_funding_risk(
         max_abs: absolute threshold; breach when ``abs(rate) > max_abs``.
         symbol: optional label for logs/events.
     """
-    thr = max(0.0, float(max_abs))
+    raw_thr = float(max_abs)
+    thr = max(0.0, raw_thr) if math.isfinite(raw_thr) else float("nan")
     if not enabled:
         return FundingRiskDecision(
             blocked=False,
@@ -78,6 +80,14 @@ def evaluate_funding_risk(
             symbol=symbol,
         )
     rate = float(funding_rate)
+    if not math.isfinite(rate) or not math.isfinite(thr):
+        return FundingRiskDecision(
+            blocked=True,
+            reason=f"{REASON}:non_finite_rate",
+            funding_rate=rate,
+            threshold=thr,
+            symbol=symbol,
+        )
     if abs(rate) > thr:
         return FundingRiskDecision(
             blocked=True,

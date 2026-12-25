@@ -135,9 +135,11 @@ class BinanceArchiveFetcher:
         if csv_bytes is None:
             return pd.DataFrame(columns=KLINE_COLUMNS)
 
+        first_line = csv_bytes.split(b"\n", 1)[0].strip()
+        has_header = bool(first_line) and not first_line[:1].isdigit()
         raw = pd.read_csv(
             io.BytesIO(csv_bytes),
-            header=None,
+            header=0 if has_header else None,
             names=_BINANCE_KLINE_HEADER,
         )
         df = pd.DataFrame(
@@ -204,21 +206,30 @@ class BinanceArchiveFetcher:
     def fetch_monthly_funding(
         self, symbol: str, year: int, month: int, *, market: str = "futures"
     ) -> pd.DataFrame:
-        """Fetch one month of funding rates (columns: timestamp, funding_rate).
+        """Fetch one month of funding rates matching META_REQUIRED_COLUMNS['funding_rate'].
 
-        The archive fundingRate CSV has two columns: ``fundingTime`` (ms) and
-        ``fundingRate`` (float, e.g. 0.0001 = 0.01%).
+        Returns ``[timestamp, funding_rate, realized_rate, funding_time]``.
+        Supports both legacy ``fundingTime``/``fundingRate`` and newer Binance
+        ``calc_time``/``last_funding_rate`` CSV schemas.
         """
         bsym = _to_binance_symbol(symbol)
         url = self._funding_url(market, bsym, year, month)
         csv_bytes = self._download_zip(url)
+        cols = ["timestamp", "funding_rate", "realized_rate", "funding_time"]
         if csv_bytes is None:
-            return pd.DataFrame(columns=["timestamp", "funding_rate"])
+            return pd.DataFrame(columns=cols)
         raw = pd.read_csv(io.BytesIO(csv_bytes))
+        ts_col = "fundingTime" if "fundingTime" in raw.columns else "calc_time"
+        rate_col = "fundingRate" if "fundingRate" in raw.columns else "last_funding_rate"
+        if ts_col not in raw.columns or rate_col not in raw.columns:
+            raise DataError(f"Unexpected Binance funding CSV columns: {list(raw.columns)}")
+        ts = _normalize_epoch_ms(raw[ts_col])
         df = pd.DataFrame(
             {
-                "timestamp": _normalize_epoch_ms(raw["fundingTime"]),
-                "funding_rate": raw["fundingRate"].astype("float64"),
+                "timestamp": ts,
+                "funding_rate": raw[rate_col].astype("float64"),
+                "realized_rate": float("nan"),
+                "funding_time": ts,
             }
         )
         df = (
@@ -259,9 +270,9 @@ class BinanceArchiveFetcher:
                     logger.warning("Binance archive zip has no CSV member: %s", url)
                     return None
                 return zf.read(members[0])
-        except zipfile.BadZipFile:
+        except zipfile.BadZipFile as e:
             logger.warning("Binance archive returned a non-zip payload: %s", url)
-            return None
+            raise DataError(f"Binance archive returned corrupt/non-zip payload: {url}") from e
 
     @staticmethod
     def _archive_url(

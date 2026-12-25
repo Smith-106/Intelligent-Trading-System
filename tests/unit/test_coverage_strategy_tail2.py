@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -47,9 +48,7 @@ class TestSentimentTail2:
 
 # ----------------------------------------------------------------- model_registry
 class TestModelRegistryTail2:
-    def test_constructor_paper_readiness_config_branch(
-        self, tmp_path: pytest.TempPathFactory
-    ) -> None:
+    def test_constructor_paper_readiness_config_branch(self, tmp_path: Path) -> None:
         """L68-71: PaperReadinessConfig instance branch + Mapping branch."""
         cfg = PaperReadinessConfig(min_paper_days=5)
         reg = ModelRegistry(tmp_path / "a", paper_readiness=cfg)
@@ -59,7 +58,7 @@ class TestModelRegistryTail2:
         reg3 = ModelRegistry(tmp_path / "c")
         assert reg3._paper_readiness is not None
 
-    def test_promote_to_live_no_evidence(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_promote_to_live_no_evidence(self, tmp_path: Path) -> None:
         """L213-215: evidence None → no paper_evidence write."""
         reg = ModelRegistry(tmp_path / "r")
         reg.register("m1", "Cls", "h", {"passed": True, "decision": "GO"})
@@ -69,7 +68,7 @@ class TestModelRegistryTail2:
         entry = reg.promote_to_live("m1", paper_evidence={"paper_days": 30, "fills": 50})
         assert entry["status"] == "live"
 
-    def test_attach_paper_evidence_missing_raises(self, tmp_path: pytest.TempPathFactory) -> None:
+    def test_attach_paper_evidence_missing_raises(self, tmp_path: Path) -> None:
         """L224-225: attach_paper_evidence on missing model → raise."""
         reg = ModelRegistry(tmp_path / "r")
         with pytest.raises(ModelRegistryError, match="not found"):

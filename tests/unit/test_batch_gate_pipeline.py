@@ -9,7 +9,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 def _load():
-    path = REPO / "scripts" / "batch_gate_pipeline.py"
+    path = REPO / "scripts" / "research" / "batch_gate_pipeline.py"
     spec = importlib.util.spec_from_file_location("batch_gate_pipeline", path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)

@@ -20,8 +20,8 @@ import pytest
 from quantflow.common.config import AppConfig
 from quantflow.common.models import Position
 from quantflow.common.monitoring_sink import NullMonitoringSink
-from quantflow.strategy.engine import TradingSession
 from quantflow.strategy.templates.funding_rate import FundingRateStrategy
+from quantflow.trading.session import TradingSession
 
 SYMBOL = "BTC/USDT"
 

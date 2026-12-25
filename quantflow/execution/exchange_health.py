@@ -36,9 +36,11 @@ import asyncio
 import logging
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from enum import StrEnum
 from typing import Any
 
+from quantflow.common.clock import Clock
 from quantflow.common.event_bus import EVENT_RISK, Event
 from quantflow.common.monitoring_sink import MonitoringSink, NullMonitoringSink
 from quantflow.common.redaction import redact_secrets
@@ -48,6 +50,18 @@ logger = logging.getLogger(__name__)
 #: Consecutive successes required in the half-open window to close the
 #: breaker (plan locked: 恢复需 cooldown 后连续 success 观察窗口 ≥3).
 RECOVERY_SUCCESS_STREAK = 3
+
+#: Minimum samples in the sliding window before error-rate tripping activates
+#: (W0-PR3: prevents a single transient error on an empty window from tripping).
+DEFAULT_MIN_SAMPLES = 5
+
+
+class CircuitMode(StrEnum):
+    """Operational mode of the exchange health breaker (W0-PR3)."""
+
+    NORMAL = "normal"
+    CANCEL_ONLY = "cancel_only"
+    HALF_OPEN = "half_open"
 
 
 class ExchangeHealthMonitor:
@@ -66,15 +80,22 @@ class ExchangeHealthMonitor:
         cooldown_seconds: float = 300.0,
         monitoring_sink: MonitoringSink | None = None,
         event_bus: Any | None = None,
-        clock: Callable[[], float] | None = None,
+        clock: Clock | Callable[[], float] | None = None,
+        min_samples: int = DEFAULT_MIN_SAMPLES,
+        probe_fn: Callable[[], Awaitable[Any]] | None = None,
     ) -> None:
         self._window_seconds = float(window_seconds)
         self._error_rate_threshold = float(error_rate_threshold)
         self._rate_limit_streak_threshold = int(rate_limit_streak_threshold)
         self._cooldown_seconds = float(cooldown_seconds)
+        self._min_samples = max(1, int(min_samples))
+        self._probe_fn = probe_fn
         self._sink: MonitoringSink = monitoring_sink or NullMonitoringSink()
         self._event_bus = event_bus
-        self._clock = clock or time.monotonic
+        if isinstance(clock, Clock):
+            self._clock: Callable[[], float] = clock.monotonic_s
+        else:
+            self._clock = clock or time.monotonic
         # (monotonic stamp, is_success) outcomes inside the sliding window.
         self._events: deque[tuple[float, bool]] = deque()
         self._rate_limit_streak = 0
@@ -134,6 +155,42 @@ class ExchangeHealthMonitor:
         """True while the breaker is open (fail-closed gate for RiskEngine)."""
         return self._open
 
+    @property
+    def is_half_open(self) -> bool:
+        """True when open and cooldown has elapsed (ready for probe recovery)."""
+        return self._open and (self._clock() - self._opened_at) >= self._cooldown_seconds
+
+    @property
+    def mode(self) -> CircuitMode:
+        """Current operational mode: normal, cancel_only, or half_open."""
+        if not self._open:
+            return CircuitMode.NORMAL
+        return CircuitMode.HALF_OPEN if self.is_half_open else CircuitMode.CANCEL_ONLY
+
+    async def probe_half_open(self, probe_fn: Callable[[], Awaitable[Any]] | None = None) -> bool:
+        """Actively probe exchange liveness (e.g. ``fetch_time``) when half-open (W0-PR3).
+
+        Returns True when already healthy or when the half-open probe succeeds
+        (advancing recovery toward closing the breaker); returns False when
+        still in cooldown, no probe callable is configured, or the probe fails
+        (which re-anchors the cooldown).
+        """
+        if not self._open:
+            return True
+        if not self.is_half_open:
+            return False
+        fn = probe_fn or self._probe_fn
+        if fn is None:
+            return False
+        try:
+            await fn()
+        except Exception as e:
+            logger.warning("Exchange health half-open probe failed: %s", redact_secrets(str(e)))
+            self.record_api_error(code="half_open_probe_failed")
+            return False
+        self.record_success()
+        return True
+
     def snapshot(self) -> dict[str, Any]:
         """Redaction-safe status snapshot (metrics/labels only, no credentials)."""
         now = self._clock()
@@ -142,7 +199,9 @@ class ExchangeHealthMonitor:
         errors = sum(1 for _, ok in self._events if not ok)
         return {
             "circuit_open": self._open,
+            "mode": self.mode.value,
             "window_seconds": self._window_seconds,
+            "min_samples": self._min_samples,
             "window_samples": total,
             "window_errors": errors,
             "error_rate": (errors / total) if total else 0.0,
@@ -179,7 +238,7 @@ class ExchangeHealthMonitor:
         if self._rate_limit_streak >= self._rate_limit_streak_threshold:
             return True
         total = len(self._events)
-        if total == 0:
+        if total < self._min_samples:
             return False
         errors = sum(1 for _, ok in self._events if not ok)
         return (errors / total) > self._error_rate_threshold
@@ -190,23 +249,24 @@ class ExchangeHealthMonitor:
         self._recovery_streak = 0
         snap = self.snapshot()
         logger.critical(
-            "EXCHANGE CIRCUIT BREAKER OPEN: error_rate=%.2f rate_limit_streak=%d",
+            "EXCHANGE CIRCUIT BREAKER OPEN (mode=%s): error_rate=%.2f rate_limit_streak=%d",
+            CircuitMode.CANCEL_ONLY.value,
             snap["error_rate"],
             snap["rate_limit_streak"],
         )
-        # Observability + kill-switch reachability (plan locked): sink risk
-        # event (sync), critical alert (async fire-and-forget), EVENT_RISK
-        # emergency via EventBus — TradingSession._on_risk_event is the
-        # existing consumer that routes emergencies to the kill switch.
+        # W0-PR3: enter CANCEL_ONLY degradation mode rather than broadcasting
+        # severity="emergency" (which would trigger blind KillSwitch market
+        # liquidation against a degraded exchange). New entries remain blocked
+        # fail-closed via RiskEngine._check_exchange_circuit.
         try:
-            self._sink.record_risk_event("exchange_circuit_open", "emergency")
+            self._sink.record_risk_event("exchange_circuit_open", "critical")
         except Exception as e:  # monitoring must never break the hot path
             logger.debug("Health monitor sink.record_risk_event failed: %s", e)
         try:
             loop = asyncio.get_running_loop()
             task = loop.create_task(
                 self._sink.send_alert(
-                    "Exchange circuit breaker OPEN — new orders blocked",
+                    "Exchange circuit breaker OPEN (CANCEL_ONLY) — new orders blocked",
                     level="critical",
                     extra=snap,
                 )
@@ -224,7 +284,8 @@ class ExchangeHealthMonitor:
                         type=EVENT_RISK,
                         data={
                             "type": "exchange_circuit_open",
-                            "severity": "emergency",
+                            "severity": "critical",
+                            "mode": CircuitMode.CANCEL_ONLY.value,
                             "snapshot": snap,
                         },
                     )

@@ -10,14 +10,12 @@ from quantflow.strategy.catalog import (
     get_strategy_specs,
     list_strategy_summaries,
 )
-from quantflow.strategy.engine import TradingSession
 
 __all__ = [
     "AIFactorEngine",
     "StrategyBase",
     "StrategyContext",
     "StrategyDefinition",
-    "TradingSession",
     "get_strategy_definition",
     "get_strategy_definitions",
     "get_strategy_factories",

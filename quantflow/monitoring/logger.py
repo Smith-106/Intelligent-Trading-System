@@ -34,6 +34,7 @@ def setup_logging(level: str = "INFO", json_format: bool = False) -> None:
         structlog.stdlib.add_log_level,
         structlog.processors.StackInfoRenderer(),
         structlog.dev.set_exc_info,
+        structlog.processors.format_exc_info,
         timestamper,
         _redact_processor,
     ]
@@ -87,28 +88,25 @@ def setup_logging(level: str = "INFO", json_format: bool = False) -> None:
 def _redact_processor(
     logger: Any, method_name: str, event_dict: MutableMapping[str, Any]
 ) -> Mapping[str, Any]:
-    """Sanitize sensitive data from log events (ISS-004).
+    """Sanitize sensitive data recursively from log events (ISS-004, CWE-532).
 
     Security guard that runs on ALL log output to prevent accidental
-    credential leakage. Uses the same ``redact_secrets()`` function
-    already validated in other modules.
-
-    Only string-typed values are scrubbed; structured metrics (ints,
-    floats, dicts) are left untouched to avoid corrupting Prometheus
-    labels or numeric fields.
-
-    .. note:: **Top-level only** — this processor iterates only over
-       top-level string fields in *event_dict*.  Nested structures
-       (dicts / lists within dicts) are **not** traversed.  This is
-       acceptable because:
-
-       * Structured log fields (e.g. Prometheus labels) are typically
-         flat, not nested.
-       * Credential-bearing modules already call ``redact_secrets()``
-         directly on their messages before emitting.
-       * This processor is a **safety net**, not the primary defense.
+    credential leakage — including formatted exception tracebacks and nested
+    dicts/lists/tuples. Delegates string scrubbing to ``redact_secrets()``.
+    Non-string scalar values (ints, floats, bools, None) are preserved untouched.
     """
-    for key, value in event_dict.items():
-        if isinstance(value, str):
-            event_dict[key] = redact_secrets(value)
+
+    def _scrub(val: Any) -> Any:
+        if isinstance(val, str):
+            return redact_secrets(val)
+        if isinstance(val, dict):
+            return {k: _scrub(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [_scrub(item) for item in val]
+        if isinstance(val, tuple):
+            return tuple(_scrub(item) for item in val)
+        return val
+
+    for key, value in list(event_dict.items()):
+        event_dict[key] = _scrub(value)
     return event_dict

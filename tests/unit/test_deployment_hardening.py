@@ -24,8 +24,8 @@ _LATEST_IMAGE = re.compile(r"image:\s*[\w./-]+:latest\b")
 _FLOATING_ACTION = re.compile(r"uses:\s*([\w/-]+)@v\d+(?![-\w])")
 # Hardcoded Grafana admin password literal.
 _GRAFANA_ADMIN_LITERAL = re.compile(r"GF_SECURITY_ADMIN_PASSWORD:\s*admin\b")
-# Redis port published to all interfaces (not 127.0.0.1:6379).
-_REDIS_EXPOSED = re.compile(r"^\s*-\s*\"6379:6379\"", re.MULTILINE)
+# Exposed Alertmanager port (must bind loopback 127.0.0.1:9093).
+_ALERTMANAGER_EXPOSED = re.compile(r'^\s*-\s*"9093:9093"', re.MULTILINE)
 
 
 def test_compose_has_no_latest_images() -> None:
@@ -36,15 +36,16 @@ def test_compose_has_no_latest_images() -> None:
     )
 
 
-def test_compose_redis_is_authenticated_and_loopback() -> None:
+def test_compose_retires_dead_redis_and_binds_alertmanager_loopback() -> None:
     text = _COMPOSE.read_text(encoding="utf-8")
-    assert "--requirepass" in text, (
-        "ISS-005 (SEC-013): Redis must run with --requirepass (no unauthenticated cache)."
+    assert "redis:7-alpine" not in text and "6379:6379" not in text, (
+        "W1-PR5: dead Redis container tax must remain retired from docker-compose.yaml."
     )
-    assert not _REDIS_EXPOSED.search(text), (
-        'ISS-005 (SEC-013): Redis port must bind to 127.0.0.1, not 0.0.0.0 ("6379:6379").'
+    assert "alertmanager:" in text
+    assert not _ALERTMANAGER_EXPOSED.search(text), (
+        "W1-PR5: Alertmanager port must bind to 127.0.0.1:9093:9093, not 0.0.0.0."
     )
-    assert "127.0.0.1:6379" in text
+    assert "127.0.0.1:9093:9093" in text
 
 
 def test_compose_grafana_password_is_not_literal_admin() -> None:
@@ -68,6 +69,12 @@ def test_dockerfile_runs_non_root() -> None:
         "ISS-005 (SEC-012): Dockerfile must define a non-root USER."
     )
     assert "USER quantflow" in text or "USER " in text
+    assert re.search(r"^FROM\s+\S+@sha256:[0-9a-f]{64}\b", text, re.MULTILINE), (
+        "W1-PR5: Dockerfile base image must be digest-pinned (@sha256:...)."
+    )
+    assert "COPY scripts" not in text, (
+        "W1-PR5: Dockerfile must not copy dev scripts/ into the production image."
+    )
 
 
 def test_workflows_have_no_floating_action_tags() -> None:

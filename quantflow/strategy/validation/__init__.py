@@ -27,8 +27,15 @@ from quantflow.strategy.validation.paper_readiness import (
     PaperReadinessError,
     assert_paper_readiness,
     check_paper_readiness,
+    is_retryable_soak_failure,
 )
 from quantflow.strategy.validation.pbo import probability_of_overfitting
+from quantflow.strategy.validation.promotion_fsm import (
+    HumanLiveApproval,
+    PromotionGateFSM,
+    PromotionStage,
+    PromotionTransitionResult,
+)
 from quantflow.strategy.validation.promotion_path import (
     PromotionPathError,
     assert_promotion_path_ready,
@@ -39,12 +46,16 @@ from quantflow.strategy.validation.wfo import walk_forward_optimization
 
 __all__ = [
     "CostFidelityError",
+    "HumanLiveApproval",
     "LookaheadFinding",
     "LookaheadReport",
     "MonteCarloResult",
     "PaperReadinessConfig",
     "PaperReadinessError",
+    "PromotionGateFSM",
     "PromotionPathError",
+    "PromotionStage",
+    "PromotionTransitionResult",
     "assert_paper_readiness",
     "assert_promotion_cost_ready",
     "assert_promotion_path_ready",
@@ -54,6 +65,7 @@ __all__ = [
     "check_promotion_path",
     "cpcv_backtest",
     "deflated_sharpe_ratio",
+    "is_retryable_soak_failure",
     "monte_carlo_stress",
     "probability_of_overfitting",
     "require_cost_grid",

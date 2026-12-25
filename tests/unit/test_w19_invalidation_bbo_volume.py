@@ -19,8 +19,8 @@ from quantflow.indicators.critical_level import (
 from quantflow.indicators.engine import IndicatorEngine
 from quantflow.indicators.volume import obv_slope, session_vwap
 from quantflow.indicators.wave_models import WaveCount, WavePattern
-from quantflow.signal.wave_signal_generator import WaveInvalidationChecker
 from quantflow.strategy.elliott_wave_strategy import LiuYudongWaveStrategy
+from quantflow.strategy.wave_signal_generator import WaveInvalidationChecker
 
 
 def _ohlcv(n: int = 80, seed: int = 1) -> pd.DataFrame:
@@ -140,7 +140,7 @@ class TestW19bTickerBbo:
         gw = PaperGateway({"orderbook_fill_enabled": True, "taker_fee": 0.0})
         eng = ExecutionEngine(gateway=gw)
         # Minimal TradingSession-like holder: use methods via a stub
-        from quantflow.strategy.engine import TradingSession
+        from quantflow.trading.session import TradingSession
 
         # Build a lightweight session without full start
         session = object.__new__(TradingSession)
@@ -159,7 +159,7 @@ class TestW19bTickerBbo:
     def test_bar_proxy_when_ticker_empty(self) -> None:
         gw = PaperGateway()
         eng = ExecutionEngine(gateway=gw)
-        from quantflow.strategy.engine import TradingSession
+        from quantflow.trading.session import TradingSession
 
         session = object.__new__(TradingSession)
         session._execution = eng

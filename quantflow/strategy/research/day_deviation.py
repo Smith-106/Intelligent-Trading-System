@@ -168,7 +168,8 @@ def evaluate_day_deviation(
     # --- optional Path A diagnostic band ---
     pnl_block: dict[str, Any] | None = None
     if day_metrics:
-        b_metrics = snap.get("metrics") if isinstance(snap.get("metrics"), dict) else {}
+        raw_metrics = snap.get("metrics")
+        b_metrics: dict[str, Any] = raw_metrics if isinstance(raw_metrics, dict) else {}
         day_ret = _as_float(day_metrics.get("return_pct"))
         base_ret = _as_float(b_metrics.get("full_return_pct"))
         day_dd = _as_float(day_metrics.get("max_drawdown_pct"))

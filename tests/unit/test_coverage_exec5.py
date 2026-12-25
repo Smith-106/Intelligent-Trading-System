@@ -751,10 +751,11 @@ async def test_health_trip_fail_soft_sink_and_bus() -> None:
     """Trip emits must never raise: sink.record_risk_event / sync send_alert /
     event_bus.publish failures are all swallowed."""
     m = ExchangeHealthMonitor(
+        min_samples=1,
         monitoring_sink=_RaisingSink(),  # type: ignore[arg-type]
         event_bus=_RaisingBus(),
     )
-    m.record_api_error()  # 1/1 > 0.5 → trip; sink/bus failures swallowed
+    m.record_api_error()  # 1/1 > 0.5 with min_samples=1 → trip; sink/bus failures swallowed
     assert m.circuit_open()
     await asyncio.sleep(0)  # let any fire-and-forget task settle
 
@@ -774,6 +775,7 @@ def test_health_close_circuit_fail_soft_sink() -> None:
     clock = _Clock()
     m = ExchangeHealthMonitor(
         cooldown_seconds=100.0,
+        min_samples=1,
         monitoring_sink=_RaisingSink(),  # type: ignore[arg-type]
         clock=clock,
     )
@@ -874,14 +876,14 @@ def test_order_manager_cancel_order_rejects_non_submitted() -> None:
 
 
 @pytest.mark.asyncio
-async def test_paper_reduce_only_same_direction_leaves_quantity() -> None:
+async def test_paper_reduce_only_same_direction_rejected() -> None:
     gw = PaperGateway()
     await gw.send_order(_buy_order(qty=1.0))
     order = _buy_order(qty=0.5)
     order.params = {"reduceOnly": True}
-    await gw.send_order(order)  # buy on a long → 157->164 (no cap)
-    assert order.status == OrderStatus.FILLED
-    assert order.filled_quantity == 0.5
+    await gw.send_order(order)  # buy on a long with reduceOnly → REJECTED (W2-PR1)
+    assert order.status == OrderStatus.REJECTED
+    assert order.filled_quantity == 0.0
 
 
 @pytest.mark.asyncio

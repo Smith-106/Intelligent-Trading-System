@@ -30,6 +30,7 @@ def test_clean_ohlcv_converts_datetime_column_and_interpolates_prices() -> None:
         remove_outliers=False,
         fill_method="interpolate",
         validate_no_future_leak=False,
+        strict_prices=False,
     )
 
     assert pd.api.types.is_datetime64_any_dtype(cleaned["datetime"])
@@ -37,6 +38,17 @@ def test_clean_ohlcv_converts_datetime_column_and_interpolates_prices() -> None:
     assert pd.isna(cleaned["open"].iloc[0])
     assert cleaned["open"].iloc[1] == 100.0
     assert cleaned["volume"].iloc[0] == 0
+
+    from quantflow.common.exceptions import DataError
+
+    with pytest.raises(DataError, match="Residual NaN"):
+        clean_ohlcv(
+            df,
+            remove_outliers=False,
+            fill_method="interpolate",
+            validate_no_future_leak=False,
+            strict_prices=True,
+        )
 
 
 def test_clean_ohlcv_forward_fills_missing_prices() -> None:

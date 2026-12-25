@@ -90,6 +90,7 @@ class TrendFollowingStrategy(StrategyBase):
         self._entry_price: float = 0.0
         self._bars_since_entry: int = 0
         self._highest_since_entry: float = 0.0
+        self._entered_this_bar: bool = False
         self._max_bars = (
             max(
                 self._slow_period,
@@ -129,6 +130,7 @@ class TrendFollowingStrategy(StrategyBase):
             return
 
         entry, exit_ = self._latest_signal()
+        self._entered_this_bar = False
         if entry and not self._in_position:
             conditions_met = self._last_entry_conditions
             strength = min(0.4 + 0.15 * conditions_met, 0.9)
@@ -142,12 +144,12 @@ class TrendFollowingStrategy(StrategyBase):
             self._in_position = True
             self._entry_price = bar.close
             # _bars_since_entry is incremented at the START of _check_position_exits
-            # on the NEXT bar. Starting at 0 and skipping the exit check on the
-            # entry bar itself avoids an off-by-one where max_holding_bars=N would
-            # actually close after N-1 bars (CORR-L2) — entry bar is the open,
-            # not the first held bar.
+            # on the NEXT bar. Skip _check_position_exits only on the entry bar
+            # itself via _entered_this_bar (W0-PR4: fixes previously unreachable
+            # `self._bars_since_entry > 0` deadlock).
             self._bars_since_entry = 0
             self._highest_since_entry = bar.high
+            self._entered_this_bar = True
         elif exit_ and self._in_position:
             # Exit: use FLAT to close position, not SHORT to open new one
             ctx.emit_signal(
@@ -159,12 +161,9 @@ class TrendFollowingStrategy(StrategyBase):
             )
             self._in_position = False
 
-        # on_bar exit mechanisms: profit target + max holding + trailing stop.
-        # Skip on the entry bar — a position opened this bar cannot also be
-        # exited this bar by a holding-period/profit-target rule (mirrors the
-        # generate_signals profit_target_exit loop, which `continue`s on the
-        # entry bar before evaluating exits).
-        if self._in_position and self._bars_since_entry > 0:
+        # on_bar exit mechanisms: stop loss + profit target + max holding + trailing stop.
+        # Skip only on the entry bar itself via _entered_this_bar.
+        if self._in_position and not self._entered_this_bar:
             self._check_position_exits(ctx, bar)
 
     def _structure_ok_latest(
@@ -190,9 +189,7 @@ class TrendFollowingStrategy(StrategyBase):
             if last_idx < self._pullback_lookback:
                 return False
             window = close_values[last_idx - self._pullback_lookback : last_idx]
-            if not window:  # pragma: no cover - guard only
-                # Unreachable: last_idx >= _pullback_lookback (checked above),
-                # so the slice is always non-empty.
+            if not window:
                 return False
             dipped = min(window) < fast_ma
             near = abs(close_values[last_idx] - fast_ma) / max(fast_ma, 1e-12) <= self._pullback_tol
@@ -429,15 +426,42 @@ class TrendFollowingStrategy(StrategyBase):
 
         exits = exits | profit_exits | trailing_exits
 
+        if self._stop_loss_pct > 0.0:
+            stop_exits = pd.Series(False, index=close.index, dtype=bool)
+            in_sl_pos = False
+            sl_entry_px = 0.0
+            for i in range(len(close)):
+                if entries.iloc[i] and not in_sl_pos:
+                    in_sl_pos = True
+                    sl_entry_px = float(close.iloc[i])
+                    continue
+                if in_sl_pos:
+                    if float(close.iloc[i]) <= sl_entry_px * (1.0 - self._stop_loss_pct):
+                        stop_exits.iloc[i] = True
+                        in_sl_pos = False
+                    elif exits.iloc[i]:
+                        in_sl_pos = False
+            exits = exits | stop_exits
+
         return entries.fillna(False), exits.fillna(False)
 
     def _check_position_exits(self, ctx: StrategyContext, bar: Bar) -> None:
-        """Check profit target, trailing stop, and max holding exits in on_bar path."""
+        """Check stop loss, profit target, max holding, and trailing stop exits in on_bar path."""
         if not self._in_position:
             return
 
         self._bars_since_entry += 1
         self._highest_since_entry = max(self._highest_since_entry, bar.high)
+
+        # Hard stop-loss exit (LONG: close <= entry * (1 - stop_loss_pct))
+        if self._stop_loss_pct > 0.0 and self._entry_price > 0.0:
+            stop_price = self._entry_price * (1.0 - self._stop_loss_pct)
+            if bar.close <= stop_price:
+                ctx.emit_signal(
+                    bar.symbol, Direction.FLAT, strength=0.8, price=bar.close, strategy_id=self.name
+                )
+                self._in_position = False
+                return
 
         # Profit target exit (LONG: close >= entry * (1+pct))
         target_price = self._entry_price * (1.0 + self._profit_take_pct)

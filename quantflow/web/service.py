@@ -16,7 +16,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import pandas as pd
@@ -30,14 +30,21 @@ from quantflow.common.config import (  # noqa: F401
     resolve_config_path_safe,
 )
 from quantflow.common.exceptions import DataError
+from quantflow.common.models import Direction, Portfolio, Position, Signal
 from quantflow.common.numeric import safe_number
 from quantflow.common.validators import validate_symbol
 from quantflow.data.store import DataStore, partition_lock
-from quantflow.monitoring.metrics import metrics_registry_snapshot, metrics_server_status
+from quantflow.monitoring.metrics import (
+    metrics_registry_snapshot,
+    metrics_server_status,
+    update_override_metrics,
+)
+from quantflow.signal.risk_engine import RiskEngine
 from quantflow.strategy.catalog import (
     get_strategy_definition,
     list_strategy_summaries,
 )
+from quantflow.strategy.model_registry import STATUS_LIVE, ModelRegistry
 from quantflow.strategy.research.backtest import BacktestEngine, BacktestResult
 from quantflow.strategy.research.report import generate_report
 
@@ -47,6 +54,9 @@ from quantflow.strategy.research.report import generate_report
 # (ISS-019). Do not add new call sites of the unsafe variant in this module.
 from quantflow.web.cache import OVERVIEW_TTL_S, TTLCache
 from quantflow.web.history import StationHistoryStore
+
+if TYPE_CHECKING:
+    from quantflow.web.schemas import HumanOverrideRequest, SessionWhatIfRequest
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +135,7 @@ class ValidationRequest(BaseModel):
     # validation always ran full history and could not reproduce a CLI run.
     start: str | None = None
     end: str | None = None
-    method: str = "gate"
+    method: Literal["gate", "cpcv", "dsr", "wfo", "pbo"] = "gate"
     groups: int = 4
     test_groups: int = 1
     n_trials: int = 50
@@ -1034,6 +1044,7 @@ class StationService:
         return {
             "version": __version__,
             "phase": "3 (OKX Live + AI Factors)",
+            "server_time_utc": datetime.now(UTC).isoformat(),
             "config_path": str(resolved_config),
             "docker_available": _docker_available(),
             "monitoring": {
@@ -1218,6 +1229,7 @@ class StationService:
 
         return {
             "captured_at": now.isoformat(),
+            "server_time_utc": now.isoformat(),
             "mode": mode,
             "source_context": source_context,
             "summary": {
@@ -1461,6 +1473,211 @@ class StationService:
         if len(encoded) > _MAX_WORKBENCH_STATE_BYTES:
             raise ValueError(f"Workbench state payload exceeds {_MAX_WORKBENCH_STATE_BYTES} bytes.")
         return self.history_store.save_workbench_state(payload)
+
+    @staticmethod
+    def _is_ai_strategy(strategy_id: str) -> bool:
+        low = strategy_id.lower()
+        return any(tok in low for tok in ("ai_", "ai-", "_ai", "ml_", "ml-", "_ml", "ensemble"))
+
+    def what_if_session(
+        self,
+        request: SessionWhatIfRequest,
+        *,
+        session_snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run a pure side-effect-free pre-flight risk & live-gate what-if preview (W3-PR5)."""
+        validate_symbol(request.symbol)
+        resolved_config = resolve_config_path_safe(self.config_path)
+        config = load_config(resolved_config)
+        override_summary = self.history_store.human_override_summary()
+        now_iso = datetime.now(UTC).isoformat()
+
+        positions: dict[str, Position] = {}
+        cash = float(request.capital)
+        if isinstance(session_snapshot, dict) and session_snapshot.get("running"):
+            port_snap = session_snapshot.get("portfolio", {})
+            if isinstance(port_snap, dict) and float(port_snap.get("cash", 0.0) or 0.0) > 0:
+                cash = float(port_snap["cash"])
+            for raw_pos in session_snapshot.get("positions", []):
+                if not isinstance(raw_pos, dict):
+                    continue
+                sym = str(raw_pos.get("symbol", "")).strip()
+                qty = float(raw_pos.get("quantity", 0.0) or 0.0)
+                price = float(raw_pos.get("current_price", raw_pos.get("entry_price", 0.0)) or 0.0)
+                if sym and qty != 0.0 and price > 0.0:
+                    positions[sym] = Position(
+                        symbol=sym,
+                        quantity=qty,
+                        entry_price=float(raw_pos.get("entry_price", price) or price),
+                        current_price=price,
+                        strategy_id=str(raw_pos.get("strategy_id", "active")),
+                    )
+
+        notional = (
+            float(request.order_notional)
+            if request.order_notional is not None
+            else float(request.capital) * 0.10
+        )
+        portfolio = Portfolio(cash=cash, positions=positions)
+        total_equity = max(portfolio.total_value, 1e-9)
+        projected_exposure_ratio = (
+            sum(abs(p.quantity) * p.current_price for p in positions.values()) + max(notional, 0.0)
+        ) / total_equity
+
+        risk_engine = RiskEngine(
+            config.risk,
+            exchange_exposure_limit_pct=config.risk.position_limit_pct * 4.0,
+            override_rate_provider=lambda: (
+                float(override_summary["override_rate"]),
+                int(override_summary["sample_count"]),
+            ),
+        )
+        synthetic_signal = Signal(
+            timestamp=int(datetime.now(UTC).timestamp() * 1000),
+            symbol=request.symbol,
+            direction=Direction.LONG,
+            strength=min(max(notional / total_equity, 0.01), 1.0),
+            strategy_id=",".join(request.strategies) if request.strategies else "unknown",
+            price=1.0,
+        )
+        if notional / total_equity > config.risk.position_limit_pct:
+            risk_decision_passed = False
+            risk_reason = "position_limit"
+        else:
+            decision = risk_engine.dry_run_check(synthetic_signal, portfolio)
+            risk_decision_passed = decision.passed
+            risk_reason = decision.reason
+
+        blocked_strategies: list[str] = []
+        if request.mode == "live":
+            registry_dir = Path(config.data.parquet_dir).parent / "models"
+            live_models: set[str] = set()
+            if registry_dir.exists():
+                registry = ModelRegistry(registry_dir)
+                live_models = {
+                    str(m.get("model_id", ""))
+                    for m in registry.list_models()
+                    if m.get("status") == STATUS_LIVE
+                }
+            for sid in request.strategies:
+                if self._is_ai_strategy(sid) and sid not in live_models:
+                    blocked_strategies.append(sid)
+        ai_live_blocked = len(blocked_strategies) > 0
+
+        checks: list[dict[str, Any]] = [
+            {
+                "name": "risk_dry_run",
+                "passed": risk_decision_passed,
+                "severity": "ok" if risk_decision_passed else "block",
+                "message": (
+                    "RiskEngine dry-run passed with zero breaches."
+                    if risk_decision_passed
+                    else f"RiskEngine dry-run blocked: {risk_reason}"
+                ),
+            },
+            {
+                "name": "ai_live_promotion_gate",
+                "passed": not ai_live_blocked,
+                "severity": "ok" if not ai_live_blocked else "block",
+                "message": (
+                    "All requested strategies are cleared for target mode."
+                    if not ai_live_blocked
+                    else f"Unpromoted AI/ML strategies blocked in live mode: {', '.join(blocked_strategies)}"
+                ),
+            },
+            {
+                "name": "kill_switch_ready",
+                "passed": bool(config.risk.kill_switch_enabled),
+                "severity": (
+                    "ok"
+                    if config.risk.kill_switch_enabled
+                    else ("block" if request.mode == "live" else "warn")
+                ),
+                "message": (
+                    "Kill switch protection is enabled."
+                    if config.risk.kill_switch_enabled
+                    else "Kill switch is disabled in config."
+                ),
+            },
+            {
+                "name": "override_rate_governance",
+                "passed": override_summary["governance_state"] != "BLOCK",
+                "severity": (
+                    "block"
+                    if override_summary["governance_state"] == "BLOCK"
+                    else ("warn" if override_summary["governance_state"] == "LIMIT" else "ok")
+                ),
+                "message": (
+                    f"Override governance: {override_summary['governance_state']} "
+                    f"({override_summary['override_rate'] * 100:.1f}%, "
+                    f"n={override_summary['sample_count']})."
+                ),
+            },
+            {
+                "name": "override_chain_integrity",
+                "passed": bool(override_summary["chain_valid"]),
+                "severity": "ok" if override_summary["chain_valid"] else "block",
+                "message": (
+                    "Human override hash chain verified intact."
+                    if override_summary["chain_valid"]
+                    else "Human override ledger hash chain is corrupted."
+                ),
+            },
+        ]
+        can_proceed = all(item["severity"] != "block" for item in checks)
+        return {
+            "can_proceed": can_proceed,
+            "ai_live_blocked": ai_live_blocked,
+            "blocked_strategies": blocked_strategies,
+            "risk_passed": risk_decision_passed,
+            "risk_reason": risk_reason,
+            "projected_exposure_ratio": round(projected_exposure_ratio, 6),
+            "checks": checks,
+            "server_time_utc": now_iso,
+        }
+
+    def human_override_status(self) -> dict[str, Any]:
+        """Return current human override rate, governance state, and hash-chain validity."""
+        return self.history_store.human_override_summary()
+
+    def record_human_override(
+        self,
+        request: HumanOverrideRequest,
+        *,
+        operator_id: str | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        """Record a hash-chained human override decision and enforce 8%/15% governance (W3-PR5)."""
+        current = self.history_store.human_override_summary()
+        if (
+            current["governance_state"] == "BLOCK"
+            and not request.emergency
+            and request.decision in {"overridden", "rejected"}
+        ):
+            return (
+                {
+                    **current,
+                    "error": (
+                        "Human override rate exceeds 15% BLOCK ceiling; "
+                        "non-emergency overrides are rejected."
+                    ),
+                },
+                409,
+            )
+        result = self.history_store.append_human_override(
+            decision=request.decision,
+            signal_id=request.signal_id,
+            strategy_id=request.strategy_id,
+            symbol=request.symbol,
+            reason=request.reason,
+            emergency=request.emergency,
+            operator_id=operator_id,
+        )
+        update_override_metrics(
+            decision=request.decision,
+            override_rate=float(result["override_rate"]),
+            governance_state=str(result["governance_state"]),
+        )
+        return result, 200
 
     @staticmethod
     def _monitoring_internal_metrics() -> dict[str, Any]:
@@ -1789,19 +2006,22 @@ class StationService:
         latest_research = research_items[0] if research_items else None
         latest_validation = validation_items[0] if validation_items else None
 
-        alerts: list[dict[str, Any]] = []
+        actionable_alerts: list[dict[str, Any]] = []
+        journal_events: list[dict[str, Any]] = []
         for event in session_events:
             level = str(event.get("level", "info")).lower()
             event_type = str(event.get("event_type", "")).lower()
             if level not in {"warning", "error", "critical"} and event_type != "risk":
                 continue
-            alerts.append(
+            is_critical = level in {"error", "critical"} or event_type == "kill_switch"
+            actionable_alerts.append(
                 {
                     "source": "session",
                     "title": str(event.get("title") or "Session alert"),
                     "message": str(event.get("message") or "Session event requires attention."),
-                    "created_at": event.get("created_at"),
-                    "tone": "danger" if level in {"error", "critical"} else "warning",
+                    "created_at": str(event.get("created_at") or datetime.now(UTC).isoformat()),
+                    "tone": "danger" if is_critical else "warning",
+                    "severity": "critical" if is_critical else "warning",
                 }
             )
 
@@ -1811,7 +2031,7 @@ class StationService:
                 validation_summary.get("outcome_label") or validation_summary.get("decision") or ""
             ).lower()
             if "no-go" in validation_decision or validation_decision in {"fail", "failed"}:
-                alerts.append(
+                actionable_alerts.append(
                     {
                         "source": "validation",
                         "title": str(
@@ -1823,13 +2043,44 @@ class StationService:
                             validation_summary.get("reason")
                             or "Validation gate returned a blocking outcome."
                         ),
-                        "created_at": latest_validation.get("created_at"),
+                        "created_at": str(
+                            latest_validation.get("created_at") or datetime.now(UTC).isoformat()
+                        ),
                         "tone": "warning",
+                        "severity": "warning",
                     }
                 )
 
+        override_summary = self.history_store.human_override_summary()
+        if not override_summary["chain_valid"]:
+            actionable_alerts.append(
+                {
+                    "source": "governance",
+                    "title": "Human override ledger integrity failed",
+                    "message": "Hash-chain verification failed for human_overrides.jsonl.",
+                    "created_at": str(override_summary["server_time_utc"]),
+                    "tone": "danger",
+                    "severity": "critical",
+                }
+            )
+        elif override_summary["governance_state"] in {"LIMIT", "BLOCK"}:
+            gov_state = str(override_summary["governance_state"])
+            actionable_alerts.append(
+                {
+                    "source": "governance",
+                    "title": f"Human override rate {gov_state}",
+                    "message": (
+                        f"Rolling override rate is {override_summary['override_rate'] * 100:.1f}% "
+                        f"({override_summary['override_count']}/{override_summary['sample_count']})."
+                    ),
+                    "created_at": str(override_summary["server_time_utc"]),
+                    "tone": "danger" if gov_state == "BLOCK" else "warning",
+                    "severity": "critical" if gov_state == "BLOCK" else "warning",
+                }
+            )
+
         if data_mode != "market":
-            alerts.append(
+            journal_events.append(
                 {
                     "source": "data",
                     "title": str(data_context.get("title") or "Data mode attention"),
@@ -1839,24 +2090,26 @@ class StationService:
                     ),
                     "created_at": datetime.now(UTC).isoformat(),
                     "tone": "warning",
+                    "severity": "info",
                 }
             )
 
         if not overview.get("docker_available", False):
-            alerts.append(
+            journal_events.append(
                 {
                     "source": "platform",
                     "title": "Docker unavailable",
                     "message": "Containerized monitoring and deployment flows are currently unavailable on this host.",
                     "created_at": datetime.now(UTC).isoformat(),
                     "tone": "warning",
+                    "severity": "info",
                 }
             )
 
         if prometheus_service:  # pragma: no branch — services loop always includes prometheus
             prometheus_kind = str(prometheus_service.get("status_kind", "idle"))
             if prometheus_kind == "attempt_failed":
-                alerts.insert(
+                actionable_alerts.insert(
                     0,
                     {
                         "source": "monitoring",
@@ -1867,10 +2120,11 @@ class StationService:
                         ),
                         "created_at": datetime.now(UTC).isoformat(),
                         "tone": "danger",
+                        "severity": "critical",
                     },
                 )
             elif prometheus_kind in {"registry_only", "external_unavailable"}:
-                alerts.insert(
+                journal_events.insert(
                     0,
                     {
                         "source": "monitoring",
@@ -1881,11 +2135,20 @@ class StationService:
                         ),
                         "created_at": datetime.now(UTC).isoformat(),
                         "tone": "warning",
+                        "severity": "info",
                     },
                 )
 
+        # W3-PR5: sort actionable_alerts critical-first without truncating at [:6];
+        # keep backward-compatible `alerts` ordered actionable-first then journal.
+        _sev_rank = {"critical": 0, "warning": 1, "info": 2}
+        actionable_alerts.sort(key=lambda item: _sev_rank.get(str(item.get("severity")), 2))
+        alerts = [*actionable_alerts, *journal_events]
+
+        now_iso = datetime.now(UTC).isoformat()
         return {
-            "captured_at": datetime.now(UTC).isoformat(),
+            "captured_at": now_iso,
+            "server_time_utc": now_iso,
             "health": {
                 "overall_label": health_label,
                 "overall_tone": health_tone,
@@ -1939,7 +2202,9 @@ class StationService:
                 "validation_outcomes": dict(validation_outcomes),
             },
             "internal_metrics": internal_metrics,
-            "alerts": alerts[:6],
+            "alerts": alerts,
+            "actionable_alerts": actionable_alerts,
+            "journal_events": journal_events,
             "latest": {
                 "research": latest_research,
                 "validation": latest_validation,
@@ -2218,8 +2483,11 @@ class StationService:
             ),
         }
 
+        now_iso = datetime.now(UTC).isoformat()
+        exposure_ratio = dashboard.get("exposure_ratio", dashboard.get("exposure_pct", 0.0))
         return {
-            "captured_at": datetime.now(UTC).isoformat(),
+            "captured_at": now_iso,
+            "server_time_utc": now_iso,
             "status": {
                 "label": health_label,
                 "tone": health_tone,
@@ -2240,7 +2508,8 @@ class StationService:
                 "equity": portfolio.get("equity", portfolio.get("total_value", 0.0)),
                 "cash": portfolio.get("cash", 0.0),
                 "drawdown": portfolio.get("drawdown", 0.0),
-                "exposure_pct": dashboard.get("exposure_pct", 0.0),
+                "exposure_pct": exposure_ratio,
+                "exposure_ratio": exposure_ratio,
             },
             "control": {
                 "running": bool(live_session.get("running")),
@@ -2354,6 +2623,7 @@ class StationService:
                         "exits": int(exits.fillna(False).sum()),
                         "bars": len(frame),
                     },
+                    "server_time_utc": datetime.now(UTC).isoformat(),
                 }
             ),
         )
@@ -2499,6 +2769,7 @@ class StationService:
             "bars": len(frame),
         }
         payload["summary"] = _validation_summary(payload)
+        payload["server_time_utc"] = datetime.now(UTC).isoformat()
         history_record = self.history_store.append_validation_run(payload)
         payload["history_record"] = {
             key: value for key, value in history_record.items() if key != "payload"

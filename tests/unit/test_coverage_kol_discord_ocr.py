@@ -75,7 +75,7 @@ class TestDownloadAttachment:
         cm = MagicMock()
         cm.__enter__.return_value = resp
         with patch("urllib.request.urlopen", return_value=cm) as mock_open:
-            path = download_attachment("https://cdn.example.com/a.png", tmp_path)
+            path = download_attachment("https://cdn.discordapp.com/attachments/1/2/a.png", tmp_path)
         mock_open.assert_called_once()
         assert path is not None
         assert path.read_bytes() == b"bytes"
@@ -87,12 +87,42 @@ class TestDownloadAttachment:
         cm.__enter__.return_value = resp
         with patch("urllib.request.urlopen", return_value=cm):
             path = download_attachment(
-                "https://cdn.example.com/my chart(1).png",
+                "https://media.discordapp.net/attachments/1/2/my chart(1).png",
                 tmp_path,
                 filename="",
             )
         assert path is not None
         assert path.name == "my_chart_1_.png"
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "file:///etc/passwd",
+            "http://cdn.discordapp.com/attachments/1/2/a.png",
+            "https://127.0.0.1/a.png",
+            "https://localhost/a.png",
+            "https://cdn.example.com/a.png",
+            "https://user:pass@cdn.discordapp.com/a.png",
+        ],
+    )
+    def test_rejects_ssrf_and_unlisted_hosts(self, tmp_path: Path, bad_url: str) -> None:
+        with patch("urllib.request.urlopen") as mock_open:
+            assert download_attachment(bad_url, tmp_path) is None
+        mock_open.assert_not_called()
+
+    def test_rejects_oversized_attachment(self, tmp_path: Path) -> None:
+        resp = MagicMock()
+        resp.read.return_value = b"x" * 17  # exceeds max_bytes=16
+        cm = MagicMock()
+        cm.__enter__.return_value = resp
+        with patch("urllib.request.urlopen", return_value=cm):
+            result = download_attachment(
+                "https://cdn.discordapp.com/attachments/1/2/huge.png",
+                tmp_path,
+                max_bytes=16,
+            )
+        assert result is None
+        assert not (tmp_path / "huge.png").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -335,7 +365,7 @@ class TestMessageToSignal:
 
     def test_ocr_merge_prefers_original_when_enriched_weaker(self) -> None:
         # enriched confidence < parsed confidence -> keep parsed (114 False)
-        enriched = {
+        enriched: dict[str, object] = {
             "side": SignalSide.LONG,
             "symbol": "",
             "entry": None,

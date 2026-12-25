@@ -3,6 +3,11 @@
 from quantflow.monitoring.alerts import AlertManager
 from quantflow.monitoring.logger import setup_logging
 from quantflow.monitoring.metrics import (
+    ALERTS_SENT,
+    ALERTS_SUPPRESSED,
+    DEGRADATION_TIER,
+    IMPLEMENTATION_SHORTFALL_BPS,
+    KILL_SWITCH_ACTIVE,
     ORDER_LATENCY,
     ORDERS_FILLED,
     ORDERS_TOTAL,
@@ -10,10 +15,16 @@ from quantflow.monitoring.metrics import (
     PORTFOLIO_DRAWDOWN,
     PORTFOLIO_VALUE,
     POSITIONS_COUNT,
+    RECONCILIATION_DRIFT_BPS,
+    RECONCILIATION_LAST_RUN_OK,
+    RECONCILIATION_LAST_RUN_TIMESTAMP,
+    RECONCILIATION_ORPHAN_ORDERS,
     RISK_EVENTS,
     SIGNALS_GENERATED,
     start_metrics_server,
+    update_implementation_shortfall_metrics,
     update_portfolio_metrics,
+    update_reconciliation_metrics,
     update_session_health,
 )
 from quantflow.monitoring.session_health import (
@@ -22,6 +33,11 @@ from quantflow.monitoring.session_health import (
 )
 
 __all__ = [
+    "ALERTS_SENT",
+    "ALERTS_SUPPRESSED",
+    "DEGRADATION_TIER",
+    "IMPLEMENTATION_SHORTFALL_BPS",
+    "KILL_SWITCH_ACTIVE",
     "ORDERS_FILLED",
     "ORDERS_TOTAL",
     "ORDER_LATENCY",
@@ -29,6 +45,10 @@ __all__ = [
     "PORTFOLIO_DRAWDOWN",
     "PORTFOLIO_VALUE",
     "POSITIONS_COUNT",
+    "RECONCILIATION_DRIFT_BPS",
+    "RECONCILIATION_LAST_RUN_OK",
+    "RECONCILIATION_LAST_RUN_TIMESTAMP",
+    "RECONCILIATION_ORPHAN_ORDERS",
     "RISK_EVENTS",
     "SIGNALS_GENERATED",
     "AlertManager",
@@ -36,6 +56,8 @@ __all__ = [
     "build_session_health",
     "setup_logging",
     "start_metrics_server",
+    "update_implementation_shortfall_metrics",
     "update_portfolio_metrics",
+    "update_reconciliation_metrics",
     "update_session_health",
 ]

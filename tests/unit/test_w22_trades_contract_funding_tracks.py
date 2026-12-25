@@ -16,11 +16,11 @@ from quantflow.data.trades_store import (
     save_cvd_features,
 )
 from quantflow.signal.funding_risk_gate import evaluate_funding_risk
-from quantflow.strategy.research.elliott_paper_replay_contract import (
+from quantflow.strategy.validation.promotion_path import check_promotion_path
+from quantflow.trading.elliott_replay_contract import (
     ElliottPaperReplayPackage,
     build_elliott_paper_replay_package,
 )
-from quantflow.strategy.validation.promotion_path import check_promotion_path
 
 
 def _ohlcv(n: int = 40, seed: int = 0) -> pd.DataFrame:

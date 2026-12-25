@@ -227,7 +227,7 @@ class TestCPCVUncovered:
 
         n = 100
         dates = pd.date_range("2024-01-01", periods=n, freq="D")
-        close = pd.Series(100.0 + np.random.default_rng(42).normal(0, 1, n).cumsum(), index=dates)
+        close = pd.Series(100.0 + np.cumsum(np.random.default_rng(42).normal(0, 1, n)), index=dates)
         entries = pd.Series(False, index=dates)
         exits = pd.Series(False, index=dates)
         for i in range(0, n, 15):
@@ -255,7 +255,9 @@ class TestElliottWaveOnBarLine86:
             def __init__(self):
                 self.signals = []
 
-            def emit_signal(self, symbol, direction, strength=1.0, price=0.0, strategy_id=""):
+            def emit_signal(
+                self, symbol, direction, strength=1.0, price=0.0, strategy_id="", *args, **kwargs
+            ):
                 self.signals.append((symbol, direction, strength, price, strategy_id))
 
         s = ElliottWaveStrategy({"use_divergence": False})
@@ -282,7 +284,9 @@ class TestMeanReversionLine110:
             def __init__(self):
                 self.signals = []
 
-            def emit_signal(self, symbol, direction, strength=1.0, price=0.0, strategy_id=""):
+            def emit_signal(
+                self, symbol, direction, strength=1.0, price=0.0, strategy_id="", *args, **kwargs
+            ):
                 self.signals.append((symbol, direction, strength, price, strategy_id))
 
         s = MeanReversionStrategy()

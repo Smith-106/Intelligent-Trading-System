@@ -165,7 +165,7 @@ def run_elliott_wfo_smoke(
                 oos_bars=oos_end - oos_start,
                 oos_start=oos_start,
                 oos_end=oos_end,
-                total_trades=metrics["total_trades"],
+                total_trades=int(metrics["total_trades"]),
                 win_rate=metrics["win_rate"],
                 total_return_pct=metrics["total_return_pct"],
                 sharpe_ratio=metrics["sharpe_ratio"],

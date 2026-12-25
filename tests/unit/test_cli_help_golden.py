@@ -54,7 +54,6 @@ def _registered_command_names() -> list[str]:
     return names
 
 
-
 def test_top_level_registration_order() -> None:
     names = _registered_command_names()
     assert tuple(names) == COMMANDS_EXPECTED

@@ -13,13 +13,14 @@ import asyncio
 from datetime import UTC
 from typing import Any
 
-from quantflow.common.config import load_config
+from quantflow.common.config import load_config, resolve_config_path_safe
+from quantflow.common.validators import validate_symbol
 from quantflow.data.resample import (
     ANALYSIS_TIMEFRAMES,
     base_timeframe_for,
     resample_ohlcv,
 )
-from quantflow.web.service import StationService, _open_station_store, resolve_config_path_safe
+from quantflow.web.service import StationService, _open_station_store
 
 __all__ = ["MAX_MULTI_TF_SYMBOLS", "MultiTfRequest", "multi_tf_analysis"]
 
@@ -56,7 +57,12 @@ class MultiTfRequest:
             raise ValueError("symbols must be a non-empty array.")
         if len(symbols) > MAX_MULTI_TF_SYMBOLS:
             raise ValueError(f"symbols limited to {MAX_MULTI_TF_SYMBOLS}.")
-        self.symbols = [str(s) for s in symbols]
+        validated_symbols: list[str] = []
+        for raw_sym in symbols:
+            sym_str = str(raw_sym)
+            validate_symbol(sym_str)
+            validated_symbols.append(sym_str)
+        self.symbols = validated_symbols
 
         timeframes = payload.get("timeframes") or list(ANALYSIS_TIMEFRAMES)
         if not isinstance(timeframes, list) or len(timeframes) > len(ANALYSIS_TIMEFRAMES):
@@ -81,8 +87,8 @@ def _analyze_symbol(
     service: StationService,
     symbol: str,
     timeframes: list[str],
-    start: str | None,
-    end: str | None,
+    start: int | None,
+    end: int | None,
     include_candles: bool,
 ) -> dict[str, Any]:
     """One symbol: a single base-grid read, then in-memory resampling."""
@@ -109,6 +115,8 @@ def _analyze_symbol_frames(
     tf_results: list[dict[str, Any]] = []
     base_cache: dict[str, Any] = {}
 
+    resolved_symbol = store.resolve_symbol(symbol) if hasattr(store, "resolve_symbol") else symbol
+
     for tf in sorted(set(timeframes), key=lambda t: -_order(t)):
         try:
             base_tf = base_timeframe_for(tf)
@@ -116,7 +124,7 @@ def _analyze_symbol_frames(
             warnings.append(f"{symbol} {tf}: {e}")
             continue
         if base_tf not in base_cache:
-            frame = store.query(symbol, timeframe=base_tf, start=start, end=end)
+            frame = store.query(resolved_symbol, timeframe=base_tf, start=start, end=end)
             base_cache[base_tf] = frame
         base = base_cache[base_tf]
         if base.empty:

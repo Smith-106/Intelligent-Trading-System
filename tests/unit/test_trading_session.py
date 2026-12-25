@@ -5,7 +5,7 @@ import pytest
 from quantflow.common.config import AppConfig
 from quantflow.common.models import Bar, Direction
 from quantflow.strategy.base import StrategyBase, StrategyContext
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 
 
 class SimpleTestStrategy(StrategyBase):
@@ -125,7 +125,7 @@ class TestWeeklyBaseEquityPointer:
     chain (whose equity is perturbed by fills/fees)."""
 
     def _advance(self, history, base_idx, now_ms):
-        from quantflow.strategy.engine import _weekly_base_equity
+        from quantflow.trading.session import _weekly_base_equity
 
         return _weekly_base_equity(history, base_idx, now_ms)
 

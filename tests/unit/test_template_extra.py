@@ -18,7 +18,9 @@ class _FakeContext(StrategyContext):
     def __init__(self):
         self.signals: list[tuple] = []
 
-    def emit_signal(self, symbol, direction, strength=1.0, price=0.0, strategy_id=""):
+    def emit_signal(
+        self, symbol, direction, strength=1.0, price=0.0, strategy_id="", *args, **kwargs
+    ):
         self.signals.append((symbol, direction, strength, price, strategy_id))
 
 
@@ -79,7 +81,7 @@ class TestTrendFollowingLatestSignalEdge:
         # Build data where entries align with RSI > 70
         n = 200
         np.random.seed(42)
-        close = pd.Series(100 + np.random.randn(n).cumsum())
+        close = pd.Series(100 + np.cumsum(np.random.randn(n)))
         close = close.clip(lower=1)
         df = pd.DataFrame({"close": close, "high": close + 1, "low": close - 1, "volume": 1000.0})
         entries, _exits = s.generate_signals(df)
@@ -91,7 +93,7 @@ class TestTrendFollowingLatestSignalEdge:
         s = TrendFollowingStrategy(params={"rsi_adaptive_profit": True, "profit_take_pct": 0.10})
         n = 200
         np.random.seed(7)
-        close = pd.Series(100 - np.abs(np.random.randn(n).cumsum()))  # declining
+        close = pd.Series(100 - np.abs(np.cumsum(np.random.randn(n))))  # declining
         close = close.clip(lower=1)
         df = pd.DataFrame({"close": close, "high": close + 1, "low": close - 1, "volume": 1000.0})
         entries, _exits = s.generate_signals(df)

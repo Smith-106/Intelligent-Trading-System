@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import time
@@ -337,7 +338,11 @@ class AlertManager:
         text = f"[{level.value.upper()}] {message}"
         if extra:
             text += f"\n{json.dumps(extra, default=str)}"
-        payload = {"chat_id": self.telegram_chat_id, "text": text, "parse_mode": "HTML"}
+        payload = {
+            "chat_id": self.telegram_chat_id,
+            "text": html.escape(text, quote=False),
+            "parse_mode": "HTML",
+        }
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(

@@ -38,15 +38,9 @@ CONTRACT_ID = "MULTI-SYMBOL-DUAL-PATH-20260811"
 
 def _simulate_path_a(close: pd.Series, profile: dict[str, Any]) -> dict[str, Any]:
     """Path A continuous overlay via beta-overlay simulator."""
-    import sys
-    from pathlib import Path
+    from quantflow.strategy.research.beta_overlay import simulate_beta_overlay
 
-    root = Path(__file__).resolve().parents[3]
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
-    from scripts.run_btc_beta_overlay_eval import _simulate_beta_overlay
-
-    eq, meta = _simulate_beta_overlay(
+    eq, meta = simulate_beta_overlay(
         close,
         overlay_weight=float(profile["overlay_weight"]),
         fee=float(profile["fee"]),

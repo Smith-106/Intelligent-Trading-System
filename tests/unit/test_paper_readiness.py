@@ -63,8 +63,17 @@ def test_promote_rejects_without_evidence(tmp_path):
         reg.promote_to_live("m1")
     entry = reg.get("m1")
     assert entry is not None
-    assert entry["status"] == "rejected"
+    # W3-PR6: mid-soak PaperReadinessError keeps model in paper / STAGE_2_SHADOW
+    assert entry["status"] == "paper"
+    assert entry["promotion_stage"] == "stage_2_shadow"
     assert "paper readiness" in entry["reason"]
+    assert entry["last_readiness_check"]["retryable"] is True
+
+    # Subsequent soak completion can still promote the same model cleanly.
+    reg.attach_paper_evidence("m1", {"paper_days": 10, "fills": 30})
+    promoted = reg.promote_to_live("m1")
+    assert promoted["status"] == "live"
+    assert promoted["promotion_stage"] == "stage_3_canary_live"
 
 
 def test_promote_accepts_with_evidence(tmp_path):

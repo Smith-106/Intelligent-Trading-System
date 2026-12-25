@@ -5,8 +5,11 @@ Prevents under-reporting trials (DSR wash). Research OS only.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
+
+from quantflow.common.trial_ledger import TrialLedger
 
 
 @dataclass
@@ -51,8 +54,19 @@ class TrialsAccount:
         }
 
 
-def account_n_trials(breakdown: TrialsBreakdown | dict[str, int]) -> TrialsAccount:
-    """Sum breakdown into n_trials_accounted (minimum 1 if any search occurred)."""
+def account_n_trials(
+    breakdown: TrialsBreakdown | dict[str, int],
+    *,
+    trial_ledger: TrialLedger | None = None,
+    strategy_id: str | None = None,
+    symbol: str | None = None,
+) -> TrialsAccount:
+    """Sum breakdown into n_trials_accounted (minimum 1 if any search occurred).
+
+    When ``trial_ledger`` is provided, verifies hash-chain integrity and uses
+    ``max(breakdown_total, ledger_count)`` as the honest trial floor across
+    restarts (W2-PR2 anti-file-drawer).
+    """
     if isinstance(breakdown, TrialsBreakdown):
         bd = breakdown
     else:
@@ -69,12 +83,21 @@ def account_n_trials(breakdown: TrialsBreakdown | dict[str, int]) -> TrialsAccou
             raise ValueError(f"breakdown.{name} must be >= 0, got {val}")
     total = bd.total()
     notes: list[str] = []
+    bd_dict = bd.to_dict()
+    if trial_ledger is not None:
+        if not trial_ledger.verify_chain():
+            raise ValueError("TrialLedger hash chain verification failed (tampered)")
+        ledger_count = int(trial_ledger.count_trials(strategy_id=strategy_id, symbol=symbol))
+        bd_dict["ledger_recorded"] = ledger_count
+        if ledger_count > total:
+            notes.append(f"trial_ledger floor raised n_trials from {total} to {ledger_count}")
+            total = ledger_count
     if total == 0:
         notes.append("zero search budget — use n_trials_accounted=1 for single fixed config")
         total = 1
     return TrialsAccount(
         n_trials_accounted=total,
-        breakdown=bd.to_dict(),
+        breakdown=bd_dict,
         underreported=False,
         notes=notes,
     )
@@ -83,14 +106,23 @@ def account_n_trials(breakdown: TrialsBreakdown | dict[str, int]) -> TrialsAccou
 def assert_honest_n_trials(
     n_trials_accounted: int,
     breakdown: TrialsBreakdown | dict[str, int],
+    *,
+    trial_ledger: TrialLedger | None = None,
+    strategy_id: str | None = None,
+    symbol: str | None = None,
 ) -> TrialsAccount:
-    """Fail if claimed n_trials is less than sum(breakdown)."""
-    acc = account_n_trials(breakdown)
+    """Fail if claimed n_trials is less than honest floor (breakdown + ledger)."""
+    acc = account_n_trials(
+        breakdown,
+        trial_ledger=trial_ledger,
+        strategy_id=strategy_id,
+        symbol=symbol,
+    )
     claimed = int(n_trials_accounted)
     if claimed < acc.n_trials_accounted:
         acc.underreported = True
         acc.notes.append(
-            f"underreported: claimed n_trials={claimed} < sum(breakdown)={acc.n_trials_accounted}"
+            f"underreported: claimed n_trials={claimed} < honest_floor={acc.n_trials_accounted}"
         )
         # keep accounted as the honest floor
         return acc
@@ -101,7 +133,7 @@ def assert_honest_n_trials(
     return acc
 
 
-def grid_size(param_space: dict[str, tuple[Any, ...] | list[Any]]) -> int:
+def grid_size(param_space: Mapping[str, Sequence[Any]]) -> int:
     """Cartesian product size of discrete param space."""
     if not param_space:
         return 0

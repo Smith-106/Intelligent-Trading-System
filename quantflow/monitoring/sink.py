@@ -17,13 +17,20 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from quantflow.monitoring.alerts import AlertLevel, AlertManager
+from quantflow.monitoring.alerts import AlertCategory, AlertLevel, AlertManager, AlertPriority
 from quantflow.monitoring.metrics import (
+    ALERTS_SENT,
+    ALERTS_SUPPRESSED,
     BAR_PROCESSING_LATENCY,
+    DEGRADATION_TIER,
+    DQ_DATA_STALENESS,
+    DQ_QUALITY_SCORE,
+    DQ_VIOLATIONS,
     GATEWAY_CONNECTED,
     GATEWAY_DISCONNECTS,
     GATEWAY_RECONNECTS,
     KILL_SWITCH_ACTIVATIONS,
+    KILL_SWITCH_ACTIVE,
     KILL_SWITCH_STEP_FAILURES,
     ORDER_LATENCY,
     ORDERS_FILLED,
@@ -36,8 +43,13 @@ from quantflow.monitoring.metrics import (
     STRATEGY_BUDGET_UTILIZATION,
     STRATEGY_PNL,
     start_metrics_server,
+    update_drift_metrics,
+    update_implementation_shortfall_metrics,
+    update_override_metrics,
     update_portfolio_metrics,
+    update_reconciliation_metrics,
     update_research_go_panel_metrics,
+    update_session_health,
 )
 
 logger = logging.getLogger(__name__)
@@ -49,6 +61,34 @@ _LEVEL_MAP = {
     "warning": AlertLevel.WARNING,
     "critical": AlertLevel.CRITICAL,
 }
+
+_LEVEL_PRIORITY_MAP = {
+    "critical": AlertPriority.P0_EMERGENCY,
+    "warning": AlertPriority.P2_MEDIUM,
+    "info": AlertPriority.P3_LOW,
+}
+
+
+def _resolve_alert_category(extra: dict[str, Any] | None) -> AlertCategory:
+    """Resolve AlertCategory from extra['category'], defaulting to SYSTEM_HEALTH."""
+    raw = (extra or {}).get("category")
+    if isinstance(raw, str):
+        try:
+            return AlertCategory(raw)
+        except ValueError:
+            pass
+    return AlertCategory.SYSTEM_HEALTH
+
+
+def _resolve_alert_priority(level: str, extra: dict[str, Any] | None) -> AlertPriority:
+    """Resolve AlertPriority from extra['priority'] or fallback to level mapping."""
+    raw = (extra or {}).get("priority")
+    if isinstance(raw, str):
+        try:
+            return AlertPriority(raw)
+        except ValueError:
+            pass
+    return _LEVEL_PRIORITY_MAP.get(level, AlertPriority.P2_MEDIUM)
 
 
 class DefaultMonitoringSink:
@@ -191,6 +231,104 @@ class DefaultMonitoringSink:
         except Exception:
             logger.exception("record_research_go_panel failed (fail-soft)")
 
+    def record_dq_violation(self, violation_type: str, symbol: str) -> None:
+        DQ_VIOLATIONS.labels(violation_type=violation_type, symbol=symbol).inc()
+
+    def record_dq_staleness(self, symbol: str, seconds: float) -> None:
+        DQ_DATA_STALENESS.labels(symbol=symbol).set(float(seconds))
+
+    def record_dq_score(self, symbol: str, score: float) -> None:
+        DQ_QUALITY_SCORE.labels(symbol=symbol).observe(float(score))
+
+    def record_reconciliation_run(
+        self,
+        *,
+        drift_bps: float,
+        orphan_symbols: list[str],
+        timestamp_seconds: float,
+        ok: bool,
+    ) -> None:
+        update_reconciliation_metrics(
+            drift_bps=drift_bps,
+            orphan_symbols=orphan_symbols,
+            timestamp_seconds=timestamp_seconds,
+            ok=ok,
+        )
+
+    def record_kill_switch_active(self, active: bool) -> None:
+        KILL_SWITCH_ACTIVE.set(1.0 if active else 0.0)
+
+    def record_degradation_tier(self, tier_level: int) -> None:
+        DEGRADATION_TIER.set(float(tier_level))
+
+    def record_session_health(
+        self,
+        *,
+        mode: str,
+        strategy_id: str = "default",
+        up: bool = True,
+        bars_processed: int = 0,
+        last_bar_age_seconds: float = 0.0,
+        open_orders: int = 0,
+    ) -> None:
+        update_session_health(
+            mode=mode,
+            strategy_id=strategy_id,
+            up=up,
+            bars_processed=bars_processed,
+            last_bar_age_seconds=last_bar_age_seconds,
+            open_orders=open_orders,
+        )
+
+    def record_is_bps(
+        self,
+        *,
+        symbol: str,
+        total_is_bps: float,
+        explicit_bps: float,
+        delay_bps: float,
+        impact_bps: float,
+        opportunity_bps: float,
+    ) -> None:
+        update_implementation_shortfall_metrics(
+            symbol=symbol,
+            total_is_bps=total_is_bps,
+            explicit_bps=explicit_bps,
+            delay_bps=delay_bps,
+            impact_bps=impact_bps,
+            opportunity_bps=opportunity_bps,
+        )
+
+    def record_drift(
+        self,
+        *,
+        model_id: str,
+        max_psi: float,
+        severity: str,
+        action: str,
+        concept_brier_delta: float = 0.0,
+    ) -> None:
+        update_drift_metrics(
+            model_id=model_id,
+            max_psi=max_psi,
+            severity=severity,
+            action=action,
+            concept_brier_delta=concept_brier_delta,
+        )
+
+    def record_human_override(
+        self,
+        *,
+        decision: str,
+        override_rate: float,
+        governance_state: str,
+    ) -> None:
+        update_override_metrics(
+            decision=decision,
+            override_rate=override_rate,
+            governance_state=governance_state,
+        )
+
     async def send_alert(
         self,
         message: str,
@@ -199,11 +337,26 @@ class DefaultMonitoringSink:
     ) -> dict[str, bool]:
         if self._alert_mgr is None:
             return {}
-        return await self._alert_mgr.send(
+        category = _resolve_alert_category(extra)
+        priority = _resolve_alert_priority(level, extra)
+        symbol = str((extra or {}).get("symbol", ""))
+        alert_level = _LEVEL_MAP.get(level, AlertLevel.WARNING)
+        suppressed_before = self._alert_mgr.deduplicator.suppressed_count
+        results = await self._alert_mgr.send_routed(
             message,
-            _LEVEL_MAP.get(level, AlertLevel.WARNING),
+            category=category,
+            priority=priority,
+            symbol=symbol,
+            level=alert_level,
             extra=extra,
         )
+        if self._alert_mgr.deduplicator.suppressed_count > suppressed_before:
+            ALERTS_SUPPRESSED.labels(category=category.value).inc()
+        else:
+            for channel, delivered in results.items():
+                if delivered:
+                    ALERTS_SENT.labels(channel=channel, category=category.value).inc()
+        return results
 
 
 def create_default_sink() -> DefaultMonitoringSink:

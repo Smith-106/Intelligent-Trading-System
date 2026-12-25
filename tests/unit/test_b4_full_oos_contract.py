@@ -8,7 +8,9 @@ from pathlib import Path
 
 def test_full_oos_script_exists_and_refuses_b3_entry_equality() -> None:
     root = Path(__file__).resolve().parents[2]
-    script = (root / "scripts" / "run_baseline4_full_oos.py").read_text(encoding="utf-8")
+    script = (root / "scripts" / "research" / "run_baseline4_full_oos.py").read_text(
+        encoding="utf-8"
+    )
     assert "B4-OOS-20260810" in script
     assert "baseline4" in script
     assert "baseline3" in script  # refusal logic

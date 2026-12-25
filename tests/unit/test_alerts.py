@@ -106,6 +106,28 @@ async def test_send_telegram_success_builds_payload(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.asyncio
+async def test_send_telegram_escapes_html_special_chars(monkeypatch: pytest.MonkeyPatch) -> None:
+    """W0-PR1: Telegram parse_mode=HTML must escape <, >, & in message and extra."""
+    manager = AlertManager(telegram_token="tg-token", telegram_chat_id="chat-id")
+    session = _FakeSession(status=200)
+    monkeypatch.setattr("quantflow.monitoring.alerts.aiohttp.ClientSession", lambda: session)
+
+    ok = await manager._send_telegram(
+        "dd < -5% & <b>alert</b>",
+        AlertLevel.CRITICAL,
+        {"detail": "a < b & c > d"},
+    )
+
+    assert ok is True
+    call = cast(dict[str, Any], session.calls[0])
+    payload = cast(dict[str, Any], call["json"])
+    assert "<b>alert</b>" not in payload["text"]
+    assert "&lt;b&gt;alert&lt;/b&gt;" in payload["text"]
+    assert "dd &lt; -5% &amp;" in payload["text"]
+    assert "a &lt; b &amp; c &gt; d" in payload["text"]
+
+
+@pytest.mark.asyncio
 async def test_send_line_success_builds_headers(monkeypatch: pytest.MonkeyPatch) -> None:
     manager = AlertManager(line_token="line-token", line_user_id="user-id")
     session = _FakeSession(status=200)
@@ -214,3 +236,41 @@ async def test_alert_senders_return_false_on_exceptions(
     result = await sender(*args)
 
     assert result is False
+
+
+@pytest.mark.asyncio
+async def test_send_and_send_routed_channel_branch_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover unconfigured channels, explicit level override, and line/webhook routing."""
+    from quantflow.monitoring.alerts import AlertCategory, AlertPriority
+
+    empty_mgr = AlertManager()
+    assert await empty_mgr.send("noop", AlertLevel.INFO) == {}
+    assert (
+        await empty_mgr.send_routed(
+            "noop",
+            category=AlertCategory.DRAWDOWN_BREACH,
+            priority=AlertPriority.P0_EMERGENCY,
+            level=AlertLevel.WARNING,
+        )
+        == {}
+    )
+
+    full_mgr = AlertManager(
+        telegram_token="tg",
+        telegram_chat_id="c",
+        line_token="ln",
+        line_user_id="u",
+        webhook_url="https://example.com/hook",
+    )
+    session = _FakeSession(status=200)
+    monkeypatch.setattr("quantflow.monitoring.alerts.aiohttp.ClientSession", lambda: session)
+    res = await full_mgr.send_routed(
+        "breach",
+        category=AlertCategory.DRAWDOWN_BREACH,
+        priority=AlertPriority.P0_EMERGENCY,
+        symbol="BTC/USDT",
+        level=AlertLevel.CRITICAL,
+    )
+    assert res == {"telegram": True, "line": True, "webhook": True}

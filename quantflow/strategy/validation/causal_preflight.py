@@ -9,7 +9,7 @@ from __future__ import annotations
 import inspect
 import textwrap
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from quantflow.indicators.causal import (
     ShiftFinding,
@@ -57,9 +57,9 @@ def _bump(counts: dict[str, int], severity: str) -> None:
 def _instantiate(strategy: StrategyBase | type) -> StrategyBase:
     if isinstance(strategy, type):
         try:
-            return strategy(None)  # type: ignore[call-arg, return-value]
+            return cast(StrategyBase, strategy(None))
         except Exception:
-            return strategy()  # type: ignore[misc, call-arg, return-value]
+            return cast(StrategyBase, strategy())
     return strategy
 
 

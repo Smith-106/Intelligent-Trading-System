@@ -140,16 +140,15 @@ class TestRdAgentSchemaWiring:
             }
         )
 
-    def test_discover_factors_with_schema_writes_train_slice(self, monkeypatch) -> None:
+    def test_discover_factors_with_schema_writes_train_slice(self, monkeypatch, tmp_path) -> None:
         """CLI path with a DatasetSchema: CSV holds the train slice only and
         schema.json records what the LLM designs against."""
         import json
         import subprocess as sp
-        from pathlib import Path
         from unittest.mock import Mock
 
         from quantflow.common.schema_exposure import SchemaExposure
-        from quantflow.strategy.rd_agent import RDAgentRunner
+        from quantflow.strategy.rd_agent import RDAgentConfig, RDAgentRunner
 
         df = self._ohlcv()
         schema = SchemaExposure.from_dataframe(df, "BTC/USDT")
@@ -160,10 +159,10 @@ class TestRdAgentSchemaWiring:
         monkeypatch.setattr("quantflow.strategy.rd_agent.subprocess.run", fake_run)
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
 
-        RDAgentRunner().discover_factors(df, schema=schema)
+        workdir = tmp_path / "rdagent_work"
+        RDAgentRunner(RDAgentConfig(workdir=str(workdir))).discover_factors(df, schema=schema)
         assert fake_run.call_count == 1, "rdagent CLI was not invoked"
 
-        workdir = Path("data/rdagent_work")
         data = pd.read_csv(workdir / "ohlcv_input.csv")
         train_n = round(len(df) * 0.7)
         assert len(data) == train_n, "CSV must hold the train slice only"
@@ -175,13 +174,12 @@ class TestRdAgentSchemaWiring:
         assert audit["row_count"] == len(df)
         assert any(c["name"] == "close" for c in audit["columns"])
 
-    def test_legacy_call_without_schema_keeps_full_frame(self, monkeypatch) -> None:
+    def test_legacy_call_without_schema_keeps_full_frame(self, monkeypatch, tmp_path) -> None:
         """Backward compatibility: schema=None -> full df to the CLI."""
         import subprocess as sp
-        from pathlib import Path
         from unittest.mock import Mock
 
-        from quantflow.strategy.rd_agent import RDAgentRunner
+        from quantflow.strategy.rd_agent import RDAgentConfig, RDAgentRunner
 
         df = self._ohlcv()
         fake_run = Mock(return_value=sp.CompletedProcess([], 0, stdout="", stderr=""))
@@ -191,8 +189,9 @@ class TestRdAgentSchemaWiring:
         monkeypatch.setattr("quantflow.strategy.rd_agent.subprocess.run", fake_run)
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
 
-        RDAgentRunner().discover_factors(df)
-        data = pd.read_csv(Path("data/rdagent_work/ohlcv_input.csv"))
+        workdir = tmp_path / "rdagent_work"
+        RDAgentRunner(RDAgentConfig(workdir=str(workdir))).discover_factors(df)
+        data = pd.read_csv(workdir / "ohlcv_input.csv")
         assert len(data) == len(df)
 
 
@@ -232,15 +231,14 @@ class TestSplitLayout:
         with pytest.raises(ValueError):
             SchemaExposure.from_dataframe(df, "BTC/USDT", splits=(0.9, 0.1, 0.1))
 
-    def test_rdagent_handoff_uses_explicit_train_segment(self, monkeypatch) -> None:
+    def test_rdagent_handoff_uses_explicit_train_segment(self, monkeypatch, tmp_path) -> None:
         """CLI hand-off honors the explicit train n_bars from schema.splits
         (not the legacy TRAIN_FRACTION threshold)."""
         import json
         import subprocess as sp
-        from pathlib import Path
         from unittest.mock import Mock
 
-        from quantflow.strategy.rd_agent import RDAgentRunner
+        from quantflow.strategy.rd_agent import RDAgentConfig, RDAgentRunner
 
         df = pd.DataFrame(
             {
@@ -256,10 +254,11 @@ class TestSplitLayout:
         monkeypatch.setattr("quantflow.strategy.rd_agent.subprocess.run", fake_run)
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
 
-        RDAgentRunner().discover_factors(df, schema=schema)
-        data = pd.read_csv(Path("data/rdagent_work/ohlcv_input.csv"))
+        workdir = tmp_path / "rdagent_work"
+        RDAgentRunner(RDAgentConfig(workdir=str(workdir))).discover_factors(df, schema=schema)
+        data = pd.read_csv(workdir / "ohlcv_input.csv")
         train_n = next(s.n_bars for s in schema.splits if s.segment == "train")
         assert len(data) == train_n  # 0.6 x 200 = 120, not the 0.7 default
         # Audit file carries the explicit layout.
-        audit = json.loads((Path("data/rdagent_work/schema.json")).read_text(encoding="utf-8"))
+        audit = json.loads((workdir / "schema.json").read_text(encoding="utf-8"))
         assert [s["segment"] for s in audit["splits"]] == ["train", "val", "test"]

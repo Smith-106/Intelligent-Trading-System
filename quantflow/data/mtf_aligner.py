@@ -7,8 +7,10 @@ markets (Q4, SME-09).
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import dataclass, field
+from typing import Any
 
 import pandas as pd
 
@@ -18,11 +20,11 @@ logger = logging.getLogger(__name__)
 
 
 TIMEFRAME_MAP = {
-    "1W": "7D",
+    "1W": "1w",
     "4H": "4h",
     "1H": "1h",
-    "15m": "15min",
-    "1D": "1D",
+    "15m": "15m",
+    "1D": "1d",
 }
 
 # Standard timeframe hierarchy for Liu Yudong style analysis
@@ -108,6 +110,32 @@ class MTFAligner:
             if df is not None and not df.empty:
                 dfs[tf] = df
 
+        return self._assemble_aligned(dfs, tf_list)
+
+    async def align_async(
+        self,
+        symbol: str,
+        timeframes: list[str] | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> MTFData:
+        """Async entry point supporting real async CCXT :class:`DataFetcher`."""
+        tf_list = timeframes or DEFAULT_TIMEFRAMES
+        if len(tf_list) < 3:
+            raise ValueError("Need at least 3 timeframes for MTF analysis")
+
+        dfs: dict[str, pd.DataFrame] = {}
+        for tf in tf_list:
+            df = await self._fetch_timeframe_async(symbol, tf, start, end)
+            if df is not None and not df.empty:
+                dfs[tf] = df
+        return self._assemble_aligned(dfs, tf_list)
+
+    def _assemble_aligned(
+        self,
+        dfs: dict[str, pd.DataFrame],
+        tf_list: list[str],
+    ) -> MTFData:
         if len(dfs) < 3:
             # Fallback: generate synthetic aligned data from available
             return self._fallback_align(dfs, tf_list)
@@ -124,10 +152,11 @@ class MTFAligner:
         # Create aligned index from the most granular timeframe
         aligned_index = self._create_aligned_index(minor, primary)
 
-        # Reindex all DataFrames to the aligned index
-        primary = self._reindex_to_utc(primary, aligned_index)
-        intermediate = self._reindex_to_utc(intermediate, aligned_index)
-        minor = self._reindex_to_utc(minor, aligned_index)
+        # Reindex: shift HTF frames (primary/intermediate) to bar-close
+        # visibility; NEVER shift the minor anchor frame itself.
+        primary = self._reindex_to_utc(primary, aligned_index, shift_htf=True)
+        intermediate = self._reindex_to_utc(intermediate, aligned_index, shift_htf=True)
+        minor = self._reindex_to_utc(minor, aligned_index, shift_htf=False)
 
         return MTFData(
             primary=primary,
@@ -144,18 +173,49 @@ class MTFAligner:
         start: str | None,
         end: str | None,
     ) -> pd.DataFrame | None:
-        """Fetch data for a single timeframe."""
+        """Fetch data for a single timeframe (sync fetchers only)."""
         if self.fetcher is None:
             return None
 
+        ccxt_tf = TIMEFRAME_MAP.get(timeframe, timeframe)
         try:
-            ccxt_tf = TIMEFRAME_MAP.get(timeframe, timeframe)
-            return self.fetcher.fetch_ohlcv(
+            res: Any = self.fetcher.fetch_ohlcv(
                 symbol=symbol,
                 timeframe=ccxt_tf,
                 start=start,
                 end=end,
             )
+        except Exception:
+            logger.warning("Failed to fetch %s %s data", symbol, timeframe, exc_info=True)
+            return None
+        if inspect.isawaitable(res):
+            if inspect.iscoroutine(res):
+                res.close()
+            raise RuntimeError("Async fetcher requires MTFAligner.align_async()")
+        return res
+
+    async def _fetch_timeframe_async(
+        self,
+        symbol: str,
+        timeframe: str,
+        start: str | None,
+        end: str | None,
+    ) -> pd.DataFrame | None:
+        """Fetch data for a single timeframe, awaiting async fetchers cleanly."""
+        if self.fetcher is None:
+            return None
+
+        ccxt_tf = TIMEFRAME_MAP.get(timeframe, timeframe)
+        try:
+            res: Any = self.fetcher.fetch_ohlcv(
+                symbol=symbol,
+                timeframe=ccxt_tf,
+                start=start,
+                end=end,
+            )
+            if inspect.isawaitable(res):
+                return await res
+            return res
         except Exception:
             logger.warning("Failed to fetch %s %s data", symbol, timeframe, exc_info=True)
             return None
@@ -184,20 +244,17 @@ class MTFAligner:
         self,
         df: pd.DataFrame,
         aligned_index: pd.DatetimeIndex,
+        *,
+        shift_htf: bool = True,
     ) -> pd.DataFrame:
         """Reindex a DataFrame to the aligned UTC time index.
 
         Leak-safe forward-fill: higher-timeframe (HTF) OHLCV is only knowable
-        once the HTF bar CLOSES (open_ts + timeframe). CCXT timestamps are
-        bar-open (fetcher.py), so a naive ``reindex(aligned_index).ffill()``
-        would align an HTF bar's own open_ts onto a minor timestamp that falls
-        *inside* the still-unclosed HTF bar, exposing its close early — a
-        multi-timeframe look-ahead leak (deep-research F1 / P0.1).
-
-        Fix: shift the HTF index forward by one HTF period before reindex, so
-        each HTF bar's values become visible only at the next bar's open
-        (== current bar's close). Minor timestamps before the first closed HTF
-        bar correctly yield NaN (no closed bar available yet).
+        once the HTF bar CLOSES (open_ts + timeframe). When ``shift_htf=True``
+        (used for ``primary`` and ``intermediate``), shift the index forward by
+        one HTF period before reindex so unclosed HTF closes never leak. When
+        ``shift_htf=False`` (used for ``minor``), keep the anchor timestamps
+        unshifted so minor bars stay aligned to themselves.
         """
         if df.empty or aligned_index.empty:
             return df
@@ -207,10 +264,11 @@ class MTFAligner:
         elif df.index.tz != aligned_index.tz:
             df = df.tz_convert(aligned_index.tz)
 
-        period = _infer_period(df.index)
-        if period is not None:
-            df = df.copy()
-            df.index = df.index + period  # bar-open -> bar-close visibility
+        if shift_htf:
+            period = _infer_period(df.index)
+            if period is not None:
+                df = df.copy()
+                df.index = df.index + period  # bar-open -> bar-close visibility
         return df.reindex(aligned_index).ffill()
 
     def _fallback_align(

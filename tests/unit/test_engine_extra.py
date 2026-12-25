@@ -10,7 +10,7 @@ import pytest
 from quantflow.common.config import AppConfig
 from quantflow.common.models import Bar, Direction, Signal
 from quantflow.signal.portfolio import PortfolioManager
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 
 
 def _make_bar(price: float = 100.0, idx: int = 0) -> Bar:
@@ -316,8 +316,13 @@ class TestP1WiringEndToEnd:
         session._running = True
         # Stub execution so a would-be order is observable but harmless.
         submitted: list = []
+
+        def _submit_stub(req: object) -> str:
+            submitted.append(req)
+            return "stub-order-id"
+
         session._execution.submit_order = MagicMock(  # type: ignore[method-assign]
-            side_effect=lambda req: submitted.append(req) or "stub-order-id"
+            side_effect=_submit_stub
         )
         # Pre-fill a deep-tail history so the CVaR gate has grounds to block:
         # worst 5% ~ -0.10 < cvar_limit -0.05.

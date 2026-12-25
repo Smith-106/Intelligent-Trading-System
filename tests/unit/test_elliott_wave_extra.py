@@ -77,7 +77,7 @@ class TestClassifyImpulseExtra:
         bearish_overlap = pd.DataFrame(
             {
                 "pivot_idx": [0, 1, 2, 3, 4],
-                "pivot_price": [130.0, 100.0, 118.0, 70.0, 95.0],
+                "pivot_price": [130.0, 100.0, 118.0, 70.0, 125.0],
                 "pivot_type": [1, -1, 1, -1, 1],
             }
         )
@@ -92,7 +92,7 @@ class TestClassifyImpulseExtra:
         pivots = pd.DataFrame(
             {
                 "pivot_idx": [0, 1, 2, 3, 4],
-                "pivot_price": [130.0, 100.0, 118.0, 70.0, 125.0],
+                "pivot_price": [130.0, 100.0, 118.0, 70.0, 95.0],
                 "pivot_type": [1, -1, 1, -1, 1],
             }
         )

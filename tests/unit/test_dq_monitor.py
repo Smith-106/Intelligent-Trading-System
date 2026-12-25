@@ -25,6 +25,7 @@ def _fixed_clock(monkeypatch):
     monkeypatch.setattr(time, "time", lambda: 1_700_000_000.0)
     yield
 
+
 EIGHT_HOURS_MS = 8 * 3600 * 1000
 
 

@@ -53,7 +53,7 @@ class RiskParityOptimizer:
 
     def _annualized_vol(self, returns: list[float]) -> float | None:
         """Annualized sample volatility of a return series, or None."""
-        values = [float(x) for x in returns if not math.isnan(x)]
+        values = [float(x) for x in returns if math.isfinite(x)]
         if len(values) < 2:
             return None
         sigma = statistics.stdev(values)
@@ -162,7 +162,7 @@ class MeanVarianceOptimizer:
         usable: list[str] = []
         series: list[list[float]] = []
         for key in keys:
-            values = [float(x) for x in (returns.get(key) or []) if not math.isnan(x)]
+            values = [float(x) for x in (returns.get(key) or []) if math.isfinite(x)]
             if len(values) < self._min_samples:
                 continue
             sigma = statistics.stdev(values)
@@ -174,10 +174,10 @@ class MeanVarianceOptimizer:
         if len(usable) < 2:
             return self.equal_weight(keys)
 
-        # Series may differ in length (NaN filtering); truncate to the common
-        # length so np.cov receives a rectangular matrix.
+        # Series may differ in length (non-finite filtering); align on the most
+        # recent common tail so np.cov receives a rectangular matrix (W0-PR3).
         min_len = min(len(s) for s in series)
-        matrix = np.array([s[:min_len] for s in series], dtype=float)  # n_assets × n_samples
+        matrix = np.array([s[-min_len:] for s in series], dtype=float)  # n_assets × n_samples
         try:
             cov = np.cov(matrix)
             try:

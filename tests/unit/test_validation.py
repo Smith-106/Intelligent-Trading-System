@@ -118,7 +118,7 @@ class TestCPCV:
 
 class TestDSR:
     def test_dsr_high_sharpe_passes(self):
-        result = deflated_sharpe_ratio(observed_sharpe=3.0, n_trials=10, sample_length=252)
+        result = deflated_sharpe_ratio(observed_sharpe=3.0, n_trials=10, sample_length=504)
         assert result["dsr"] > 0.95
         assert result["passed"]
 
@@ -133,16 +133,17 @@ class TestDSR:
 
     def test_dsr_single_trial(self):
         result = deflated_sharpe_ratio(observed_sharpe=1.0, n_trials=1)
-        # With 1 trial, expected max is 0, so DSR should be high
+        # W2-PR3: With 1 trial, DSR degenerates cleanly to PSR (benchmark=0).
         assert "dsr" in result
+        assert result["is_psr"] is True
+        assert result["dsr"] > 0.5
 
     def test_expected_max_sharpe(self):
         ems = _expected_max_sharpe(100)
         assert ems > 0  # With many trials, expected max > 0
-        # n_trials<=1 is degenerate: fail-closed returns +inf so DSR=0.0
-        # (NO-GO) rather than 0.0 which would trivially pass the gate.
-        ems_1 = _expected_max_sharpe(1)
-        assert ems_1 == float("inf")
+        # W2-PR3: n_trials==1 degenerates cleanly to PSR (0.0); n_trials<1 fails closed (+inf).
+        assert _expected_max_sharpe(1) == 0.0
+        assert _expected_max_sharpe(0) == float("inf")
 
     def test_dsr_handles_expected_max_failure_and_near_zero_variance(self, monkeypatch):
         # scipy ppf failures raise ValueError/OverflowError on bad input;
@@ -159,6 +160,7 @@ class TestDSR:
             skew=10.0,
             kurtosis=-100.0,
             sample_length=2,
+            is_annualized=False,
         )
 
         assert result["expected_max_sharpe"] == float("inf")
@@ -483,7 +485,7 @@ class TestCPCVMemoryRegression:
         n = 200
         dates = pd.date_range("2024-01-01", periods=n, freq="D")
         rng = np.random.default_rng(42)
-        close = pd.Series(100.0 + rng.normal(0, 1, n).cumsum(), index=dates)
+        close = pd.Series(100.0 + np.cumsum(rng.normal(0, 1, n)), index=dates)
         entries = pd.Series(False, index=dates)
         exits = pd.Series(False, index=dates)
         for i in range(0, n, 20):

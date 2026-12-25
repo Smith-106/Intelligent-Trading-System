@@ -27,21 +27,22 @@ import math
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from quantflow.common.config import AppConfig
 from quantflow.common.event_bus import EVENT_FILL, EVENT_RISK
-from quantflow.common.models import Bar
+from quantflow.common.models import Bar, Direction
 from quantflow.common.monitoring_sink import NullMonitoringSink
 from quantflow.execution.engine import ExecutionEngine
 from quantflow.execution.paper_gateway import PaperGateway
 from quantflow.strategy.base import StrategyBase, StrategyContext
-from quantflow.strategy.engine import TradingSession
 from quantflow.strategy.templates.funding_rate import FundingRateStrategy
 from quantflow.strategy.templates.mean_reversion import MeanReversionStrategy
 from quantflow.strategy.templates.non_ma_signal import NonMaSignalStrategy
 from quantflow.strategy.templates.trend_following import TrendFollowingStrategy
 from quantflow.strategy.templates.volatility_breakout import VolatilityBreakoutStrategy
+from quantflow.trading.session import TradingSession
 
 STRATEGIES = {
     "trend_following": TrendFollowingStrategy,
@@ -59,7 +60,7 @@ def _resolve_strategy_class(strategy_name: str) -> type[StrategyBase]:
     if strategy_name in ("liu_yudong_wave", "elliott_wave_liu"):
         from quantflow.strategy.elliott_wave_strategy import LiuYudongWaveStrategy
 
-        return LiuYudongWaveStrategy  # type: ignore[return-value]
+        return LiuYudongWaveStrategy
     raise ValueError(
         f"Unknown strategy '{strategy_name}'. Available: {[*list(STRATEGIES), 'liu_yudong_wave']}"
     )
@@ -127,6 +128,21 @@ class RecordingSink(NullMonitoringSink):
         return {}
 
 
+def _paper_gateway_config(cfg: AppConfig, capital: float) -> dict[str, Any]:
+    """Build PaperGateway config dict from AppConfig (W2-PR1 fidelity forwarding)."""
+    gw_cfg: dict[str, Any] = {
+        "initial_capital": capital,
+        "taker_fee": cfg.execution.taker_fee,
+        "maker_fee": cfg.execution.maker_fee,
+        "slippage": cfg.execution.slippage,
+        "orderbook_fill_enabled": cfg.execution.orderbook_fill_enabled,
+        "orderbook_fill": cfg.execution.orderbook_fill.model_dump(),
+    }
+    if cfg.execution.partial_fill_ratio is not None:
+        gw_cfg["partial_fill_ratio"] = cfg.execution.partial_fill_ratio
+    return gw_cfg
+
+
 def build_session(
     strategy_name: str,
     capital: float = 100_000.0,
@@ -157,18 +173,11 @@ def build_session(
         cfg.risk.max_drawdown = -0.90
 
     strategy_cls = _resolve_strategy_class(strategy_name)
-    strategy = strategy_cls(params=params)  # type: ignore[abstract]
-    session = TradingSession(cfg, [strategy], monitoring_sink=sink)
+    strategy = strategy_cls(params=params)
+    session = TradingSession(cfg, [strategy], initial_capital=capital, monitoring_sink=sink)
     session._execution = ExecutionEngine(
         event_bus=session._event_bus,
-        gateway=PaperGateway(
-            {
-                "initial_capital": capital,
-                "taker_fee": cfg.execution.taker_fee,
-                "maker_fee": cfg.execution.maker_fee,
-                "slippage": cfg.execution.slippage,
-            }
-        ),
+        gateway=PaperGateway(_paper_gateway_config(cfg, capital)),
         timeout=cfg.execution.order_timeout,
         monitoring_sink=sink,
         health_monitor=session._exchange_health,
@@ -217,18 +226,11 @@ def build_multi_symbol_session(
         cfg.risk.max_positions = int(max_positions)
 
     strategy_cls = _resolve_strategy_class(strategy_name)
-    strategy = strategy_cls(params=params)  # type: ignore[abstract]
-    session = TradingSession(cfg, [strategy], monitoring_sink=sink)
+    strategy = strategy_cls(params=params)
+    session = TradingSession(cfg, [strategy], initial_capital=capital, monitoring_sink=sink)
     session._execution = ExecutionEngine(
         event_bus=session._event_bus,
-        gateway=PaperGateway(
-            {
-                "initial_capital": capital,
-                "taker_fee": cfg.execution.taker_fee,
-                "maker_fee": cfg.execution.maker_fee,
-                "slippage": cfg.execution.slippage,
-            }
-        ),
+        gateway=PaperGateway(_paper_gateway_config(cfg, capital)),
         timeout=cfg.execution.order_timeout,
         monitoring_sink=sink,
         health_monitor=session._exchange_health,
@@ -426,6 +428,10 @@ class _DirectionGateWrapper(StrategyBase):
         # bars the inner strategy is supposed to sit out.
         self.required_regime = inner.required_regime
 
+    @property
+    def _in_position(self) -> bool:
+        return bool(getattr(self._inner, "_in_position", False))
+
     def on_init(self, ctx: StrategyContext) -> None:
         self._inner.on_init(ctx)
 
@@ -433,7 +439,29 @@ class _DirectionGateWrapper(StrategyBase):
         allow = self._allow.iloc[self._idx] if self._idx < len(self._allow) else True
         self._idx += 1
         if not bool(allow):
-            return  # gate closed: suppress mean-reversion entries
+            # Gate closed: keep inner rolling buffers fresh and ALWAYS forward
+            # FLAT exits so open positions can close cleanly; suppress entries
+            # and keep inner position state consistent.
+            was_in_pos = bool(getattr(self._inner, "_in_position", False))
+            prev_entry_dir = getattr(self._inner, "_entry_direction", None)
+            temp_ctx = StrategyContext()
+            temp_ctx.params = ctx.params
+            self._inner.on_bar(temp_ctx, bar)
+            for sig in temp_ctx.flush_signals():
+                if sig.direction == Direction.FLAT:
+                    ctx.emit_signal(
+                        sig.symbol,
+                        sig.direction,
+                        strength=sig.strength,
+                        price=sig.price,
+                        strategy_id=sig.strategy_id,
+                    )
+            if not was_in_pos and bool(getattr(self._inner, "_in_position", False)):
+                inner_any: Any = self._inner
+                inner_any._in_position = False
+                if hasattr(self._inner, "_entry_direction"):
+                    inner_any._entry_direction = prev_entry_dir
+            return
         self._inner.on_bar(ctx, bar)
 
     def generate_signals(self, df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
@@ -493,7 +521,8 @@ def _nested_allow(
     entry_min = _TF_MINUTES.get(entry_tf, 60)
     htf_min = _TF_MINUTES.get(htf_agg, entry_min * 4)
     htf_bars = max(1, htf_min // entry_min)
-    htf_close = close.groupby(close.index // htf_bars).transform("last")
+    buckets = np.arange(len(close)) // htf_bars
+    htf_close = close.groupby(buckets).transform("last")
     htf_sma = htf_close.rolling(period * htf_bars).mean()
     # Previous bucket's value (shift by one bucket = htf_bars rows).
     prev_htf_close = htf_close.shift(htf_bars)
@@ -564,6 +593,7 @@ def aggregate(
     alerts: list[dict[str, object]],
     capital: float,
     entry_tf: str = "1h",
+    implementation_shortfall: Any | None = None,
 ) -> dict[str, object]:
     """Fold raw replay records into the report payload."""
     final_equity = curve[-1]["equity"] if curve else capital
@@ -576,7 +606,7 @@ def aggregate(
     sharpe = _sharpe(curve, bars_per_year=bpy)
     # Sample roughly once per day for the JSON payload.
     sample_every = max(1, int(bpy // 365.0) or 1)
-    return {
+    report: dict[str, object] = {
         "bars": len(curve),
         "fills": len(fills),
         "orders": n_orders,
@@ -592,3 +622,10 @@ def aggregate(
         "fills_detail": fills[:50],
         "equity_curve": curve[::sample_every],
     }
+    if implementation_shortfall is not None:
+        report["implementation_shortfall"] = (
+            implementation_shortfall.to_dict()
+            if hasattr(implementation_shortfall, "to_dict")
+            else implementation_shortfall
+        )
+    return report

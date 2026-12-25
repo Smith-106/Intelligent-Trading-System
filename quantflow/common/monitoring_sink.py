@@ -179,6 +179,89 @@ class MonitoringSink(Protocol):
         """
         ...
 
+    def record_dq_violation(self, violation_type: str, symbol: str) -> None:
+        """Increment data-quality violation counter for (violation_type, symbol).
+
+        L1 data/ seam (W1-PR2): replaces direct prometheus_client import in
+        ``quantflow/data/dq_monitor.py``.
+        """
+        ...
+
+    def record_dq_staleness(self, symbol: str, seconds: float) -> None:
+        """Set data-quality staleness gauge in seconds for ``symbol``."""
+        ...
+
+    def record_dq_score(self, symbol: str, score: float) -> None:
+        """Observe composite data-quality score (0-1) for ``symbol``."""
+        ...
+
+    def record_reconciliation_run(
+        self,
+        *,
+        drift_bps: float,
+        orphan_symbols: list[str],
+        timestamp_seconds: float,
+        ok: bool,
+    ) -> None:
+        """Record outcome of a reconciliation cycle (W1-PR5)."""
+        ...
+
+    def record_kill_switch_active(self, active: bool) -> None:
+        """Set the kill-switch active state gauge (1=active, 0=idle) (W1-PR5)."""
+        ...
+
+    def record_degradation_tier(self, tier_level: int) -> None:
+        """Set the 4-tier degradation level gauge (0..3) (W1-PR5)."""
+        ...
+
+    def record_session_health(
+        self,
+        *,
+        mode: str,
+        strategy_id: str = "default",
+        up: bool = True,
+        bars_processed: int = 0,
+        last_bar_age_seconds: float = 0.0,
+        open_orders: int = 0,
+    ) -> None:
+        """Push session liveness / staleness / open-order gauges (W1-PR5)."""
+        ...
+
+    def record_is_bps(
+        self,
+        *,
+        symbol: str,
+        total_is_bps: float,
+        explicit_bps: float,
+        delay_bps: float,
+        impact_bps: float,
+        opportunity_bps: float,
+    ) -> None:
+        """Push Perold 4-component Implementation Shortfall metrics in bps (W2-PR1)."""
+        ...
+
+    def record_drift(
+        self,
+        *,
+        model_id: str,
+        max_psi: float,
+        severity: str,
+        action: str,
+        concept_brier_delta: float = 0.0,
+    ) -> None:
+        """Push ML drift diagnostics and auto de-risking action (W3-PR1)."""
+        ...
+
+    def record_human_override(
+        self,
+        *,
+        decision: str,
+        override_rate: float,
+        governance_state: str,
+    ) -> None:
+        """Push human override rate and governance state metrics (W3-PR5)."""
+        ...
+
     async def send_alert(
         self,
         message: str,
@@ -262,6 +345,75 @@ class NullMonitoringSink:
 
     def record_research_go_panel(self, snapshot: Any) -> None:
         """No-op — research GO gauges are not pushed by the null sink."""
+
+    def record_dq_violation(self, violation_type: str, symbol: str) -> None:
+        """No-op."""
+
+    def record_dq_staleness(self, symbol: str, seconds: float) -> None:
+        """No-op."""
+
+    def record_dq_score(self, symbol: str, score: float) -> None:
+        """No-op."""
+
+    def record_reconciliation_run(
+        self,
+        *,
+        drift_bps: float,
+        orphan_symbols: list[str],
+        timestamp_seconds: float,
+        ok: bool,
+    ) -> None:
+        """No-op."""
+
+    def record_kill_switch_active(self, active: bool) -> None:
+        """No-op."""
+
+    def record_degradation_tier(self, tier_level: int) -> None:
+        """No-op."""
+
+    def record_session_health(
+        self,
+        *,
+        mode: str,
+        strategy_id: str = "default",
+        up: bool = True,
+        bars_processed: int = 0,
+        last_bar_age_seconds: float = 0.0,
+        open_orders: int = 0,
+    ) -> None:
+        """No-op."""
+
+    def record_is_bps(
+        self,
+        *,
+        symbol: str,
+        total_is_bps: float,
+        explicit_bps: float,
+        delay_bps: float,
+        impact_bps: float,
+        opportunity_bps: float,
+    ) -> None:
+        """No-op."""
+
+    def record_drift(
+        self,
+        *,
+        model_id: str,
+        max_psi: float,
+        severity: str,
+        action: str,
+        concept_brier_delta: float = 0.0,
+    ) -> None:
+        """No-op."""
+
+    def record_human_override(
+        self,
+        *,
+        decision: str,
+        override_rate: float,
+        governance_state: str,
+    ) -> None:
+        """No-op."""
 
     async def send_alert(
         self,

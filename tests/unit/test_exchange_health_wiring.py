@@ -16,8 +16,8 @@ from __future__ import annotations
 
 from quantflow.common.config import AppConfig
 from quantflow.common.models import Direction, Portfolio, Signal
-from quantflow.strategy.engine import TradingSession
 from quantflow.strategy.templates.funding_rate import FundingRateStrategy
+from quantflow.trading.session import TradingSession
 
 
 def _make_session(*, health_enabled: bool, exposure_limit: float | None = 0.8) -> TradingSession:

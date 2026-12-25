@@ -19,7 +19,9 @@ class _FakeContext(StrategyContext):
     def __init__(self):
         self.signals: list[tuple] = []
 
-    def emit_signal(self, symbol, direction, strength=1.0, price=0.0, strategy_id=""):
+    def emit_signal(
+        self, symbol, direction, strength=1.0, price=0.0, strategy_id="", *args, **kwargs
+    ):
         self.signals.append((symbol, direction, strength, price, strategy_id))
 
 

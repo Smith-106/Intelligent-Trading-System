@@ -13,7 +13,9 @@ contract for a security primitive imported across layers.
 from __future__ import annotations
 
 import math
+import numbers
 import re
+from typing import Any
 
 # Trading-pair symbols: alphanumerics plus / _ -, max 20 chars. The / is the
 # CCXT pair separator (e.g. "BTC/USDT"); it is replaced with _ when used as a
@@ -62,20 +64,44 @@ def validate_columns(columns: list[str] | tuple[str, ...] | None) -> list[str] |
     return list(dict.fromkeys(columns))
 
 
+def is_finite_number(value: Any) -> bool:
+    """Return True iff ``value`` is a finite real number (explicitly rejecting ``bool``)."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return False
+    return math.isfinite(float(value))
+
+
+def validate_price(price: float, *, allow_zero: bool = False) -> float:
+    """Validate an order or market price.
+
+    Rejects ``bool``, non-numeric values, NaN, +/-inf, negative values, and
+    (unless ``allow_zero=True``) zero. Returns ``float(price)`` on success.
+    """
+    if not is_finite_number(price):
+        raise ValueError(f"Invalid price (must be finite number): {price!r}")
+    val = float(price)
+    if allow_zero:
+        if val < 0:
+            raise ValueError(f"Invalid price (must be >= 0): {price!r}")
+    elif val <= 0:
+        raise ValueError(f"Invalid price (must be > 0): {price!r}")
+    return val
+
+
 def validate_quantity(quantity: float) -> float:
     """Validate an order/position quantity before it reaches the exchange.
 
-    Rejects NaN, +/-inf, zero, and negative values. NaN/inf previously slipped
-    through the live order path (okx_gateway used an opaque ``x == x`` NaN
-    trick that did not catch +inf), and close-position orders built from
-    exchange-reported positions inherited whatever ``float(p.get('contracts'))``
-    returned — including non-finite values from a malformed response. This is
-    the symmetric choke point to ``validate_symbol``: every Order construction
-    on the live path (send_order, close_position, KillSwitch) MUST pass its
-    quantity through here.
+    Rejects ``bool``, non-numeric values, NaN, +/-inf, zero, and negative
+    values. NaN/inf previously slipped through the live order path (okx_gateway
+    used an opaque ``x == x`` NaN trick that did not catch +inf), and
+    close-position orders built from exchange-reported positions inherited
+    whatever ``float(p.get('contracts'))`` returned — including non-finite
+    values from a malformed response. This is the symmetric choke point to
+    ``validate_symbol``: every Order construction on the live path (send_order,
+    close_position, KillSwitch) MUST pass its quantity through here.
 
-    Returns the quantity unchanged on success.
+    Returns ``float(quantity)`` on success.
     """
-    if not math.isfinite(quantity) or quantity <= 0:
+    if not is_finite_number(quantity) or float(quantity) <= 0:
         raise ValueError(f"Invalid quantity (must be finite and > 0): {quantity!r}")
-    return quantity
+    return float(quantity)

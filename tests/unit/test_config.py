@@ -3,14 +3,19 @@
 import tempfile
 from pathlib import Path
 
+import pytest
 import yaml
+from pydantic import ValidationError
 
 from quantflow.common.config import (
     AlertChannelConfig,
     AppConfig,
     DataConfig,
+    ExecutionConfig,
     MonitoringConfig,
+    ReconciliationConfig,
     RiskConfig,
+    StateConfig,
     _deep_merge,
     _load_env_overrides,
     _parse_env_value,
@@ -117,9 +122,8 @@ class TestConfigIO:
             assert loaded.risk.position_limit_pct == cfg.risk.position_limit_pct
 
     def test_load_missing_file(self):
-        cfg = load_config("/nonexistent/path.yaml")
-        assert isinstance(cfg, AppConfig)
-        assert cfg.data.exchange == "okx"
+        with pytest.raises(FileNotFoundError, match="Config file not found"):
+            load_config("/nonexistent/path.yaml")
 
     def test_load_config_applies_yaml_env_and_cli_priority(self, monkeypatch):
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,7 +169,9 @@ class TestConfigIO:
 class TestConfigHelpers:
     def test_parse_env_value_covers_bool_int_float_and_string(self):
         assert _parse_env_value("true") is True
-        assert _parse_env_value("0") is False
+        assert _parse_env_value("false") is False
+        assert _parse_env_value("0") == 0 and type(_parse_env_value("0")) is int
+        assert _parse_env_value("1") == 1 and type(_parse_env_value("1")) is int
         assert _parse_env_value("123") == 123
         assert _parse_env_value("12.5") == 12.5
         assert _parse_env_value("BTC/USDT") == "BTC/USDT"
@@ -238,3 +244,67 @@ class TestConfigHelpers:
 
         assert resolved.exists()
         assert resolved.as_posix().endswith("quantflow/config/strategies/trend_following.yaml")
+
+
+class TestStrictConfigStep3:
+    """W1-PR4 Strict Config Step 3: extra='forbid', overlays, and live safety."""
+
+    @pytest.mark.parametrize(
+        "overlay_path",
+        [
+            "quantflow/config/default.yaml",
+            "quantflow/config/paper_baseline0_overlay.yaml",
+            "quantflow/config/paper_day_orderbook_overlay.yaml",
+            "quantflow/config/paper_ops_resilience_overlay.yaml",
+            "quantflow/config/paper_orderbook_fill_overlay.yaml",
+            "quantflow/config/paper_trades_multi_overlay.yaml",
+        ],
+    )
+    def test_all_packaged_app_config_yamls_pass_strict_schema(self, overlay_path: str) -> None:
+        cfg = load_config(overlay_path)
+        assert isinstance(cfg, AppConfig)
+        assert cfg.monitoring.prometheus_port == 8000
+
+    def test_unknown_keys_rejected_by_extra_forbid(self) -> None:
+        with pytest.raises(ValidationError):
+            AppConfig.model_validate({"unknown_top_level": True})
+        with pytest.raises(ValidationError):
+            ExecutionConfig.model_validate({"unknown_exec_key": 123})
+
+    def test_live_mode_requires_kill_switch_reconciliation_and_state_wal(self) -> None:
+        with pytest.raises(ValidationError, match="kill_switch_enabled"):
+            AppConfig(
+                execution=ExecutionConfig(mode="live"),
+                risk=RiskConfig(kill_switch_enabled=False),
+                reconciliation=ReconciliationConfig(enabled=True),
+                state=StateConfig(enabled=True),
+            )
+        with pytest.raises(ValidationError, match=r"reconciliation\.enabled"):
+            AppConfig(
+                execution=ExecutionConfig(mode="live"),
+                risk=RiskConfig(kill_switch_enabled=True),
+                reconciliation=ReconciliationConfig(enabled=False),
+                state=StateConfig(enabled=True),
+            )
+        with pytest.raises(ValidationError, match=r"state\.enabled"):
+            AppConfig(
+                execution=ExecutionConfig(mode="okx"),
+                risk=RiskConfig(kill_switch_enabled=True),
+                reconciliation=ReconciliationConfig(enabled=True),
+                state=StateConfig(enabled=False),
+            )
+        with pytest.raises(ValidationError, match=r"state\.wal_path"):
+            AppConfig(
+                execution=ExecutionConfig(mode="live"),
+                risk=RiskConfig(kill_switch_enabled=True),
+                reconciliation=ReconciliationConfig(enabled=True),
+                state=StateConfig(enabled=True, wal_path="   "),
+            )
+
+        valid_live = AppConfig(
+            execution=ExecutionConfig(mode="live"),
+            risk=RiskConfig(kill_switch_enabled=True),
+            reconciliation=ReconciliationConfig(enabled=True),
+            state=StateConfig(enabled=True, wal_path="./data/oms_wal.sqlite"),
+        )
+        assert valid_live.execution.mode == "live"

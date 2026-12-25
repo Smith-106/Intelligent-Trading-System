@@ -17,6 +17,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -45,6 +46,7 @@ class _Ctx:
         strength: float = 1.0,
         price: float = 0.0,
         strategy_id: str = "",
+        **kwargs: object,
     ) -> None:
         self.signals.append((symbol, direction, strength, price, strategy_id))
 
@@ -95,9 +97,9 @@ class _FakeClassifier:
 # ---------------------------------------------------------------------------
 
 
-def _fake_registry(**overrides) -> MagicMock:
+def _fake_registry(**overrides: Any) -> MagicMock:
     reg = MagicMock()
-    default = {
+    default: dict[str, Any] = {
         "list_models": [],
         "get": None,
     }
@@ -163,8 +165,9 @@ class TestAIFactorStrategy:
         s = AIFactorStrategy(
             params={"fast_ma_period": 3, "slow_ma_period": 5, "registry_dir": "/x"}
         )
-        # force no model -> pure momentum path
+        # Inject a fitted classifier stub (W0-PR4 fails closed when model is None).
         s._model_loaded = True
+        s._model = _FakeClassifier()
         ctx = _Ctx()
         # flat warmup so the fast/slow crossover happens after min_history
         seq = [100.0] * 10 + [101.0, 102.0, 103.0, 104.0, 105.0, 99.0, 98.0, 97.0, 96.0, 95.0]
@@ -221,8 +224,9 @@ class TestAIFactorStrategy:
         s._model = MagicMock()
         s._model.predict_proba.side_effect = RuntimeError("boom")
         df = _df(30)
-        entries, _exits = s.generate_signals(df)
-        assert int(entries.sum()) >= 0  # degraded to momentum, no raise
+        entries, exits = s.generate_signals(df)
+        assert int(entries.sum()) == 0
+        assert int(exits.sum()) == 0
 
     def test_predict_up_empty_features(self) -> None:
         s = AIFactorStrategy()
@@ -283,7 +287,13 @@ class TestMLEnsemble:
         monkeypatch.setitem(sys.modules, "sklearn.ensemble", ensemble)
 
         joblib = ModuleType("joblib")
-        joblib.dump = lambda model, path: dumps.append(str(path))
+
+        def _dump(model: object, path: object) -> None:
+            p = Path(str(path))
+            p.write_bytes(b"fake-weights")
+            dumps.append(str(p))
+
+        joblib.dump = _dump
         monkeypatch.setitem(sys.modules, "joblib", joblib)
 
         result = strategy.train_model(df, labels, meta_labels=None)
@@ -292,25 +302,69 @@ class TestMLEnsemble:
         assert strategy._model is not None
         assert strategy._meta_model is None
         # only the primary model is dumped (no _meta.joblib)
-        assert dumps == [str(tmp_path / "model.joblib")]
+        assert len(dumps) == 1
+        assert (tmp_path / "model.joblib").is_file()
+        assert (tmp_path / "model.manifest.json").is_file()
+        assert not (tmp_path / "model_meta.joblib").exists()
 
     def test_load_model_primary_only_meta_missing(self, tmp_path: Path) -> None:
-        """Primary artifact exists, meta artifact absent -> 401 False branch."""
-        from joblib import dump
+        """Signed primary artifact loads cleanly; absent meta artifact leaves _meta_model None."""
+        from sklearn.ensemble import GradientBoostingClassifier
 
+        from quantflow.indicators.canonical_pipeline import DefaultCanonicalFeaturePipeline
+        from quantflow.strategy.model_artifact import save_signed_artifact
+
+        features = pd.DataFrame({"f1": [0.1, 0.2, 0.3, 0.4], "f2": [1.0, 2.0, 3.0, 4.0]})
+        model = GradientBoostingClassifier(n_estimators=5, random_state=42).fit(
+            features, pd.Series([0, 1, 0, 1])
+        )
         primary = tmp_path / "model.joblib"
-        dump({"kind": "primary"}, primary)
+        dag_hash = DefaultCanonicalFeaturePipeline().dag_hash(preset="ml_ensemble")
+        save_signed_artifact(
+            model=model,
+            model_id="model",
+            weights_path=primary,
+            pipeline_dag_hash=dag_hash,
+            features=features,
+        )
         strategy = MLEnsembleStrategy(params={"model_path": str(primary)})
         strategy._load_model()
-        assert strategy._model == {"kind": "primary"}
+        assert isinstance(strategy._model, GradientBoostingClassifier)
         assert strategy._meta_model is None
 
     def test_load_model_primary_and_meta(self, tmp_path: Path) -> None:
-        from joblib import dump
+        from sklearn.ensemble import GradientBoostingClassifier
 
+        from quantflow.indicators.canonical_pipeline import DefaultCanonicalFeaturePipeline
+        from quantflow.strategy.model_artifact import save_signed_artifact
+
+        features = pd.DataFrame({"f1": [0.1, 0.2, 0.3, 0.4], "f2": [1.0, 2.0, 3.0, 4.0]})
+        y = pd.Series([0, 1, 0, 1])
+        primary_model = GradientBoostingClassifier(n_estimators=5, random_state=42).fit(features, y)
+        meta_features = pd.DataFrame(
+            {"primary_pred": [0, 1, 0, 1], "primary_proba": [0.2, 0.8, 0.3, 0.9]}
+        )
+        meta_model = GradientBoostingClassifier(n_estimators=5, random_state=42).fit(
+            meta_features, y
+        )
         primary = tmp_path / "model.joblib"
-        dump({"kind": "primary"}, primary)
-        dump({"kind": "meta"}, tmp_path / "model_meta.joblib")
+        meta = tmp_path / "model_meta.joblib"
+        dag_hash = DefaultCanonicalFeaturePipeline().dag_hash(preset="ml_ensemble")
+        save_signed_artifact(
+            model=primary_model,
+            model_id="model",
+            weights_path=primary,
+            pipeline_dag_hash=dag_hash,
+            features=features,
+        )
+        save_signed_artifact(
+            model=meta_model,
+            model_id="model_meta",
+            weights_path=meta,
+            pipeline_dag_hash=dag_hash,
+            features=meta_features,
+        )
         strategy = MLEnsembleStrategy(params={"model_path": str(primary)})
         strategy._load_model()
-        assert strategy._meta_model == {"kind": "meta"}
+        assert isinstance(strategy._model, GradientBoostingClassifier)
+        assert isinstance(strategy._meta_model, GradientBoostingClassifier)

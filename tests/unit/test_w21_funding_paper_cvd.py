@@ -10,11 +10,11 @@ import pytest
 from quantflow.common.config import AppConfig, RiskConfig
 from quantflow.indicators.volume import cvd_from_trades, cvd_proxy
 from quantflow.signal.funding_risk_gate import REASON, evaluate_funding_risk
-from quantflow.strategy.research.elliott_paper_replay_smoke import (
+from quantflow.trading.elliott_replay_smoke import (
     ElliottPaperReplaySmokeReport,
     run_elliott_paper_replay_smoke,
 )
-from quantflow.strategy.research.paper_replay import _resolve_strategy_class, build_session
+from quantflow.trading.replay import _resolve_strategy_class, build_session
 
 
 class TestW21aFundingRiskGate:
@@ -36,8 +36,8 @@ class TestW21aFundingRiskGate:
         from quantflow.common.pause_reasons import PauseReasonSet
         from quantflow.execution.engine import ExecutionEngine
         from quantflow.execution.paper_gateway import PaperGateway
-        from quantflow.strategy.engine import TradingSession
         from quantflow.strategy.templates.trend_following import TrendFollowingStrategy
+        from quantflow.trading.session import TradingSession
 
         cfg = AppConfig(
             risk=RiskConfig(
@@ -57,9 +57,13 @@ class TestW21aFundingRiskGate:
 
         session.note_funding_rate("BTC/USDT", 0.005)
         assert session._risk_pauses.is_paused
-        assert REASON in session._risk_pauses.reasons
+        assert f"{REASON}:BTC/USDT" in session._risk_pauses.reasons
 
-        # under threshold clears soft pause
+        # normal rate on another symbol must not clear BTC/USDT pause
+        session.note_funding_rate("ETH/USDT", 0.0001)
+        assert f"{REASON}:BTC/USDT" in session._risk_pauses.reasons
+
+        # under threshold on BTC/USDT clears its soft pause
         session.note_funding_rate("BTC/USDT", 0.0001)
         assert not session._risk_pauses.is_paused
 

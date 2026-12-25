@@ -27,13 +27,13 @@ from quantflow.execution.engine import ExecutionEngine
 from quantflow.indicators.engine import IndicatorEngine
 from quantflow.monitoring.sink import create_default_sink
 from quantflow.strategy.base import StrategyBase, StrategyContext
-from quantflow.strategy.engine import TradingSession
 from quantflow.strategy.research.backtest import BacktestEngine
 from quantflow.strategy.research.optimizer import StrategyOptimizer
 from quantflow.strategy.templates.mean_reversion import MeanReversionStrategy
 from quantflow.strategy.templates.trend_following import TrendFollowingStrategy
 from quantflow.strategy.templates.volatility_breakout import VolatilityBreakoutStrategy
 from quantflow.strategy.validation.wfo import walk_forward_optimization
+from quantflow.trading.session import TradingSession
 
 # ---------------------------------------------------------------------------
 # Data models

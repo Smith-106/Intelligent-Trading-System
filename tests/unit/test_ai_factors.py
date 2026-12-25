@@ -18,9 +18,9 @@ class TestAIFactorEngine:
         n = 200
         features = pd.DataFrame(
             {
-                "rsi": np.random.randn(n).cumsum() + 50,
-                "macd": np.random.randn(n).cumsum(),
-                "volume_ratio": np.random.randn(n).cumsum() + 1,
+                "rsi": np.cumsum(np.random.randn(n)) + 50,
+                "macd": np.cumsum(np.random.randn(n)),
+                "volume_ratio": np.cumsum(np.random.randn(n)) + 1,
             }
         )
         primary_signals = pd.Series(np.random.choice([1, -1, 0], n), index=features.index)

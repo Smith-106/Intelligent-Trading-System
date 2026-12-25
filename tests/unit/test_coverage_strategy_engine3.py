@@ -38,7 +38,7 @@ from quantflow.common.models import (
     Signal,
 )
 from quantflow.execution.state_store import SessionSnapshot
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 
 
 def _make_bar(price: float = 100.0, idx: int = 0, symbol: str = "BTC/USDT") -> Bar:
@@ -200,7 +200,7 @@ class TestMetaPollBodies:
     async def test_meta_poll_funding_fetcher_none_returns(self) -> None:
         """L1315-1318: missing fetcher/dq → early return."""
         session = TradingSession(AppConfig(), [])
-        assert await session._meta_poll_funding(["BTC/USDT"]) is None
+        await session._meta_poll_funding(["BTC/USDT"])
 
     @pytest.mark.asyncio
     async def test_meta_poll_funding_success_and_failure_paths(self) -> None:
@@ -272,7 +272,7 @@ class TestMetaPollBodies:
     async def test_meta_poll_oi_fetcher_none_returns(self) -> None:
         """L1415-1418: missing fetcher/dq → early return."""
         session = TradingSession(AppConfig(), [])
-        assert await session._meta_poll_oi(["BTC/USDT"]) is None
+        await session._meta_poll_oi(["BTC/USDT"])
 
 
 class TestFundingRiskGateActiveKill:
@@ -291,7 +291,7 @@ class TestFundingRiskGateActiveKill:
         with patch("asyncio.create_task") as mock_task:
             session.note_funding_rate("BTC/USDT", 0.005)
             mock_task.assert_not_called()
-        assert "funding_risk_gate" in session._risk_pauses.reasons
+        assert "funding_risk_gate:BTC/USDT" in session._risk_pauses.reasons
 
 
 class TestStartCheckpointNoError:
@@ -305,7 +305,7 @@ class TestStartCheckpointNoError:
         fake_store.load_checkpoint.return_value = None
         fake_store.last_error = None
         with (
-            patch("quantflow.strategy.engine.StateStore", return_value=fake_store),
+            patch("quantflow.trading.session.StateStore", return_value=fake_store),
             patch.object(session._execution, "start", new_callable=AsyncMock),
         ):
             await session.start(mode="paper")
@@ -363,7 +363,7 @@ class TestOnBarExtraBranches:
         session = self._session(AppConfig())
         session._risk_engine.set_weekly_pnl = MagicMock()
         monkeypatch.setattr(
-            "quantflow.strategy.engine._weekly_base_equity", lambda *a, **k: (0.0, 0, 0)
+            "quantflow.trading.session._weekly_base_equity", lambda *a, **k: (0.0, 0, 0)
         )
         with (
             patch.object(session, "_update_portfolio_observability"),

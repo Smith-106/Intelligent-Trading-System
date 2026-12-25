@@ -21,7 +21,7 @@ class TestW26aFreeze:
 
     def test_freeze_script_writes_frozen(self, tmp_path: Path) -> None:
         import scripts.freeze_baseline4_adjudication as freeze_mod
-        import scripts.run_baseline4_challenger as b4
+        import scripts.research.run_baseline4_challenger as b4
 
         out = tmp_path / "baseline4" / "w26"
         assert b4.main(["--dry-run", "--out-dir", str(out)]) == 0
@@ -66,7 +66,7 @@ class TestW26bCli:
         assert (tmp_path / "pkg" / "cost_report.json").is_file()
 
     def test_freeze_b4_cli(self, tmp_path: Path) -> None:
-        import scripts.run_baseline4_challenger as b4
+        import scripts.research.run_baseline4_challenger as b4
         from quantflow.cli.main import app
 
         out = tmp_path / "baseline4" / "cli"

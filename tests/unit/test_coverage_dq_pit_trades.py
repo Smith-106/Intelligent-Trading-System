@@ -7,6 +7,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
+from quantflow.common.clock import FrozenClock
 from quantflow.data.dq_monitor import (
     DataQualityMonitor,
     DataQualityScore,
@@ -61,73 +62,118 @@ def test_dq_dataclass_helpers() -> None:
 
 @pytest.mark.asyncio
 async def test_dq_monitor_prometheus_violation_paths() -> None:
-    """Single prometheus-enabled monitor: all bar violation + meta counter paths.
+    """Sink-routed DQ monitor: all bar violation + meta counter paths with FrozenClock."""
 
-    prometheus_client's default registry rejects duplicate metric names, so
-    exactly ONE monitor with enable_prometheus=True may be constructed per
-    test process — keep all of it in this one test.
-    """
-    mon = DataQualityMonitor(enable_prometheus=True)  # in-memory fallback
+    class _RecordingSink:
+        def __init__(self) -> None:
+            self.violations: list[tuple[str, str]] = []
+            self.staleness: list[tuple[str, float]] = []
+            self.scores: list[tuple[str, float]] = []
+            self.risk_events: list[tuple[str, str]] = []
+
+        def record_dq_violation(self, violation_type: str, symbol: str) -> None:
+            self.violations.append((violation_type, symbol))
+
+        def record_dq_staleness(self, symbol: str, staleness_seconds: float) -> None:
+            self.staleness.append((symbol, staleness_seconds))
+
+        def record_dq_score(self, symbol: str, score: float) -> None:
+            self.scores.append((symbol, score))
+
+        def record_risk_event(self, event_type: str, severity: str) -> None:
+            self.risk_events.append((event_type, severity))
+
     T0 = 1_700_000_000_000
+    clock = FrozenClock(T0)
+    sink = _RecordingSink()
+    mon = DataQualityMonitor(enable_prometheus=True, monitoring_sink=sink, clock=clock)
 
-    # NOTE: MAX_STALENESS_SECONDS is 60.0 (seconds) but bar timestamps are
-    # epoch-MILLISECONDS, so any gap > 60ms counts as stale (existing
-    # behavior). Use 30ms steps for the mid-range and large gaps for stale.
-
-    # First bar: fresh / continuous / normal -> valid.
+    # First bar at T0 (ms): fresh / continuous / normal -> valid.
     r1 = await mon.validate_bar(_Bar("BTC/USDT", T0, 100.0, 10.0))
     assert r1.valid
+    assert sink.staleness[-1] == ("BTC/USDT", 0.0)
 
-    # Staleness > 60ms -> freshness 0.0 (line 392), gauge set (384), violation + counter.
+    # Advance wall clock by 120s and deliver bar at T0 + 120s -> inter-bar gap 120s > 60s -> stale.
+    clock.advance(120.0)
     r2 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 120_000, 100.0, 10.0))
     assert not r2.valid
     assert any(v["type"] == "staleness_exceeded" for v in r2.violations)
+    assert ("staleness", "BTC/USDT") in sink.violations
 
-    # Staleness <= 0 -> freshness 1.0 (line 388).
+    # Same timestamp (gap == 0s, wall_age == 0s) -> freshness 1.0.
     r3 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 120_000, 100.0, 10.0))
     assert r3.valid
 
-    # Price spike in the mid range (0.05, 0.10] -> continuity 0.4 (line 437).
-    # Staleness 30ms -> freshness 0.5 -> not a staleness violation.
-    r4 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 120_030, 108.0, 10.0))
+    # Price spike in the mid range (0.05, 0.10] -> continuity 0.4.
+    # Gap 30s -> freshness 0.5 -> not a staleness violation.
+    clock.advance(30.0)
+    r4 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 150_000, 108.0, 10.0))
     assert any(v["type"] == "price_spike_anomaly" for v in r4.violations)
 
-    # Volume ratio in (10, 20] -> anomaly 0.5 (lines 484-487), no volume violation.
-    # (overall score 0.65 < 0.7 -> result invalid but no violations appended.)
-    r5 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 120_060, 108.0, 150.0))
+    # Volume ratio in (10, 20] -> anomaly 0.5, no volume violation.
+    clock.advance(30.0)
+    r5 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 180_000, 108.0, 150.0))
     assert not any(v["type"] == "volume_anomaly" for v in r5.violations)
 
-    # Volume ratio > 20 -> anomaly 0.0 (lines 488-489), violation + counter.
-    r6 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 120_090, 108.0, 500.0))
+    # Volume ratio > 20 -> anomaly 0.0, violation + sink emission.
+    clock.advance(30.0)
+    r6 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 210_000, 108.0, 500.0))
     assert any(v["type"] == "volume_anomaly" for v in r6.violations)
+    assert ("volume_anomaly", "BTC/USDT") in sink.violations
 
-    # last_close == 0 -> continuity 0.0 (line 426).
+    # last_close == 0 -> continuity 0.0.
     await mon._state_set("dq:last_close:BTC/USDT", 0)
-    r7 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 120_120, 100.0, 10.0))
+    clock.advance(30.0)
+    r7 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 240_000, 100.0, 10.0))
     assert any(v["type"] == "price_spike_anomaly" for v in r7.violations)
-    # The zero-close branch returns before storing; reset for the next bars.
     await mon._state_set("dq:last_close:BTC/USDT", 100)
 
-    # avg_volume == 0 with zero volume -> anomaly 1.0 (line 471, ternary True).
+    # avg_volume == 0 with zero volume -> anomaly 1.0.
     await mon._state_set("dq:avg_volume:BTC/USDT", 0)
-    r8 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 120_150, 100.0, 0.0))
+    clock.advance(30.0)
+    r8 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 270_000, 100.0, 0.0))
     assert r8.valid
 
-    # avg_volume == 0 with non-zero volume -> anomaly 0.0 (line 471, ternary False).
-    r9 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 120_180, 100.0, 5.0))
+    # avg_volume == 0 with non-zero volume -> anomaly 0.0.
+    clock.advance(30.0)
+    r9 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 300_000, 100.0, 5.0))
     assert any(v["type"] == "volume_anomaly" for v in r9.violations)
 
-    # Meta-feed violation with prometheus enabled -> counter in _finish_meta_validation (601).
-    import time
+    # Non-finite / non-positive close and negative volume -> fail closed.
+    clock.advance(1.0)
+    r10 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 301_000, float("nan"), -1.0))
+    assert not r10.valid
+    assert any(v["type"] == "price_spike_anomaly" for v in r10.violations)
+    assert any(v["type"] == "volume_anomaly" for v in r10.violations)
 
+    # Future timestamp (> MAX_FUTURE_DRIFT_SECONDS) -> freshness 0.0.
+    r11 = await mon.validate_bar(_Bar("BTC/USDT", T0 + 900_000, 100.0, 1.0))
+    assert not r11.valid
+    assert any(v["type"] == "staleness_exceeded" for v in r11.violations)
+
+    # Non-finite timestamp -> freshness 0.0.
+    r12 = await mon.validate_bar(_Bar("BTC/USDT", float("nan"), 100.0, 1.0))  # type: ignore[arg-type]
+    assert not r12.valid
+    assert any(v["type"] == "staleness_exceeded" for v in r12.violations)
+
+    # First-bar wall-clock freshness branches (0 < wall_age <= 60s and > 60s).
+    mon_wall = DataQualityMonitor(clock=FrozenClock(T0 + 30_000))
+    r_mid = await mon_wall.validate_bar(_Bar("ETH/USDT", T0, 2000.0, 10.0))
+    assert r_mid.score.freshness_score == pytest.approx(0.5)
+    r_old = await mon_wall.validate_bar(_Bar("SOL/USDT", T0 - 120_000, 100.0, 10.0))
+    assert not r_old.valid and r_old.score.freshness_score == 0.0
+
+    # Meta-feed violation -> sink emits violation + risk event.
     stale = mon.validate_funding_rate(
         {
             "symbol": "BTC/USDT",
-            "fetched_at_ms": time.time() * 1000.0 - 100 * 3600 * 1000,
+            "fetched_at_ms": clock.now_ms() - 100 * 3600 * 1000,
             "settled_interval_ms": 8 * 3600 * 1000,
         }
     )
-    assert not stale.valid  # 540-543 age-stale path
+    assert not stale.valid
+    assert ("stale_funding", "BTC/USDT") in sink.violations
+    assert ("dq_stale_funding", "warning") in sink.risk_events
 
 
 @pytest.mark.asyncio
@@ -139,12 +185,14 @@ async def test_dq_monitor_redis_set_failure_degrades() -> None:
         async def set(self, key: str, value: Any) -> None:
             raise ConnectionError("redis SET down")
 
-    mon = DataQualityMonitor(redis_cache=_SetBrokenRedis(), enable_prometheus=False)
+    t0 = 1_700_000_000_000
+    clock = FrozenClock(t0)
+    mon = DataQualityMonitor(redis_cache=_SetBrokenRedis(), enable_prometheus=False, clock=clock)
     assert not mon.is_degraded
-    res = await mon.validate_bar(_Bar("BTC/USDT", 1_000, 100.0, 10.0))
-    assert res.valid  # first bar path via fallback after SET failure (333-334)
+    res = await mon.validate_bar(_Bar("BTC/USDT", t0, 100.0, 10.0))
+    assert res.valid  # first bar path via fallback after SET failure
     assert mon.is_degraded
-    # Second degradation call -> already-degraded guard (345->exit).
+    # Second degradation call -> already-degraded guard.
     mon._enter_degraded_mode("again")
     assert mon.is_degraded
 
@@ -169,9 +217,11 @@ async def test_dq_monitor_redis_success_and_get_failure_paths() -> None:
         async def set(self, key: str, value: Any) -> None:
             return None
 
-    mon = DataQualityMonitor(redis_cache=_OkRedis(), enable_prometheus=False)
-    res = await mon.validate_bar(_Bar("BTC/USDT", 1_000, 100.0, 10.0))
-    assert res.valid  # 332 redis set success return
+    t0 = 1_700_000_000_000
+    clock = FrozenClock(t0)
+    mon = DataQualityMonitor(redis_cache=_OkRedis(), enable_prometheus=False, clock=clock)
+    res = await mon.validate_bar(_Bar("BTC/USDT", t0, 100.0, 10.0))
+    assert res.valid  # redis set success return
 
     class _BrokenRedis:
         async def get(self, key: str) -> str:
@@ -180,12 +230,15 @@ async def test_dq_monitor_redis_success_and_get_failure_paths() -> None:
         async def set(self, key: str, value: Any) -> None:
             raise ConnectionError("set down")
 
-    # No in-memory fallback -> GET failure degrades then returns None (316-317, 321).
+    # No in-memory fallback -> GET failure degrades then returns None.
     mon2 = DataQualityMonitor(
-        redis_cache=_BrokenRedis(), enable_prometheus=False, use_in_memory_fallback=False
+        redis_cache=_BrokenRedis(),
+        enable_prometheus=False,
+        use_in_memory_fallback=False,
+        clock=clock,
     )
-    res2 = await mon2.validate_bar(_Bar("BTC/USDT", 1_000, 100.0, 10.0))
-    assert res2.valid  # 336->exit fallback is None
+    res2 = await mon2.validate_bar(_Bar("BTC/USDT", t0, 100.0, 10.0))
+    assert res2.valid  # fallback is None
     assert mon2.is_degraded
 
 
@@ -216,12 +269,45 @@ async def test_dq_monitor_violations_without_prometheus() -> None:
     assert report["symbol"] == "BTC/USDT"  # 626-629 success path
 
 
-def test_dq_monitor_prometheus_import_error_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_dq_monitor_no_prometheus_import_and_sink_swallows_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W1-PR2: L1 dq_monitor never imports prometheus_client and swallows sink exceptions."""
     import sys
 
     monkeypatch.setitem(sys.modules, "prometheus_client", None)
-    mon = DataQualityMonitor(enable_prometheus=True)
-    assert not mon._enable_prometheus  # 206-208 ImportError -> disabled
+
+    class _AllFailingSink:
+        def record_dq_violation(self, violation_type: str, symbol: str) -> None:
+            raise RuntimeError("violation boom")
+
+        def record_dq_staleness(self, symbol: str, staleness_seconds: float) -> None:
+            raise RuntimeError("staleness boom")
+
+        def record_dq_score(self, symbol: str, score: float) -> None:
+            raise RuntimeError("score boom")
+
+        def record_risk_event(self, event_type: str, severity: str) -> None:
+            raise RuntimeError("risk boom")
+
+    T0 = 1_700_000_000_000
+    clock = FrozenClock(T0)
+    mon = DataQualityMonitor(enable_prometheus=True, monitoring_sink=_AllFailingSink(), clock=clock)
+    # Works cleanly even with prometheus_client blocked and every sink call raising.
+    res = await mon.validate_bar(_Bar("BTC/USDT", T0 - 120_000, 100.0, 10.0))
+    assert not res.valid
+    # Epoch seconds (< 1e11) normalization and bar without timestamp attribute also work.
+    res_sec = await mon.validate_bar(_Bar("ETH/USDT", int(T0 // 1000), 100.0, 10.0))
+    assert res_sec.valid
+
+    class _NoTsBar:
+        symbol = "SOL/USDT"
+        close = 50.0
+        volume = 1.0
+
+    res_nots = await mon.validate_bar(_NoTsBar())
+    assert res_nots.valid
 
 
 @pytest.mark.asyncio
@@ -547,7 +633,7 @@ async def test_trades_ingest_adapter_and_attach(tmp_path) -> None:
 
     class _Fetcher:
         def __init__(self) -> None:
-            self.calls: list[tuple[str, Any]] = []
+            self.calls: list[tuple[Any, ...]] = []
 
         async def fetch_trades(self, symbol: str, limit: int = 100) -> pd.DataFrame:
             self.calls.append(("fetch", symbol, limit))

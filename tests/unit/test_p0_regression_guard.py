@@ -1,6 +1,6 @@
 """P0 regression guard — ensures backtest outputs remain byte-for-byte stable.
 
-Loads the baseline produced by ``scripts/establish_p0_baseline.py`` from
+Loads the baseline produced by ``scripts/research/establish_p0_baseline.py`` from
 ``.workflow/artifacts/p0-baseline/test-results.json``, re-runs the same 4
 strategies with identical parameters, and compares every metric at
 ``rel=1e-9`` precision.  Signal hashes are compared byte-for-byte.
@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pytest
@@ -55,7 +56,7 @@ def _load_bars_raw() -> pd.DataFrame:
     return df
 
 
-def _pin_bars(df: pd.DataFrame, baseline: dict) -> pd.DataFrame:
+def _pin_bars(df: pd.DataFrame, baseline: dict[str, Any]) -> pd.DataFrame:
     """Apply baseline window pins (T010).
 
     Prefer explicit start_ms/end_ms; fall back to first bar_count rows after sort
@@ -80,16 +81,17 @@ def _pin_bars(df: pd.DataFrame, baseline: dict) -> pd.DataFrame:
 
 
 @pytest.fixture(scope="module")
-def baseline() -> dict:
+def baseline() -> dict[str, Any]:
     """Load baseline JSON, skip test if missing."""
     if not BASELINE_PATH.exists():
         pytest.skip(f"Baseline file not found: {BASELINE_PATH}")
     with open(BASELINE_PATH, encoding="utf-8") as f:
-        return json.load(f)
+        data: dict[str, Any] = json.load(f)
+        return data
 
 
 @pytest.fixture(scope="module")
-def bars(baseline: dict) -> pd.DataFrame:
+def bars(baseline: dict[str, Any]) -> pd.DataFrame:
     """Load BTC/USDT parquet data once per module, pinned to baseline window."""
     df = _load_bars_raw()
     if df.empty:
@@ -101,7 +103,7 @@ def bars(baseline: dict) -> pd.DataFrame:
     if expected_n is not None and len(pinned) != int(expected_n):
         pytest.fail(
             f"Pinned bar_count={len(pinned)} != baseline bar_count={expected_n}; "
-            "re-run scripts/establish_p0_baseline.py with --end-ms/--bar-count "
+            "re-run scripts/research/establish_p0_baseline.py with --end-ms/--bar-count "
             "or refresh local data covering the pin window"
         )
     return pinned
@@ -117,7 +119,9 @@ STRATEGIES = [
 
 @pytest.mark.slow
 @pytest.mark.parametrize("strategy_name", STRATEGIES)
-def test_strategy_regression_guard(baseline: dict, bars: pd.DataFrame, strategy_name: str) -> None:
+def test_strategy_regression_guard(
+    baseline: dict[str, Any], bars: pd.DataFrame, strategy_name: str
+) -> None:
     """Verify strategy backtest outputs match baseline byte-for-byte."""
     expected = baseline["strategies"][strategy_name]
 

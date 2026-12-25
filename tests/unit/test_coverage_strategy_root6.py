@@ -27,10 +27,12 @@ from quantflow.common.models import Direction
 from quantflow.indicators.wave_models import WavePattern, WaveSegment
 from quantflow.indicators.zigzag import PivotDirection, PivotPoint
 from quantflow.strategy.ai_validation_bypass import AI_LANE, run_ai_validation_bypass
+from quantflow.strategy.base import StrategyContext
 from quantflow.strategy.elliott_wave_strategy import LiuYudongWaveStrategy
 from quantflow.strategy.rd_agent import (
     DiscoveredFactor,
     RDAgentCliUnavailableError,
+    RDAgentConfig,
     RDAgentRunner,
     load_discovered_factors,
     materialize_factor_frame,
@@ -355,7 +357,8 @@ class TestRdAgentBranches:
 
     def test_run_rdagent_cli_success_env_and_skip_unnamed(self, monkeypatch, tmp_path) -> None:
         """L333-336 + L373: env vars set; payload rows without a name skipped."""
-        runner = RDAgentRunner()
+        workdir = tmp_path / "data" / "rdagent_work"
+        runner = RDAgentRunner(RDAgentConfig(workdir=str(workdir)))
         monkeypatch.setattr(
             RDAgentRunner, "cli_available", staticmethod(lambda: (True, "rdagent.exe"))
         )
@@ -364,8 +367,7 @@ class TestRdAgentBranches:
             "_llm_config_from_env",
             lambda self: {"backend": "litellm", "model": "gpt-x", "api_base": "http://x"},
         )
-        monkeypatch.chdir(tmp_path)
-        out = tmp_path / "data" / "rdagent_work" / "factors_output.json"
+        out = workdir / "factors_output.json"
         out.parent.mkdir(parents=True)
         out.write_text(
             json.dumps(
@@ -386,7 +388,8 @@ class TestRdAgentBranches:
 
     def test_run_rdagent_cli_unreadable_output(self, monkeypatch, tmp_path) -> None:
         """L366-367: unreadable CLI output → ValueError."""
-        runner = RDAgentRunner()
+        workdir = tmp_path / "data" / "rdagent_work"
+        runner = RDAgentRunner(RDAgentConfig(workdir=str(workdir)))
         monkeypatch.setattr(
             RDAgentRunner, "cli_available", staticmethod(lambda: (True, "rdagent.exe"))
         )
@@ -395,8 +398,7 @@ class TestRdAgentBranches:
             "_llm_config_from_env",
             lambda self: {"backend": "litellm", "model": "m", "api_base": ""},
         )
-        monkeypatch.chdir(tmp_path)
-        out = tmp_path / "data" / "rdagent_work" / "factors_output.json"
+        out = workdir / "factors_output.json"
         out.parent.mkdir(parents=True)
         out.write_text("{not json", encoding="utf-8")
         monkeypatch.setattr(
@@ -490,28 +492,28 @@ class TestElliottOnBarEmission:
         )
 
     def test_on_bar_emits_flat_exit(self, monkeypatch) -> None:
-        """L148-161: last-bar exit → FLAT signal emitted."""
+        """L148-161: last-bar exit → FLAT signal emitted via ctx.emit_signal."""
         s = self._strategy(monkeypatch)
         entries = pd.Series(False, index=range(25))
         exits = pd.Series(False, index=range(25))
         exits.iloc[-1] = True
         monkeypatch.setattr(s, "generate_signals", lambda df: (entries, exits))
-        emitted: list = []
-        monkeypatch.setattr(s, "emit_signal", lambda sig: emitted.append(sig), raising=False)
-        s.on_bar(ctx=None, bar=self._bar())
+        ctx = StrategyContext()
+        s.on_bar(ctx=ctx, bar=self._bar())
+        emitted = ctx.flush_signals()
         assert len(emitted) == 1
         assert emitted[0].direction == Direction.FLAT
 
     def test_on_bar_emits_long_entry(self, monkeypatch) -> None:
-        """L162-171: last-bar entry (no exit) → LONG signal emitted."""
+        """L162-171: last-bar entry (no exit) → LONG signal emitted via ctx.emit_signal."""
         s = self._strategy(monkeypatch)
         entries = pd.Series(False, index=range(25))
         entries.iloc[-1] = True
         exits = pd.Series(False, index=range(25))
         monkeypatch.setattr(s, "generate_signals", lambda df: (entries, exits))
-        emitted: list = []
-        monkeypatch.setattr(s, "emit_signal", lambda sig: emitted.append(sig), raising=False)
-        s.on_bar(ctx=None, bar=self._bar())
+        ctx = StrategyContext()
+        s.on_bar(ctx=ctx, bar=self._bar())
+        emitted = ctx.flush_signals()
         assert len(emitted) == 1
         assert emitted[0].direction == Direction.LONG
 

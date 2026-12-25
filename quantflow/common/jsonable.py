@@ -16,6 +16,7 @@ owner so the two copies cannot drift again.
 from __future__ import annotations
 
 import importlib
+from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -54,7 +55,7 @@ def to_jsonable(value: Any) -> Any:
     pandas Timestamp / non-finite float. Anything else passes through
     :func:`safe_number` (which returns it unchanged if not numeric).
     """
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {str(key): to_jsonable(item) for key, item in value.items()}
     if isinstance(value, list | tuple | set):
         return [to_jsonable(item) for item in value]

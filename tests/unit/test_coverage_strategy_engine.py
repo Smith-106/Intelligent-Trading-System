@@ -31,9 +31,8 @@ from quantflow.common.models import (
 )
 from quantflow.execution.state_store import SessionSnapshot
 from quantflow.strategy.base import StrategyBase
-from quantflow.strategy.engine import (
+from quantflow.trading.session import (
     TradingSession,
-    _ensure_metrics_server_started,
     _weekly_base_equity,
 )
 
@@ -67,10 +66,6 @@ class _NoopStrategy(StrategyBase):
 
 
 class TestModuleHelpers:
-    def test_ensure_metrics_server_started_noop(self) -> None:
-        """L57-59: deprecated shim is a no-op."""
-        assert _ensure_metrics_server_started(9099) is None
-
     def test_weekly_base_equity_fallback_to_newest(self) -> None:
         """L99: all history older than the week window → newest snapshot fallback."""
         history = [(1, 100.0), (2, 101.0)]
@@ -108,7 +103,7 @@ class TestStartCheckpointRestore:
         fake_store.load_checkpoint.return_value = snapshot
 
         with (
-            patch("quantflow.strategy.engine.StateStore", return_value=fake_store),
+            patch("quantflow.trading.session.StateStore", return_value=fake_store),
             patch.object(session._execution, "start", new_callable=AsyncMock),
             patch.object(session, "_verify_recovery", new_callable=AsyncMock) as mock_verify,
         ):
@@ -132,7 +127,7 @@ class TestStartCheckpointRestore:
         fake_store.last_error = "corrupt json"
 
         with (
-            patch("quantflow.strategy.engine.StateStore", return_value=fake_store),
+            patch("quantflow.trading.session.StateStore", return_value=fake_store),
             patch.object(session._execution, "start", new_callable=AsyncMock),
         ):
             await session.start(mode="paper")
@@ -152,7 +147,7 @@ class TestStartCheckpointRestore:
         with (
             patch.object(session._execution, "start", new_callable=AsyncMock),
             patch(
-                "quantflow.strategy.engine.ReconciliationEngine",
+                "quantflow.trading.session.ReconciliationEngine",
                 return_value=MagicMock(),
             ),
         ):
@@ -453,7 +448,7 @@ class TestCrashRecoveryHelpers:
         """L1011: gateway present → engine constructed."""
         session = TradingSession(AppConfig(), [])
         session._execution._gateway = MagicMock()
-        with patch("quantflow.strategy.engine.ReconciliationEngine", return_value=MagicMock()):
+        with patch("quantflow.trading.session.ReconciliationEngine", return_value=MagicMock()):
             session._build_reconciliation_engine()
         assert session._reconciliation_engine is not None
 
@@ -744,7 +739,7 @@ class TestFundingRiskGate:
         cfg = AppConfig()
         session = TradingSession(cfg, [])
         session.note_funding_rate("BTC/USDT", 0.005)  # disabled → no pause
-        assert "funding_risk_gate" not in session._risk_pauses.reasons
+        assert "funding_risk_gate:BTC/USDT" not in session._risk_pauses.reasons
 
         cfg2 = AppConfig()
         cfg2.risk.funding_risk_gate_enabled = True
@@ -759,7 +754,7 @@ class TestFundingRiskGate:
         with patch("asyncio.create_task", return_value=MagicMock()) as mock_task:
             session2.note_funding_rate("BTC/USDT", 0.005)
             mock_task.assert_called_once()
-        assert "funding_risk_gate" in session2._risk_pauses.reasons
+        assert "funding_risk_gate:BTC/USDT" in session2._risk_pauses.reasons
 
     @pytest.mark.asyncio
     async def test_blocked_then_clear(self) -> None:
@@ -769,17 +764,18 @@ class TestFundingRiskGate:
         cfg.risk.max_funding_rate_abs = 0.001
         session = TradingSession(cfg, [])
         session.note_funding_rate("BTC/USDT", 0.005)
-        assert "funding_risk_gate" in session._risk_pauses.reasons
+        assert "funding_risk_gate:BTC/USDT" in session._risk_pauses.reasons
         session.note_funding_rate("BTC/USDT", 0.0001)
-        assert "funding_risk_gate" not in session._risk_pauses.reasons
+        assert "funding_risk_gate:BTC/USDT" not in session._risk_pauses.reasons
 
 
 class TestMetaFreshness:
     def test_meta_data_fresh_all_branches(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """L1460-1471: fail-closed freshness checks."""
-        session = TradingSession(AppConfig(), [])
+        from quantflow.common.clock import FrozenClock
+
         now_ms = 1_800_000_000_000
-        monkeypatch.setattr("quantflow.strategy.engine.time.time", lambda: now_ms / 1000.0)
+        session = TradingSession(AppConfig(), [], clock=FrozenClock(now_ms=now_ms))
         assert session._meta_data_fresh("MISSING") is False
         session._meta_fresh["A"] = {"funding": False, "oi": True}
         assert session._meta_fresh and session._meta_data_fresh("A") is False

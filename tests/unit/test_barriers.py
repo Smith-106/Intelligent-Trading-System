@@ -31,9 +31,17 @@ def test_minimum_track_record_length_rejects_non_positive_sharpe() -> None:
 
 
 def test_minimum_track_record_length_returns_adjusted_metrics() -> None:
+    # Per-bar scale (annualized Sharpe=1.5 on daily 252 bars -> sr_bar = 1.5/sqrt(252))
     result = minimum_track_record_length(1.5, skew=0.2, kurtosis=4.0, confidence=0.95)
-
-    assert result["min_trl"] > 0
+    sr_bar = 1.5 / (252.0**0.5)
+    expected_adj = 1.0 - 0.2 * sr_bar + ((1.0 + 2.0) / 4.0) * (sr_bar**2)
+    assert result["min_trl"] > 250
     assert result["sharpe"] == 1.5
     assert result["confidence"] == 0.95
-    assert result["adjusted_factor"] == pytest.approx(2.3875)
+    assert result["adjusted_factor"] == pytest.approx(expected_adj)
+
+    # Raw per-bar Sharpe (is_annualized=False) matches unscaled reference factor
+    raw = minimum_track_record_length(
+        1.5, skew=0.2, kurtosis=4.0, confidence=0.95, is_annualized=False
+    )
+    assert raw["adjusted_factor"] == pytest.approx(2.3875)

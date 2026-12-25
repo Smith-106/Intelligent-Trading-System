@@ -18,6 +18,7 @@ from typing import Any
 
 import pandas as pd
 
+from quantflow.indicators import momentum, trend
 from quantflow.indicators.critical_level import CriticalLevelDetector
 from quantflow.indicators.divergence import DivergenceDetector, DivergenceResult
 from quantflow.indicators.fibonacci import FibonacciCalculator, FibonacciLevels
@@ -25,12 +26,12 @@ from quantflow.indicators.wave_channel import ChannelResult, WaveChannel
 from quantflow.indicators.wave_identifier import WaveIdentifier
 from quantflow.indicators.wave_models import AnalysisMode, WavePattern, WaveSegment
 from quantflow.indicators.zigzag import PivotSequence, ZigZagIndicator
-from quantflow.signal.wave_signal_generator import (
+from quantflow.strategy.base import StrategyBase
+from quantflow.strategy.wave_signal_generator import (
     InvalidationSeverity,
     WaveInvalidationChecker,
     WaveSignalGenerator,
 )
-from quantflow.strategy.base import StrategyBase
 
 
 @dataclass
@@ -109,20 +110,24 @@ class LiuYudongWaveStrategy(StrategyBase):
         self.allow_degraded_consensus = bool(config.get("allow_degraded_consensus", False))
         # W19a: when True (default), hard invalidation on the window exit bar marks exit
         self.use_invalidation_exits = bool(config.get("use_invalidation_exits", True))
+        self._bar_rows: list[dict[str, Any]] = []
+        self._bar_seq: int = 0
+        self._in_position: bool = False
+        self._seen_entry_seqs: set[int] = set()
+        self._seen_exit_seqs: set[int] = set()
 
     def on_init(self, ctx: Any) -> None:
         """Initialize strategy with context."""
         pass
 
     def on_bar(self, ctx: Any, bar: Any) -> None:
-        """Process a new bar: accumulate window, re-run signals, emit on last bar.
+        """Process a new bar: accumulate window, re-run signals, emit via ctx.
 
-        W19a: bridges the previous no-op ``on_bar`` so paper/live event paths
-        can produce entries/exits. Uses the same causal ``generate_signals``
-        path (CORR-019) on the accumulated frame.
+        W19a / W0-PR4: bridges the event-driven paper/live path using the same
+        causal ``generate_signals`` path (CORR-019) on the accumulated frame.
+        Emits newly confirmed pivot signals or last-bar exits/entries via
+        ``ctx.emit_signal(...)`` without double-firing previously seen pivots.
         """
-        if not hasattr(self, "_bar_rows"):
-            self._bar_rows: list[dict[str, Any]] = []
         row = {
             "open": float(getattr(bar, "open", 0.0)),
             "high": float(getattr(bar, "high", 0.0)),
@@ -131,6 +136,7 @@ class LiuYudongWaveStrategy(StrategyBase):
             "volume": float(getattr(bar, "volume", 0.0)),
             "timestamp": int(getattr(bar, "timestamp", 0) or 0),
         }
+        self._bar_seq += 1
         self._bar_rows.append(row)
         # Cap memory: keep last incremental_window * 2 bars
         max_rows = max(self.incremental_window * 2, 100)
@@ -142,34 +148,45 @@ class LiuYudongWaveStrategy(StrategyBase):
 
         df = pd.DataFrame(self._bar_rows)
         entries, exits = self.generate_signals(df)
-        last_i = len(df) - 1
-        if bool(entries.iloc[last_i]) or bool(exits.iloc[last_i]):
-            # Prefer emit_signal when StrategyBase provides it; else no-op.
-            emit = getattr(self, "emit_signal", None)
-            if callable(emit):
-                from quantflow.common.models import Direction, Signal
+        base_seq = self._bar_seq - len(self._bar_rows)
+        new_exits = {
+            base_seq + i
+            for i in range(len(exits))
+            if bool(exits.iloc[i]) and (base_seq + i) not in self._seen_exit_seqs
+        }
+        new_entries = {
+            base_seq + i
+            for i in range(len(entries))
+            if bool(entries.iloc[i]) and (base_seq + i) not in self._seen_entry_seqs
+        }
+        if new_exits or new_entries:
+            emit = getattr(ctx, "emit_signal", None)
+            if new_exits and (self._in_position or not new_entries):
+                self._seen_exit_seqs.update(new_exits)
+                self._in_position = False
+                if callable(emit):
+                    from quantflow.common.models import Direction
 
-                if bool(exits.iloc[last_i]):
                     emit(
-                        Signal(
-                            symbol=str(getattr(bar, "symbol", "")),
-                            direction=Direction.FLAT,
-                            price=float(row["close"]),
-                            strategy_id=self.name,
-                            timestamp=int(row["timestamp"]),
-                        )
+                        str(getattr(bar, "symbol", "")),
+                        Direction.FLAT,
+                        strength=0.6,
+                        price=float(row["close"]),
+                        strategy_id=self.name,
                     )
-                elif bool(
-                    entries.iloc[last_i]
-                ):  # pragma: no branch — L146 guarantees entries when exits is False
+            else:
+                self._seen_entry_seqs.update(new_entries)
+                self._seen_exit_seqs.update(new_exits)
+                self._in_position = True
+                if callable(emit):
+                    from quantflow.common.models import Direction
+
                     emit(
-                        Signal(
-                            symbol=str(getattr(bar, "symbol", "")),
-                            direction=Direction.LONG,
-                            price=float(row["close"]),
-                            strategy_id=self.name,
-                            timestamp=int(row["timestamp"]),
-                        )
+                        str(getattr(bar, "symbol", "")),
+                        Direction.LONG,
+                        strength=0.7,
+                        price=float(row["close"]),
+                        strategy_id=self.name,
                     )
 
     def generate_signals(self, df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
@@ -193,10 +210,11 @@ class LiuYudongWaveStrategy(StrategyBase):
             return entries, exits
 
         # Incremental signal generation (CORR-019 fix)
-        # Process in windows to avoid look-ahead bias
+        # Process in windows to avoid look-ahead bias, always including the final bar n.
         step = max(self.incremental_window // 4, 50)
+        end_indices = [*range(20, n, step), n]
 
-        for end_idx in range(20, n, step):
+        for end_idx in end_indices:
             # Use only data up to current position — no future leakage
             window_df = df.iloc[:end_idx].copy()
 
@@ -486,18 +504,8 @@ class LiuYudongWaveStrategy(StrategyBase):
     def _compute_macd_histogram(
         close: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9
     ) -> pd.Series:
-        ema_fast = close.ewm(span=fast).mean()
-        ema_slow = close.ewm(span=slow).mean()
-        macd_line = ema_fast - ema_slow
-        signal_line = macd_line.ewm(span=signal).mean()
-        return macd_line - signal_line
+        return trend.macd(close, fast=fast, slow=slow, signal=signal)["macd_histogram"]
 
     @staticmethod
     def _compute_rsi(close: pd.Series, period: int = 14) -> pd.Series:
-        delta = close.diff()
-        gain = delta.where(delta > 0, 0.0)
-        loss = (-delta).where(delta < 0, 0.0)
-        avg_gain = gain.ewm(alpha=1 / period).mean()
-        avg_loss = loss.ewm(alpha=1 / period).mean()
-        rs = avg_gain / avg_loss.replace(0, float("inf"))
-        return 100 - (100 / (1 + rs))
+        return momentum.rsi(close, period=period)

@@ -11,12 +11,12 @@ import pytest
 from quantflow.common.config import ExecutionConfig
 from quantflow.data.trades_ingest import TradesIngestLoop
 from quantflow.data.trades_store import TradesStore
-from quantflow.strategy.research.elliott_cost_grid_contract import (
+from quantflow.strategy.validation.cost_fidelity import require_cost_grid, require_funding_tca
+from quantflow.strategy.validation.promotion_path import check_promotion_path
+from quantflow.trading.elliott_cost_grid_contract import (
     ElliottCostGridPackage,
     build_elliott_cost_grid_package,
 )
-from quantflow.strategy.validation.cost_fidelity import require_cost_grid, require_funding_tca
-from quantflow.strategy.validation.promotion_path import check_promotion_path
 
 
 class TestW23aTradesIngest:

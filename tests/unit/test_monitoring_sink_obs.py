@@ -46,7 +46,7 @@ class _FakeExchange:
 
     def __init__(self) -> None:
         self.sandbox_mode = False
-        self.markets = {"BTC/USDT": {}}
+        self.markets: dict[str, object] = {"BTC/USDT": {}}
         self.fail_create = False
         self.fail_positions = False
 

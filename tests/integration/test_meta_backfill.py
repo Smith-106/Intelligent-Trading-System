@@ -11,6 +11,7 @@ Scenarios (plan test_plan):
 from __future__ import annotations
 
 import time as time_mod
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -42,7 +43,7 @@ class FakeOkxExchange:
         # drops them; anchor to now like a real exchange response.
         now_ms = int(time_mod.time() * 1000)
         start = now_ms - 89 * 86_400_000
-        self.funding_rows = [
+        self.funding_rows: list[dict[str, Any]] = [
             {
                 "timestamp": start + i * 8 * HOUR_MS,
                 "fundingRate": 0.0001,

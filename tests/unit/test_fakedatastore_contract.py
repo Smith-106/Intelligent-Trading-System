@@ -127,6 +127,7 @@ def _missing_members(stub_cls: type) -> tuple[str, ...]:
 # Contract tests
 # ---------------------------------------------------------------------------
 
+
 def test_protocol_covers_every_real_store_method() -> None:
     """The Protocol must not lag behind the real DataStore public surface.
 

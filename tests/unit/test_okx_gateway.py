@@ -47,6 +47,7 @@ class _FakeExchange:
             "used": {"BTC": "0.1", "USDT": "1000"},
         }
         self.ticker_last: dict[str, float] = {"BTC/USDT": 50000.0}
+        self.open_orders_payload: list[dict[str, object]] = []
 
     def set_sandbox_mode(self, enabled: bool) -> None:
         self.sandbox_mode = enabled
@@ -86,6 +87,9 @@ class _FakeExchange:
 
     async def fetch_ticker(self, symbol: str) -> dict[str, object]:
         return {"last": self.ticker_last.get(symbol, 0.0)}
+
+    async def fetch_open_orders(self, symbol: str = "") -> list[dict[str, object]]:
+        return self.open_orders_payload
 
 
 @pytest.mark.asyncio
@@ -317,7 +321,11 @@ async def test_cancel_all_orders_handles_success_failure_and_missing_exchange() 
     assert exchange.cancel_all_requests == [{"symbol": "BTC/USDT"}]
 
     exchange.fail_cancel_all = True
-    assert await gateway.cancel_all_orders() == []
+    # Fail-closed (W0-PR2): cancel_all_orders raises GatewayError on failure
+    # instead of silently returning [] (indistinguishable from no orders).
+    with pytest.raises(GatewayError, match="cancel_all_orders failed"):
+        await gateway.cancel_all_orders()
+    assert gateway.is_connected is False
 
 
 @pytest.mark.asyncio
@@ -435,3 +443,127 @@ async def test_query_positions_spot_skips_assets_without_ticker() -> None:
     assert positions[0].symbol == "DOGE/USDT"
     assert positions[0].quantity == 1000.0
     assert positions[0].current_price == 0.0
+
+
+@pytest.mark.asyncio
+async def test_send_order_prefers_explicit_client_order_id() -> None:
+    """W0-PR2: explicit order.client_order_id takes precedence over order_id."""
+    gateway = OKXGateway()
+    exchange = _FakeExchange()
+    gateway._exchange = exchange
+    gateway._connected = True
+    order = Order(
+        order_id="local-fallback",
+        client_order_id="cid-explicit-001",
+        symbol="BTC/USDT",
+        side=OrderSide.BUY,
+        order_type="limit",
+        quantity=0.25,
+        price=50000.0,
+    )
+
+    await gateway.send_order(order)
+
+    assert exchange.order_requests[-1]["params"]["clientOrderId"] == "cid-explicit-001"
+
+
+@pytest.mark.asyncio
+async def test_query_swap_positions_preserves_signed_short_and_long_quantities() -> None:
+    """W0-PR2: swap positions preserve signed quantities for shorts so KillSwitch
+    closes them with BUY instead of doubling with SELL."""
+    gateway = OKXGateway(market_type="swap")
+    exchange = _FakeExchange()
+    exchange.positions_payload = [
+        {
+            "symbol": "BTC/USDT:USDT",
+            "contracts": "2.0",
+            "side": "short",
+            "entryPrice": "50000",
+            "markPrice": "49000",
+            "unrealizedPnl": "2000",
+        },
+        {
+            "symbol": "ETH/USDT:USDT",
+            "contracts": "3.5",
+            "side": "long",
+            "entryPrice": "3000",
+            "markPrice": "3100",
+            "unrealizedPnl": "350",
+        },
+        {
+            "symbol": "SOL/USDT:USDT",
+            "contracts": "-4.0",
+            "entryPrice": "150",
+            "markPrice": "140",
+            "unrealizedPnl": "40",
+        },
+    ]
+    gateway._exchange = exchange
+    gateway._connected = True
+
+    positions = await gateway.query_positions()
+
+    by_sym = {p.symbol: p for p in positions}
+    assert by_sym["BTC/USDT:USDT"].quantity == pytest.approx(-2.0)
+    assert by_sym["ETH/USDT:USDT"].quantity == pytest.approx(3.5)
+    assert by_sym["SOL/USDT:USDT"].quantity == pytest.approx(-4.0)
+
+
+@pytest.mark.asyncio
+async def test_query_open_orders_converts_ccxt_ms_timestamp_to_seconds() -> None:
+    """W0-PR2: CCXT epoch-ms timestamps are normalized to seconds for reconciliation."""
+    gateway = OKXGateway()
+    exchange = _FakeExchange()
+    exchange.open_orders_payload = [
+        {
+            "id": "o-ms",
+            "symbol": "BTC/USDT",
+            "side": "buy",
+            "type": "limit",
+            "price": "50000",
+            "filled": "0.1",
+            "status": "open",
+            "timestamp": 1_700_000_000_000,
+        },
+        {
+            "id": "o-sec",
+            "symbol": "BTC/USDT",
+            "side": "sell",
+            "type": "limit",
+            "price": "51000",
+            "filled": "0.0",
+            "status": "open",
+            "timestamp": 1_700_000_000,
+        },
+    ]
+    gateway._exchange = exchange
+    gateway._connected = True
+
+    orders = await gateway.query_open_orders("BTC/USDT")
+
+    assert len(orders) == 2
+    assert orders[0].timestamp == pytest.approx(1_700_000_000.0)
+    assert orders[1].timestamp == pytest.approx(1_700_000_000.0)
+
+
+@pytest.mark.asyncio
+async def test_connect_without_config_reuses_last_connect_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """connect(None) reuses cached credentials for mid-session reconnects."""
+    captured: list[dict[str, object]] = []
+    exchange = _FakeExchange()
+
+    def build_okx(config: dict[str, object]) -> _FakeExchange:
+        captured.append(config)
+        return exchange
+
+    import ccxt.async_support as ccxt
+
+    monkeypatch.setattr(ccxt, "okx", build_okx)
+    gateway = OKXGateway(sandbox=False)
+    await gateway.connect({"api_key": "k1", "secret": "s1", "passphrase": "p1"})
+    await gateway.connect(None)
+
+    assert len(captured) == 2
+    assert captured[1]["apiKey"] == "k1"

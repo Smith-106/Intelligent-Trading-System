@@ -38,7 +38,7 @@ _PARTITION_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _PARTITION_LOCKS_GUARD = threading.Lock()
 
 
-def partition_lock(month_path) -> threading.Lock:
+def partition_lock(month_path: str | Path) -> threading.Lock:
     """Return the in-process lock guarding one partition file."""
     key = str(month_path)
     with _PARTITION_LOCKS_GUARD:
@@ -84,10 +84,11 @@ def _validate_columns(columns: list[str] | tuple[str, ...] | None) -> list[str] 
 class DataStore:
     """Store OHLCV data as partitioned Parquet files and query via DuckDB."""
 
-    def __init__(self, parquet_dir: str, duckdb_path: str = ":memory:") -> None:
+    def __init__(self, parquet_dir: str | Path, duckdb_path: str = ":memory:") -> None:
         self._parquet_dir = Path(parquet_dir)
         self._parquet_dir.mkdir(parents=True, exist_ok=True)
         self._db = duckdb.connect(duckdb_path)
+        self._db_lock = threading.RLock()
         self._duckdb_path = duckdb_path
 
     def save(self, df: pd.DataFrame, symbol: str) -> None:
@@ -121,10 +122,15 @@ class DataStore:
                 store_df["timestamp"].values.astype("datetime64[ms]").astype("int64")
             )
         if "datetime" in store_df.columns:
-            store_df["year"] = store_df["datetime"].dt.year
-            store_df["month"] = store_df["datetime"].dt.month
+            dt_col = pd.to_datetime(store_df["datetime"], utc=True, errors="coerce")
+            if dt_col.isna().any():
+                raise DataError("DataFrame contains NaT datetime values")
+            store_df["year"] = dt_col.dt.year
+            store_df["month"] = dt_col.dt.month
         elif "timestamp" in store_df.columns:
-            dt = pd.to_datetime(store_df["timestamp"], unit="ms", utc=True)
+            dt = pd.to_datetime(store_df["timestamp"], unit="ms", utc=True, errors="coerce")
+            if dt.isna().any():
+                raise DataError("DataFrame contains NaT timestamp values")
             store_df["year"] = dt.dt.year
             store_df["month"] = dt.dt.month
         else:
@@ -163,19 +169,18 @@ class DataStore:
     ) -> None:
         """Read-merge-write one YYYY/MM.parquet under external locking."""
         existing = self._load_existing(month_path)
+        new_group = group[data_cols]
+        dedup_cols_new = ["timestamp"]
+        if "timeframe" in new_group.columns:
+            dedup_cols_new.append("timeframe")
+        if "timestamp" in new_group.columns:
+            new_group = (
+                new_group.drop_duplicates(subset=dedup_cols_new, keep="last")
+                .sort_values("timestamp")
+                .reset_index(drop=True)
+            )
         if existing is not None:
             existing_group = existing[DataStore.group_cols(existing)]
-            new_group = group[data_cols]
-            # ISS-034: append-only fast path. The common live/incremental
-            # case appends bars whose timestamps are all newer than the
-            # stored max — no overlap, both sides already timestamp-sorted,
-            # so concat is already sorted and dedup is a no-op. Skip the
-            # O(n) drop_duplicates + sort_values + reset_index on the full
-            # month (the prior code rewrote + resorted the entire partition
-            # for every save, even a 1-bar append to a 720-row month).
-            # Fall back to the full merge only when timestamps overlap (a
-            # backfill/replay re-saving existing bars), where keep="last"
-            # (newer wins) must actually run.
             existing_max = existing_group["timestamp"].max()
             new_min = new_group["timestamp"].min()
             if new_min > existing_max:
@@ -202,7 +207,7 @@ class DataStore:
                 )
         else:
             year_dir.mkdir(parents=True, exist_ok=True)
-            group_data = group[data_cols]
+            group_data = new_group
 
         # Atomic swap: a reader globbing mid-write must never see a half
         # written zstd file (to_parquet is not atomic by itself).
@@ -313,13 +318,14 @@ class DataStore:
             params.append(int(end))
         where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
         try:
-            return self._db.execute(
-                f"""
-                SELECT * FROM read_parquet('{pattern}', union_by_name=true){where}
-                ORDER BY timestamp
-                """,
-                params,
-            ).df()
+            with self._db_lock:
+                return self._db.execute(
+                    f"""
+                    SELECT * FROM read_parquet('{pattern}', union_by_name=true){where}
+                    ORDER BY timestamp
+                    """,
+                    params,
+                ).df()
         except Exception as e:
             # Fail-silent distinction (ISS-20260723-013 pattern): storage
             # error raises DataError; "no data" returned an empty frame above.
@@ -339,16 +345,25 @@ class DataStore:
             )
         symbol_name = _validate_symbol(symbol)
         meta_dir = self._parquet_dir / META_DATA_TYPES[data_type] / symbol_name
-        if not meta_dir.exists():
+        if not meta_dir.exists() or not any(meta_dir.glob("*/*.parquet")):
+            for suffix in ("-OKX", "-BINANCE", "-BYBIT"):
+                try:
+                    candidate = _validate_symbol(f"{symbol}{suffix}")
+                except ValueError:
+                    continue
+                cand_dir = self._parquet_dir / META_DATA_TYPES[data_type] / candidate
+                if cand_dir.exists() and any(cand_dir.glob("*/*.parquet")):
+                    return self.get_last_meta_timestamp(candidate, data_type)
             return None
         pattern = f"{meta_dir.as_posix()}/**/*.parquet".replace(chr(39), chr(39) * 2)
         try:
-            result = self._db.query(
-                f"""
-                SELECT MAX(timestamp) as max_ts
-                FROM read_parquet('{pattern}', union_by_name=true)
-                """
-            ).fetchone()
+            with self._db_lock:
+                result = self._db.execute(
+                    f"""
+                    SELECT MAX(timestamp) as max_ts
+                    FROM read_parquet('{pattern}', union_by_name=true)
+                    """
+                ).fetchone()
             if result and result[0] is not None:
                 return int(result[0])
         except Exception as e:
@@ -389,13 +404,14 @@ class DataStore:
         where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
 
         try:
-            result = self._db.execute(
-                f"""
-                SELECT {select_clause} FROM read_parquet({source}, union_by_name=true){where}
-                ORDER BY timestamp
-                """,
-                params,
-            ).df()
+            with self._db_lock:
+                result = self._db.execute(
+                    f"""
+                    SELECT {select_clause} FROM read_parquet({source}, union_by_name=true){where}
+                    ORDER BY timestamp
+                    """,
+                    params,
+                ).df()
             return result
         except Exception as e:
             # ISS-20260723-013 (GP1 fail-silent): a DuckDB execution failure is
@@ -487,14 +503,15 @@ class DataStore:
             return {"rows": 0, "date_range": None, "breakdown": {}}
         pattern = f"{self._parquet_dir.as_posix()}/{symbol_name}/*/*.parquet".replace("'", "''")
         try:
-            grouped = self._db.query(f"""
-                SELECT COUNT(*) AS n,
-                       MIN(timestamp) AS min_ts,
-                       MAX(timestamp) AS max_ts,
-                       COALESCE(data_source, 'unknown') AS data_source
-                FROM read_parquet('{pattern}', union_by_name=true)
-                GROUP BY data_source
-            """).fetchall()
+            with self._db_lock:
+                grouped = self._db.execute(f"""
+                    SELECT COUNT(*) AS n,
+                           MIN(timestamp) AS min_ts,
+                           MAX(timestamp) AS max_ts,
+                           COALESCE(data_source, 'unknown') AS resolved_data_source
+                    FROM read_parquet('{pattern}', union_by_name=true)
+                    GROUP BY resolved_data_source
+                """).fetchall()
         except duckdb.Error as exc:
             # Legacy partitions without a data_source column: fall back to a
             # single ungrouped aggregate (still one scan, not two). The
@@ -502,10 +519,11 @@ class DataStore:
             # as DataError (which overview degrades per-symbol), not as a raw
             # duckdb error that 500s the endpoint.
             try:
-                row = self._db.query(f"""
-                    SELECT COUNT(*), MIN(timestamp), MAX(timestamp)
-                    FROM read_parquet('{pattern}', union_by_name=true)
-                """).fetchone()
+                with self._db_lock:
+                    row = self._db.execute(f"""
+                        SELECT COUNT(*), MIN(timestamp), MAX(timestamp)
+                        FROM read_parquet('{pattern}', union_by_name=true)
+                    """).fetchone()
             except duckdb.Error as exc2:
                 raise DataError(f"Failed to summarise partition for {symbol}: {exc2}") from exc2
             del exc
@@ -542,16 +560,17 @@ class DataStore:
         # except block would now raise as DataError, breaking callers that
         # legitimately treat None as "no history yet" (e.g. incremental download).
         symbol_dir = self._parquet_dir / symbol_name
-        if not symbol_dir.exists():
+        if not symbol_dir.exists() or not any(symbol_dir.glob("*/*.parquet")):
             return None
         # Escape single quotes so a parquet_dir containing a quote cannot break
         # the glob literal (mirrors _read_parquet_source's chr(39) escaping).
         pattern = f"{self._parquet_dir.as_posix()}/{symbol_name}/*/*.parquet".replace("'", "''")
         try:
-            result = self._db.query(f"""
-                SELECT MIN(timestamp) as min_ts, MAX(timestamp) as max_ts
-                FROM read_parquet('{pattern}', union_by_name=true)
-            """).fetchone()
+            with self._db_lock:
+                result = self._db.execute(f"""
+                    SELECT MIN(timestamp) as min_ts, MAX(timestamp) as max_ts
+                    FROM read_parquet('{pattern}', union_by_name=true)
+                """).fetchone()
             if result and result[0] is not None:
                 return (result[0], result[1])
         except Exception as e:
@@ -587,18 +606,19 @@ class DataStore:
         # distinct from a DuckDB execution failure (raised below). Mirrors
         # get_date_range + _read_parquet_source.
         symbol_dir = self._parquet_dir / symbol_name
-        if not symbol_dir.exists():
+        if not symbol_dir.exists() or not any(symbol_dir.glob("*/*.parquet")):
             return None
         pattern = f"{self._parquet_dir.as_posix()}/{symbol_name}/*/*.parquet".replace("'", "''")
         try:
-            result = self._db.query(
-                f"""
-                SELECT MAX(timestamp) as max_ts
-                FROM read_parquet('{pattern}', union_by_name=true)
-                WHERE timeframe = ?
-                """,
-                params=[timeframe],
-            ).fetchone()
+            with self._db_lock:
+                result = self._db.execute(
+                    f"""
+                    SELECT MAX(timestamp) as max_ts
+                    FROM read_parquet('{pattern}', union_by_name=true)
+                    WHERE timeframe = ?
+                    """,
+                    [timeframe],
+                ).fetchone()
             if result and result[0] is not None:
                 return int(result[0])
         except Exception as e:
@@ -613,9 +633,10 @@ class DataStore:
     def close(self) -> None:
         # Idempotent by duckdb semantics; the double-close in legacy CLI paths
         # never raised. Guarded here so store_scope + legacy finally coexist.
-        if self._db is not None:
-            with contextlib.suppress(RuntimeError):
-                self._db.close()
+        with self._db_lock:
+            if self._db is not None:
+                with contextlib.suppress(RuntimeError):
+                    self._db.close()
 
     def _load_existing(self, path: Path) -> pd.DataFrame | None:
         if path.exists():

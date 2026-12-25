@@ -263,7 +263,7 @@ class TestLegacyElliottCoverage:
         bullish = pd.DataFrame(
             {
                 "pivot_idx": range(5),
-                "pivot_price": [100, 120, 110, 155, 115],
+                "pivot_price": [100, 120, 110, 155, 125],
                 "pivot_type": [-1, 1, -1, 1, -1],
             }
         )
@@ -275,7 +275,7 @@ class TestLegacyElliottCoverage:
         bad_r3 = bullish.copy()
         bad_r3.loc[3, "pivot_price"] = 105
         overlap = bullish.copy()
-        overlap.loc[4, "pivot_price"] = 125
+        overlap.loc[4, "pivot_price"] = 115
         assert classify_impulse(zero_w1) is None
         assert classify_impulse(bad_r2) is None
         assert classify_impulse(bad_r3) is None

@@ -7,6 +7,7 @@ compute parity.
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -69,6 +70,23 @@ class BookRiskBudget:
         (positive = add long exposure). Gross uses absolute notionals.
         """
         layers: list[dict[str, Any]] = []
+        if not all(
+            math.isfinite(float(v))
+            for v in (
+                equity,
+                current_gross,
+                current_net,
+                proposed_notional_delta,
+                strategy_current_notional,
+                sleeve_current_notional,
+                current_drawdown,
+            )
+        ):
+            return {
+                "allowed": False,
+                "reason": "non_finite_input",
+                "layers": layers,
+            }
         if equity <= 0:
             return {
                 "allowed": False,

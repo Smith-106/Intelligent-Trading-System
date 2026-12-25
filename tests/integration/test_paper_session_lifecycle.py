@@ -23,7 +23,7 @@ from quantflow.common.event_bus import EVENT_RISK
 from quantflow.common.models import Direction, Position, Signal
 from quantflow.common.validators import POSITION_EPSILON
 from quantflow.execution.state_store import SessionSnapshot, StateStore
-from quantflow.strategy.engine import TradingSession
+from quantflow.trading.session import TradingSession
 
 SYMBOLS = ["BTC/USDT", "ETH/USDT"]
 

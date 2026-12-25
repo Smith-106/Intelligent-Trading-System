@@ -9,7 +9,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 def _load_b2():
-    path = REPO / "scripts" / "run_baseline2_challenger.py"
+    path = REPO / "scripts" / "research" / "run_baseline2_challenger.py"
     spec = importlib.util.spec_from_file_location("run_baseline2_challenger", path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
