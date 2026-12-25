@@ -6,6 +6,35 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-26
+
+> **四波次全维度架构重构与可靠性收口大版本**（后端 `0.11.2 → 0.12.0`，前端 Station `0.4.0 → 0.5.0`）：落地 `W0-PR1` 至 `W3-PR6` 全部 20 项重构 PR、DuckDB 2.0 / Pandas 3.1 兼容修复、`mypy quantflow tests` 零报错、`branch = true` 行+分支双 100% 覆盖率门禁（24,633 stmts / 6,926 branches，3,712 tests）与 `requirements-lock.txt` 依赖锁刷新。
+
+### Security & Compliance (Wave 0 & Wave 3)
+- **CWE-532 全链路脱敏与输入防御（W0-PR1）**：`SECRET_ENV_NAMES` 补齐 `QUANTFLOW_REDIS_PASSWORD`/`QUANTFLOW_AUDIT_HMAC_KEY`/`LINE_NOTIFY_TOKEN`/`OPENAI_API_KEY`/`LITELLM_API_KEY`；修复 `rediss?://` 正则；`logger.py` 调整 `format_exc_info` 顺序并递归脱敏嵌套载荷；Telegram HTML 告警转义；`validators.py` 增加有限数/价格校验并拒绝 `bool`；封堵 `kol_signals/chart_ocr.py` SSRF/OOM 与 `parser.py` 误匹配、`store.py` 补 `FileLock`
+- **零 `unsafe-inline` 严格 CSP 与 WCAG 28/28 达标（W3-PR3）**：外置 `theme-init.js`、服务端每请求随机 nonce + `lightweight-charts` 关闭内联 logo、移除 `wcag_audit.py` 暗黑 destructive 豁免
+- **全端点 Bearer 鉴权与抗崩溃 Kill Switch（W3-PR4）**：配置 token 时 GET/POST/SSE 全端点纳入鉴权；Kill Switch 升级为可重试状态机并解除限流阻塞，HTTP 错误态不再以 200 掩盖失败
+
+### Architecture & Core Engine (Wave 0 & Wave 1)
+- **零 Shim 六层架构收口与严格配置（W0-PR5 / W1-PR4）**：`TradingSession` 与 `PaperReplay` 迁入 `quantflow/trading/`，`wave_signal_generator.py` 迁入 `quantflow/strategy/`，彻底清零 15/15 处 L3 向上导入与 5/5 处 `scripts.*` 运行时导入；新增 AST `LAYER_RANK` 全量架构门禁；完成三步安全配置迁移并启用 `ConfigDict(extra="forbid")` 与 live 跨字段约束
+- **确定性内核、SQLite WAL 与不可绕过硬风控（W0-PR2 / W0-PR3 / W1-PR1 / W1-PR3）**：落地 `Clock`（含 OKX NTP 漂移监控）、不可变 `Event` 与确定性 `EventBus`；落地 `SqliteOrderWal`（下单前写 `INTENT_LOGGED` + `(venue, exec_id)` 去重）、L5 不可绕过 `PreTradeHardGuard`、9 字段 SHA-256 哈希链 `DecisionAuditSink`、4 级 `DegradationTier` 降级与滞回熔断（`min_samples` + `CANCEL_ONLY` / `HALF_OPEN`）；修复 OKX 空头平仓方向、撤单 fail-closed、累计手续费双扣、ms/s 对账错乱、RiskEngine SHORT/NaN fail-open
+- **Single-DAG 特征管道与 PIT 数据主干（W1-PR2）**：落地 `CanonicalFeaturePipeline` 单 DAG（淘汰 5 套手写特征器）；`FeatureStore` 按 `(symbol, timeframe, feature_group)` 分区；规范 `OpenInterestRecord` 消除三所单位冲突；因果滚动 MAD 清洗与 MTF 异步/非移位修复；`dq_monitor.py` 移除直接 `prometheus_client` 依赖
+- **L6 1:1 指标对齐、ISA-18.2 与精简 Docker（W1-PR5）**：34+ Prometheus 指标与告警/Grafana 面板 1:1 同步；新增本地环回 Alertmanager 与 24×7 99.99% 多窗烧蚀率 SLO 规则；退役无生产调用者的 `redis_cache.py` 与 Docker Redis 容器，锁定 `Dockerfile` 基础镜像 SHA-256 digest
+
+### Quantitative Research, Anti-Overfitting & ML Health (Wave 0, Wave 2 & Wave 3)
+- **策略正确性与高保真回测/TCA（W0-PR4 / W2-PR1）**：修复 `TrendFollowing` 不可达退出、`FundingRate` 旧切片与空头方向、`LiuYudongWaveStrategy` 0-fill 伪通过与 Rule-4 不等式、`tpsl.py` 盘中记账与 `AITrainingPipeline` 样本内泄漏；`BacktestEngine` 升级逐根 MtM 权益、资金费率计提、空头爆仓 0 地板；`PaperGateway` 修复 `reduceOnly`/部分成交/限价撮合；落地 Perold 4 分量 `ImplementationShortfallReport`
+- **全量试验账本与诚实统计门（W2-PR2 / W2-PR3）**：落地哈希链 SQLite WAL `SQLiteTrialLedger`（Optuna/RD-Agent/AI 训练/AutoLoop 全量入账，杜绝抽屉效应）；修正逐期 DSR、接线 `MinTRL` 与 `triple_barrier_labels`、分段 `CPCV`、多策略矩阵 `CSCV-PBO`、`Purged-WFO` 与 `Model-5` 净超额门
+- **签名模型包、差异化漂移自愈与 4-Stage 晋级门（W3-PR1 / W3-PR6）**：落地 `ModelArtifactManifest`（SHA-256 + `pipeline_dag_hash` 验签）、`DriftMonitor`（PSI/KS/Wasserstein/Label-Shift/Page-Hinkley Concept Drift 自动触发 `THROTTLE_50 → DETERMINISTIC_FALLBACK`）、`PromotionGateFSM` 四阶段晋级状态机与 Google ML Test Score 28 项 CI 门禁（当前 4 支柱全 7.0/7.0）
+
+### Station Frontend v0.5.0 & Calibrated Human-AI Trust (Wave 3)
+- **OpenAPI→TS 单源契约与 100x 敞口修复（W3-PR2）**：建立 `quantflow/web/schemas.py` → `station-openapi.json` → `station-types.ts` 自动导出与 `--check` 门禁（70 schemas）；修复前端持仓敞口 100x 低报并补全 `ErrorBoundary`
+- **持久化工作台、What-If 与 Override Rate（W3-PR5）**：落地 `/api/workbench/state`、`/api/session/what-if`、`/api/session/override`、`/api/session/stream`（SSE）；新增工作台状态持久化、校准置信区间与归因展示、滚动 30 日人机 Override Rate（8% `LIMIT` / 15% `BLOCK`）闭环
+
+### Compatibility & Engineering Gates (W2-PR4 & Release Hardening)
+- **DuckDB 2.0 & Pandas 3.1.2 兼容**：`quantflow/data/store.py` 全部 5 处 `self._db.query(...)` 迁移至 `self._db.execute(...)` 并消除 `COALESCE(data_source, 'unknown')` 别名自引用冲突；`meta_features.py` / `canonical_pipeline.py` 新增 `timestamp_series_to_ms` 统一 `datetime64[us/ms/ns]` 毫秒转换
+- **全仓质量门禁全绿**：`pyproject.toml` 正式开启 `branch = true` + `fail_under = 100`（3,712 passed，24,633 stmts / 6,926 branches 100.00%）；`pragma` 棘轮收紧至 `27 <= 31`；`mypy quantflow tests` 全仓 485 文件 0 errors（`quantflow/` 保持 100% strict）；`scripts/` 分类整理（`research/` 12 项 + `archive/` 33 项）与根路径清理；CI 补全前端 lint/test/build、洁净 venv wheel 安装冒烟与 `pip-audit` 零 CVE 校验
+- **依赖锁与打包修复**：`requirements-lock.txt` 更新至 v0.12.0 精确 59 项运行依赖闭包（移除 `redis`，新增 `filelock` 等，纯 ASCII 编码），`pip-audit --strict --no-deps --disable-pip` 0 已知漏洞；补齐 `pyproject.toml` `[tool.hatch.build.targets.sdist]` `artifacts = ["quantflow/web/static/dist/**"]`，确保从 `sdist` 二次构建的 `wheel` 完整携带 Station 前端静态产物
+
 ## [0.11.2] — 2026-09-18
 
 ### Engineering

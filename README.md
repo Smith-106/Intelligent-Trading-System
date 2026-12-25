@@ -1,10 +1,10 @@
 # QuantFlow
 
-> 当前版本 **v0.11.2**（前端 Station v0.4.0，独立演进）— 详见 [docs/release/v0.11.2/release-notes.md](docs/release/v0.11.2/release-notes.md)
+> 当前版本 **v0.12.0**（前端 Station v0.5.0，独立演进）— 详见 [docs/release/v0.12.0/release-notes.md](docs/release/v0.12.0/release-notes.md)
 
 个人 Crypto 量化交易系统 — 从策略研究到实盘交易的完整闭环。
 
-> 🏆 **覆盖率 100/100**：`quantflow/**` 行覆盖 100% + 分支覆盖 100%（18568 stmts / 5386 branches 全 0 缺失），3423 tests passed，`fail_under=100` 门禁生效
+> 🏆 **覆盖率 100/100**：`quantflow/**` 行覆盖 100% + 分支覆盖 100%（24,633 stmts / 6,926 branches 全 0 缺失），3,712 tests passed，`branch = true` + `fail_under = 100` 双门禁生效
 
 ## 产品定位（先读）
 
@@ -24,7 +24,7 @@
 | 路径 | 命令 | nested 方向门 | 用途 |
 |------|------|---------------|------|
 | A 日常 paper | `quantflow run --mode paper …` | 否 | 日课观察 |
-| B 研究 GO | `python scripts/run_baseline0.py` | 是 | 与 `gate.json` 对齐 |
+| B 研究 GO | `python scripts/research/run_baseline0.py` | 是 | 与 `gate.json` 对齐 |
 
 无密钥可复现入口：[docs/demo/](docs/demo/) · `python scripts/demo_public_pack.py --check`  
 独立公开文档仓（Apache-2.0）：[Smith-106/quantflow-docs-demo](https://github.com/Smith-106/quantflow-docs-demo) · 本地 Maestro wiki health **100/100**（0 broken / 0 orphans）
@@ -33,43 +33,42 @@
 
 - **全链路覆盖**：数据获取 → 指标计算 → 策略回测 → 防过拟合验证 → 模拟盘 → 实盘
 - **防过拟合**：CPCV 组合交叉验证 + DSR 稳定性 + PBO 过拟合概率 + WFO 滚动前进 + GO/NO-GO 门
-- **风控完备**：半 Kelly 仓位 + VaR/CVaR + 回撤熔断 + Kill Switch（实盘模式强制启用）
-- **事件驱动**：自建 TradingSession 引擎，回测/模拟/实盘统一架构
-- **指标表面（W18c 口径）**：21 经典核心 + 扩展（supertrend/DEMA/stochRSI/Keltner/Donchian/session VWAP/OBV slope/CVD proxy）+ 6 个 Elliott Wave 注册名（wave 需专用管道），纯 pandas/numpy
-- **AI 增强**：Meta-Labeling + FinBERT 情绪分析（已实现）；Qlib RD-Agent 因子挖掘骨架（CLI 已接线，qlib 为可选依赖）
-- **QuantFlow Station**：React + Vite 现代前端 + aiohttp 业务后端，21 个 REST 端点 + CSRF/Token 安全防护
-- **对账引擎**：持仓漂移检测 + 孤儿订单发现 + 审计日志 + 会话崩溃恢复（Checkpoint 状态存储）
-- **数据质量**：实时数据流健康监控 + Redis 降级 fallback
-- **交易所健康**：单交易所熔断器（滑窗错误率 + 限频检测 + 滞后恢复）
+- **风控完备**：半 Kelly 仓位 + VaR/CVaR + 回撤熔断 + 不可绕过 L5 `PreTradeHardGuard` 网关硬风控 + 四级优雅降级（`DegradationTier`）+ 可重试状态机 Kill Switch（实盘模式强制启用）
+- **确定性内核 & WAL OMS**：`Clock` / 确定性重放 + SQLite WAL 预写订单日志 + 9 字段 SHA-256 哈希链审计 + 断线对账保护
+- **事件驱动 & 零 Shim 六层架构**：自建 `TradingSession`（`quantflow/trading/session.py`），严格 AST `LAYER_RANK` 单向依赖门禁
+- **单一特征管道 & PIT 契约**：`CanonicalFeaturePipeline` 单 DAG + 21 经典核心与扩展指标 + 6 个 Elliott Wave 注册名 + 因果滚动 MAD 清洗 + 规范 `OpenInterestRecord`
+- **防过拟合与诚实统计门**：哈希链 SQLite `TrialLedger`（零抽屉效应）+ 逐期 DSR / MinTRL / CSCV-PBO / Purged-WFO + `Model-5` 净超额 + 4 分量 Implementation Shortfall + 4-Stage `PromotionGateFSM`
+- **AI 增强与漂移自愈**：Meta-Labeling + FinBERT 情绪分析 + 签名 `ModelArtifact`（SHA-256 + DAG 哈希）+ 差异化 `DriftMonitor`（PSI/KS/Wasserstein/Label-Shift/Concept-Drift 自动降仓/回退确定性基线）+ Google ML Test Score 28 项门禁（7.0/7.0）
+- **QuantFlow Station v0.5.0**：React 19 + Vite + TypeScript 现代前端 + aiohttp 业务后端，25 个 REST/SSE API 端点，OpenAPI→TS 单源契约，零 `unsafe-inline` 严格 CSP + WCAG 28/28 对比度门 + What-If 试算 + 滚动 30 日人机 Override Rate 监控
+- **对账引擎**：持仓漂移检测 + 孤儿订单发现 + 哈希链审计日志 + 会话崩溃恢复（Checkpoint v2 + WAL）
+- **数据质量**：实时数据流健康监控 + 进程内 TTLCache 与 SQLite WAL 轻量持久化（已于 v0.12.0 退役未使用的 Redis 容器税）
+- **交易所健康**：单交易所滞回熔断器（`min_samples` 保护 + `CANCEL_ONLY` / `HALF_OPEN` 探活恢复）
 - **多源数据**：OKX + Binance Archive + Bybit V5 三所接入；Funding Rate / Open Interest 元数据采集（自限频 + 指数退避）；交易所后缀分区隔离（`BTC_USDT-OKX` / `-BINANCE` / `-BYBIT`）+ 读侧解析层自动优先干净源
-- **智能告警**：ALERT_ROUTING 矩阵（15 类别 x 4 优先级）+ 滑动窗口去重
-- **配置驱动**：策略参数、风控规则、交易对全部 YAML 管理，零硬编码
+- **智能告警**：ISA-18.2 理性化告警路由（15 类别 × 4 优先级 + 滑动窗口去重 + 24×7 99.99% 多窗烧蚀率 SLO + 本地环回 Alertmanager）
+- **配置驱动**：策略参数、风控规则、交易对全部 YAML 管理，`ConfigDict(extra="forbid")` 严格配置校验
 - **多 Symbol 组合**：共享账本 multi-symbol 回放 + **symbol-level 周期再平衡 Risk Parity**（WFO OOS 验证）
-- **研究保真**：paper 路径注入 fee/slippage；`research_risk_bypass` 双报研究/生产风控
-- **研究 GO 导出（v0.7.2）**：密封 `performance_panel` → Prometheus `quantflow_research_go_*` + CLI export（`promotion_eligible=false`）
-- **工程门禁（v0.7.2）**：覆盖率 fail_under≥75、可选全历史 gitleaks、paper session 集成测试加厚
-- **覆盖率 100/100（v0.8.0）**：`quantflow/**` 行+分支双 100%（18568 stmts / 5386 branches），`fail_under=100` 门禁，3423 tests
-- **Dual-path 研究 OS（v0.7）**：Path A 超额 / Path B TPSL 分轴；promotion 指纹诚实接线；PIT 审计；多标的并列报告；会话健康指标
+- **覆盖率 100/100（v0.12.0）**：`quantflow/**` 行+分支双 100%（24,633 stmts / 6,926 branches），`branch = true` + `fail_under = 100` 门禁，3,712 tests，`mypy quantflow tests` 零报错
 
 ## 架构
 
 ```
-┌─────────────────────────────────────────────────┐
-│  L6 监控运维  Grafana / Prometheus / Telegram    │
-├─────────────────────────────────────────────────┤
-│  L5 交易执行  OKXGateway / PaperGateway / KillSwitch │
-├─────────────────────────────────────────────────┤
-│  L4 信号风控  信号生成 / 风控引擎 / 仓位管理       │
-├─────────────────────────────────────────────────┤
-│  L3 策略研发  回测 / 优化 / 验证 / AI因子         │
-├─────────────────────────────────────────────────┤
-│  L2 指标因子  经典+扩展 / 波浪(registry) / 量能代理      │
-├─────────────────────────────────────────────────┤
-│  L1 数据层    CCXT / DuckDB+Parquet / Redis       │
-└─────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│  L6 监控运维  Grafana / Prometheus / Alertmanager / TG   │
+├──────────────────────────────────────────────────────────┤
+│  L5 交易执行  OKX / Paper / PreTradeHardGuard / WAL / KS │
+├──────────────────────────────────────────────────────────┤
+│  L4 信号风控  信号生成 / 风控引擎 / 仓位与组合预算       │
+├──────────────────────────────────────────────────────────┤
+│  L3 策略研发  回测(MtM/IS) / 优化 / TrialLedger / 漂移   │
+├──────────────────────────────────────────────────────────┤
+│  L2 指标因子  CanonicalFeaturePipeline / 经典+扩展 / 波浪 │
+├──────────────────────────────────────────────────────────┤
+│  L1 数据层    CCXT / DuckDB 2.0 + Parquet / PIT 清洗     │
+└──────────────────────────────────────────────────────────┘
 
-横切层：common（公共模型/事件总线/配置/校验/异常）
-       cli（Typer CLI）· web（QuantFlow Station）· trading（TradingSession 别名）
+横切层：common（公共模型/时钟/事件总线/严格配置/脱敏/审计契约）
+组合根：trading（TradingSession / PaperReplay）
+表现层：cli（Typer CLI）· web（QuantFlow Station）
 ```
 
 > 层间单向依赖（低层不依赖高层）。`TradingSession` 与 `web/`、`cli/` 是合法的编排/集成边界，跨层组合各层。
@@ -78,9 +77,9 @@
 
 ### 环境要求
 
-- Python 3.11+
-- Redis 7+（缓存 + 实时数据）
-- DuckDB（本地分析存储）
+- Python 3.11+（已验证兼容 Python 3.14 / DuckDB 2.0 / Pandas 3.1）
+- DuckDB（本地分析存储，随依赖安装）
+- Node.js 22+（仅从源码构建前端 Station 时需要）
 
 ### 安装
 
@@ -107,30 +106,30 @@ cp .env.example .env
 
 # 编辑 .env，填入：
 # - OKX_API_KEY / OKX_SECRET / OKX_PASSPHRASE（实盘必需）
-# - QUANTFLOW_DATA__REDIS_URL（Redis 连接，默认 redis://localhost:6379/0；
-#   注意不是 REDIS_URL——代码不读后者）
-# - TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID（告警通知）
+# - QUANTFLOW_AUDIT_HMAC_KEY（对账审计哈希链签名密钥）
+# - TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID（告警通知，可选）
+# - GRAFANA_ADMIN_PASSWORD（使用 Docker Compose 监控栈时必需）
 ```
 
 ### Docker 部署
 
-> ⚠️ **compose 有两个 fail-fast 必填变量**：`GRAFANA_ADMIN_PASSWORD` 与
-> `QUANTFLOW_REDIS_PASSWORD`。缺失或为空时 `docker compose up` 直接拒绝启动——
-> 请先在 `.env` 中填入（`.env.example` 已列出全部必填项）。
+> ⚠️ **compose 必填变量**：`GRAFANA_ADMIN_PASSWORD` 缺失或为空时 `docker compose up` 直接拒绝启动——
+> 请先在 `.env` 中填入（`.env.example` 已列出全部变量；原未使用的 Redis 容器已于 v0.12.0 退役，不再需要 `QUANTFLOW_REDIS_PASSWORD`）。
 
 ```bash
 cd docker
-docker compose up -d    # 启动 paper 交易会话 + metrics + Prometheus/Grafana 栈
+docker compose up -d    # 启动 paper 交易会话 + metrics + Prometheus/Alertmanager/Grafana 栈
 ```
 
-#### 端口一览（v0.11.0 起明确）
+#### 端口一览（v0.12.0）
 
 | 端口 | 服务 | 说明 |
 |------|------|------|
-| 18000 → 容器 8000 | **Prometheus /metrics** | 交易会话指标抓取口，浏览器打开是文本不是管理台 |
+| 127.0.0.1:18000 → 容器 8000 | **Prometheus /metrics** | 交易会话指标抓取口，浏览器打开是文本不是管理台 |
 | **8088** | **QuantFlow Station 业务前端** | 不在 compose 内——另行本机运行 `quantflow station` |
-| 9090 | Prometheus UI | 监控栈 |
-| 3000 | Grafana | 监控栈（`GF_USERS_ALLOW_SIGN_UP=false`） |
+| 127.0.0.1:9090 | Prometheus UI | 监控栈（含 1:1 指标与 ISA-18.2 告警规则） |
+| 127.0.0.1:9093 | Alertmanager | 仅环回绑定，ISA-18.2 告警路由与抑制 |
+| 127.0.0.1:3000 | Grafana | 监控栈（`GF_USERS_ALLOW_SIGN_UP=false`） |
 
 ## 使用
 
@@ -219,15 +218,15 @@ python scripts/check_env.py
 quantflow/
 ├── data/               # L1 数据层
 │   ├── fetcher.py      #   CCXT 数据获取（K线/Ticker/Trade，async）
-│   ├── cleaner.py      #   数据清洗 + 防未来泄漏校验
-│   ├── store.py        #   DuckDB + Parquet 存储（Hive 分区 symbol/year/month）
-│   ├── feature_store.py#   时间点安全特征工程
-│   ├── redis_cache.py  #   Redis 实时数据缓存
+│   ├── cleaner.py      #   因果滚动 MAD 清洗 + 防未来泄漏校验
+│   ├── store.py        #   DuckDB 2.0 + Parquet 存储（Hive 分区 symbol/year/month）
+│   ├── feature_store.py#   时间点安全特征工程（按 symbol/timeframe/feature_group 分区）
 │   ├── mtf_aligner.py  #   多时间框架对齐
-│   ├── dq_monitor.py   #   数据质量实时监控
-│   └── market_meta_fetcher.py # 市场元数据（资金费率/持仓量）
+│   ├── dq_monitor.py   #   数据质量实时监控（经 MonitoringSink 上报）
+│   └── market_meta_fetcher.py # 市场元数据（资金费率/规范 OpenInterestRecord）
 ├── indicators/         # L2 指标因子层（经典+扩展；wave 走 registry）
 │   ├── base.py         #   FactorBase + FactorRegistry 注册表
+│   ├── canonical_pipeline.py # 单 DAG 统一特征管线（离线/在线同构 + DAG 哈希）
 │   ├── engine.py       #   因子计算引擎（batch_calculate/compute_all）
 │   ├── trend.py        #   趋势（SMA/EMA/MACD/Supertrend/ADX/DEMA）
 │   ├── momentum.py     #   动量（RSI/StochRSI/Stochastic/Williams%R）
@@ -237,17 +236,21 @@ quantflow/
 │   └── zigzag/wave_*   #   Elliott Wave 子系统（共识 pivot / 铁律 / Fib）
 ├── strategy/           # L3 策略研发层
 │   ├── base.py         #   StrategyBase 双模式接口
-│   ├── engine.py       #   TradingSession 事件驱动引擎
 │   ├── catalog.py      #   策略注册表（7 策略 + 工厂 + 参数空间）
 │   ├── ai_factors.py   #   AI 因子（Meta-Labeling）
+│   ├── drift_monitor.py#   差异化漂移监控（PSI/KS/Wasserstein/Concept Drift）
+│   ├── model_artifact.py # 签名模型包加载与 SHA-256/DAG 校验
 │   ├── rd_agent.py     #   Qlib RD-Agent 因子挖掘骨架（可选 qlib）
-│   ├── sentiment.py    #   情绪分析（FinBERT + RSS）
+│   ├── sentiment.py    #   情绪分析（FinBERT + RSS，因果时间对齐）
 │   ├── elliott_wave_strategy.py # 波浪理论策略
-│   ├── research/       #   回测 + 优化
-│   │   ├── backtest.py #     BacktestEngine（纯 pandas/numpy，已弃用 VectorBT）
-│   │   └── optimizer.py#     Optuna 超参优化
-│   ├── validation/     #   防过拟合验证
-│   │   └── gate.py     #     CPCV/DSR/PBO/WFO + GO/NO-GO
+│   ├── research/       #   回测 + 优化 + TCA
+│   │   ├── backtest.py #     BacktestEngine（逐根 MtM + 资金费 + 滑点）
+│   │   ├── tca_is.py   #     Perold 4 分量 Implementation Shortfall
+│   │   └── optimizer.py#     Optuna 超参优化（接入 TrialLedger）
+│   ├── validation/     #   防过拟合验证与晋级门
+│   │   ├── trial_ledger_sqlite.py # 哈希链 SQLite WAL 全量试验账本
+│   │   ├── promotion_fsm.py # 4-Stage 晋级门状态机
+│   │   └── gate.py     #     逐期 DSR / MinTRL / CSCV-PBO / Purged-WFO / Model-5
 │   └── templates/      #   策略模板（7 个）
 │       ├── trend_following.py
 │       ├── mean_reversion.py
@@ -258,7 +261,7 @@ quantflow/
 │       └── elliott_wave.py
 ├── signal/             # L4 信号风控层
 │   ├── generator.py    #   信号生成与聚合
-│   ├── risk_engine.py  #   风控引擎（7 检查短路流水线）
+│   ├── risk_engine.py  #   风控引擎（短路流水线，fail-closed）
 │   ├── risk_metrics.py #   VaR/CVaR/Sharpe/Sortino/Calmar
 │   ├── position_sizer.py#  仓位管理（半 Kelly）
 │   ├── scaling_position_sizer.py # 分阶段建仓（试仓/加仓/追仓）
@@ -266,34 +269,40 @@ quantflow/
 ├── execution/          # L5 交易执行层
 │   ├── gateway_base.py #   GatewayBase 抽象接口
 │   ├── okx_gateway.py  #   OKX 实盘网关（CCXT async）
-│   ├── paper_gateway.py#   模拟盘网关
+│   ├── paper_gateway.py#   模拟盘网关（保守撮合/部分成交/reduceOnly）
+│   ├── pretrade_guard.py # 不可绕过 L5 网关级硬风控
+│   ├── wal.py          #   SQLite WAL 预写订单日志与成交去重
+│   ├── degradation.py  #   4 级优雅降级控制器（CANCEL_ONLY/HALF_OPEN）
 │   ├── engine.py       #   执行引擎
 │   ├── order_manager.py#   订单管理
 │   ├── position_manager.py# 持仓管理
-│   ├── exchange_health.py#   交易所健康监控（熔断器/滑窗错误率/限频检测）
-│   ├── kill_switch.py  #   紧急熔断
-│   └── state_store.py  #   Checkpoint 状态存储（崩溃恢复）
+│   ├── exchange_health.py# 交易所健康监控（滞回熔断器 + 半开探活）
+│   ├── kill_switch.py  #   抗崩溃可重试状态机紧急熔断
+│   └── state_store.py  #   Checkpoint v2 fsync 状态存储（崩溃恢复）
 ├── monitoring/         # L6 监控运维层
-│   ├── metrics.py      #   Prometheus 指标
-│   ├── alerts.py       #   告警（Telegram/LINE）
-│   └── logger.py       #   结构化日志（structlog）
-├── reconciliation/     # 对账层（持仓漂移/孤儿订单/审计日志）
-├── common/             # 公共模块
+│   ├── metrics.py      #   Prometheus 指标（与告警/面板 1:1 对齐）
+│   ├── alerts.py       #   ISA-18.2 告警路由与去重（Telegram/LINE）
+│   └── logger.py       #   全链路 CWE-532 脱敏结构化日志（structlog）
+├── reconciliation/     # 对账层（持仓漂移/孤儿订单/9 字段哈希链审计）
+├── trading/            # 应用组合根（TradingSession / PaperReplay）
+├── common/             # L0 公共原语
 │   ├── models.py       #   数据模型（Bar/Signal/Order/Position + 6 事件类型）
-│   ├── event_bus.py    #   事件总线（sync + async）
-│   ├── config.py       #   配置加载（CLI > env > YAML）
+│   ├── clock.py        #   SystemClock / ReplayClock / NTP 漂移监控
+│   ├── event_bus.py    #   确定性事件总线（sync + async）
+│   ├── config.py       #   严格配置加载（CLI > env > YAML，extra="forbid"）
+│   ├── redaction.py    #   统一 CWE-532 凭证脱敏原语
 │   ├── tracing.py      #   分布式追踪支持
-│   ├── validators.py   #   安全校验（symbol/column，防注入/遍历）
+│   ├── validators.py   #   安全校验（symbol/column/finite，防注入/遍历）
 │   └── exceptions.py   #   自定义异常
 ├── cli/                # CLI 入口
-│   └── main.py         #   Typer + Rich（20 命令）
+│   └── main.py         #   Typer + Rich（20 命令，零 scripts.* 运行时耦合）
 ├── web/                # QuantFlow Station 业务后端
-│   ├── app.py          #   aiohttp 应用（23 REST 端点）
-│   ├── security.py     #   CSRF + Bearer 认证 + 启动保护
+│   ├── app.py          #   aiohttp 应用（25 个 REST/SSE 端点）
+│   ├── schemas.py      #   Pydantic 单源 API 契约（同步导出 OpenAPI/TS）
+│   ├── security.py     #   零 unsafe-inline CSP + CSRF + 全端点 Bearer 认证
 │   ├── service.py      #   应用服务层
-│   ├── session_manager.py # 会话生命周期管理
-│   └── history.py      #   历史记录持久化
-├── trading/            # back-compat 别名（re-export TradingSession）
+│   ├── session_manager.py # 会话生命周期管理（含 whatIf / Override / SSE）
+│   └── history.py      #   历史记录与 Override 哈希链持久化
 └── config/             #   配置文件
     ├── default.yaml    #   全局默认配置
     └── strategies/     #   策略专用配置（7 个）
@@ -396,21 +405,18 @@ python -m build
 ruff check --fix .
 ruff format .
 
-# 类型检查
-mypy quantflow/
+# 类型检查（与 CI 同步）
+mypy quantflow tests
 
-# 运行测试
-pytest tests/ -v
-
-# 测试覆盖率
-pytest tests/ --cov=quantflow --cov-report=html
+# 运行测试与行+分支双 100% 覆盖率门禁
+pytest tests --cov=quantflow --cov-branch --cov-report=term-missing
 ```
 
 ## 配置说明
 
 策略和风控参数通过 YAML 文件管理，位于 `quantflow/config/`：
 
-- `default.yaml`：全局默认配置（数据源、Redis、监控等）
+- `default.yaml`：全局默认配置（数据源、风控硬限额、WAL/审计、对账、监控等）
 - `strategies/trend_following.yaml`：趋势跟踪策略参数
 - 新策略只需在 `strategies/` 下添加对应 YAML 文件
 
@@ -421,14 +427,14 @@ pytest tests/ --cov=quantflow --cov-report=html
 私有项目，仅供个人/小团队使用。
 
 
-## 多 Symbol 研究（v0.5）
+## 多 Symbol 研究（归档脚本）
 
 ```bash
 # 共享账本 equal / shared_cap / shared_risk_parity / silo RP 全窗对比
-python scripts/multi_symbol_replay.py
+python scripts/archive/multi_symbol_replay.py
 
 # Walk-forward OOS：equal vs shared symbol RP
-python scripts/wfo_shared_rp.py
+python scripts/archive/wfo_shared_rp.py
 ```
 
 启用引擎内 symbol RP（YAML / `RiskConfig`）：
@@ -443,5 +449,5 @@ risk:
     min_samples: 30
 ```
 
-发布说明：[docs/release/v0.7.2.md](docs/release/v0.7.2.md) · 运维手册：[docs/operations-guide.md](docs/operations-guide.md) · 告警/会话健康：[docs/ops/alert-taxonomy-session-health.md](docs/ops/alert-taxonomy-session-health.md)
+发布说明：[docs/release/v0.12.0/release-notes.md](docs/release/v0.12.0/release-notes.md) · 运维手册：[docs/operations-guide.md](docs/operations-guide.md) · 告警/会话健康：[docs/ops/alert-taxonomy-session-health.md](docs/ops/alert-taxonomy-session-health.md)
 

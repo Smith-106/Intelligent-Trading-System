@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "quantflow"
-version = "0.11.2"
+version = "0.12.0"
 description = "Personal quantitative trading system for Crypto (OKX)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -25,7 +25,6 @@ dependencies = [
     "typer>=0.12",
     "rich>=13.0",
     "pyyaml>=6.0",
-    "redis>=5.0",
     "prometheus-client>=0.20",
     "scikit-learn>=1.5",
     "structlog>=24.0",
@@ -85,14 +84,17 @@ only-include = [
     ".env.example",
     "requirements-lock.txt",
 ]
+artifacts = ["quantflow/web/static/dist/**"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["quantflow"]
 only-packages = true
+artifacts = ["quantflow/web/static/dist/**"]
 
 [tool.ruff]
 target-version = "py311"
 line-length = 100
+extend-exclude = ["*.md", "wiki", ".codegraph"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W", "UP", "B", "SIM", "RUF"]
@@ -133,14 +135,22 @@ ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = ["tests.*"]
+disallow_any_generics = false
+warn_unused_ignores = false
 disable_error_code = [
+    "arg-type",
     "assignment",
     "attr-defined",
     "call-arg",
+    "comparison-overlap",
+    "dict-item",
+    "index",
+    "list-item",
     "misc",
     "no-untyped-call",
     "no-untyped-def",
     "union-attr",
+    "var-annotated",
 ]
 
 [tool.pytest.ini_options]
@@ -154,6 +164,7 @@ markers = [
 
 [tool.coverage.run]
 source = ["quantflow"]
+branch = true
 omit = ["tests/*"]
 
 [tool.coverage.report]

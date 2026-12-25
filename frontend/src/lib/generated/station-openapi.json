@@ -1,0 +1,4501 @@
+{
+  "components": {
+    "schemas": {
+      "AlertItem": {
+        "additionalProperties": true,
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "severity": {
+            "default": "info",
+            "title": "Severity",
+            "type": "string"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "tone": {
+            "title": "Tone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "title",
+          "message",
+          "created_at",
+          "tone"
+        ],
+        "title": "AlertItem",
+        "type": "object"
+      },
+      "BacktestResultPayload": {
+        "additionalProperties": true,
+        "properties": {
+          "annual_return": {
+            "title": "Annual Return",
+            "type": "number"
+          },
+          "calmar_ratio": {
+            "title": "Calmar Ratio",
+            "type": "number"
+          },
+          "drawdown_curve": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SeriesPayload"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "end_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "End Date"
+          },
+          "equity_curve": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SeriesPayload"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "final_capital": {
+            "title": "Final Capital",
+            "type": "number"
+          },
+          "initial_capital": {
+            "title": "Initial Capital",
+            "type": "number"
+          },
+          "max_drawdown": {
+            "title": "Max Drawdown",
+            "type": "number"
+          },
+          "num_trades": {
+            "title": "Num Trades",
+            "type": "integer"
+          },
+          "profit_factor": {
+            "title": "Profit Factor",
+            "type": "number"
+          },
+          "report_markdown": {
+            "default": "",
+            "title": "Report Markdown",
+            "type": "string"
+          },
+          "sharpe_ratio": {
+            "title": "Sharpe Ratio",
+            "type": "number"
+          },
+          "sortino_ratio": {
+            "title": "Sortino Ratio",
+            "type": "number"
+          },
+          "start_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Start Date"
+          },
+          "strategy_id": {
+            "title": "Strategy Id",
+            "type": "string"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          },
+          "total_return": {
+            "title": "Total Return",
+            "type": "number"
+          },
+          "win_rate": {
+            "title": "Win Rate",
+            "type": "number"
+          }
+        },
+        "required": [
+          "strategy_id",
+          "symbol",
+          "initial_capital",
+          "final_capital",
+          "total_return",
+          "annual_return",
+          "sharpe_ratio",
+          "sortino_ratio",
+          "calmar_ratio",
+          "max_drawdown",
+          "win_rate",
+          "profit_factor",
+          "num_trades"
+        ],
+        "title": "BacktestResultPayload",
+        "type": "object"
+      },
+      "DataDownloadRequest": {
+        "properties": {
+          "config_path": {
+            "default": "quantflow/config/default.yaml",
+            "title": "Config Path",
+            "type": "string"
+          },
+          "end": {
+            "default": "2025-12-31",
+            "title": "End",
+            "type": "string"
+          },
+          "start": {
+            "default": "2025-01-01",
+            "title": "Start",
+            "type": "string"
+          },
+          "symbol": {
+            "default": "BTC/USDT",
+            "title": "Symbol",
+            "type": "string"
+          },
+          "timeframe": {
+            "default": "4h",
+            "title": "Timeframe",
+            "type": "string"
+          }
+        },
+        "title": "DataDownloadRequest",
+        "type": "object"
+      },
+      "DataDownloadResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "data_source": {
+            "title": "Data Source",
+            "type": "string"
+          },
+          "date_range": {
+            "$ref": "#/components/schemas/DateRangeModel"
+          },
+          "end": {
+            "title": "End",
+            "type": "string"
+          },
+          "raw_rows": {
+            "title": "Raw Rows",
+            "type": "integer"
+          },
+          "rows_saved": {
+            "title": "Rows Saved",
+            "type": "integer"
+          },
+          "start": {
+            "title": "Start",
+            "type": "string"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          },
+          "timeframe": {
+            "title": "Timeframe",
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol",
+          "timeframe",
+          "start",
+          "end",
+          "rows_saved",
+          "raw_rows",
+          "data_source",
+          "date_range"
+        ],
+        "title": "DataDownloadResponse",
+        "type": "object"
+      },
+      "DataLeadersBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "latest_symbol": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DataSymbolSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "widest_symbol": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DataSymbolSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "title": "DataLeadersBlock",
+        "type": "object"
+      },
+      "DataSnapshotResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "captured_at": {
+            "title": "Captured At",
+            "type": "string"
+          },
+          "highlights": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Highlights",
+            "type": "array"
+          },
+          "leaders": {
+            "$ref": "#/components/schemas/DataLeadersBlock"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "market",
+                  "demo-seeded",
+                  "demo-ready",
+                  "hybrid",
+                  "source-unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Mode"
+          },
+          "server_time_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Server Time Utc"
+          },
+          "source_context": {
+            "$ref": "#/components/schemas/SourceContextModel"
+          },
+          "storage": {
+            "$ref": "#/components/schemas/DataStorageBlock"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/DataSummaryBlock"
+          },
+          "symbols": {
+            "items": {
+              "$ref": "#/components/schemas/DataSymbolSummary"
+            },
+            "title": "Symbols",
+            "type": "array"
+          }
+        },
+        "required": [
+          "captured_at",
+          "mode",
+          "source_context",
+          "summary",
+          "storage",
+          "leaders",
+          "highlights",
+          "symbols"
+        ],
+        "title": "DataSnapshotResponse",
+        "type": "object"
+      },
+      "DataSourceTagRequest": {
+        "properties": {
+          "config_path": {
+            "default": "quantflow/config/default.yaml",
+            "title": "Config Path",
+            "type": "string"
+          },
+          "data_source": {
+            "default": "okx",
+            "title": "Data Source",
+            "type": "string"
+          },
+          "symbol": {
+            "default": "BTC/USDT",
+            "title": "Symbol",
+            "type": "string"
+          }
+        },
+        "title": "DataSourceTagRequest",
+        "type": "object"
+      },
+      "DataSourceTagResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "data_source": {
+            "title": "Data Source",
+            "type": "string"
+          },
+          "files_updated": {
+            "default": 0,
+            "title": "Files Updated",
+            "type": "integer"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol",
+          "data_source"
+        ],
+        "title": "DataSourceTagResponse",
+        "type": "object"
+      },
+      "DataStorageBlock": {
+        "additionalProperties": true,
+        "description": "Storage summary after HTTP boundary path redaction.",
+        "properties": {
+          "execution_mode": {
+            "title": "Execution Mode",
+            "type": "string"
+          },
+          "source_mix": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Source Mix",
+            "type": "object"
+          }
+        },
+        "required": [
+          "execution_mode",
+          "source_mix"
+        ],
+        "title": "DataStorageBlock",
+        "type": "object"
+      },
+      "DataSummaryBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "demo_symbol_count": {
+            "title": "Demo Symbol Count",
+            "type": "integer"
+          },
+          "duckdb_exists": {
+            "title": "Duckdb Exists",
+            "type": "boolean"
+          },
+          "earliest_bar_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Earliest Bar At"
+          },
+          "files_total": {
+            "title": "Files Total",
+            "type": "integer"
+          },
+          "hybrid_symbol_count": {
+            "title": "Hybrid Symbol Count",
+            "type": "integer"
+          },
+          "latest_bar_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Latest Bar At"
+          },
+          "market_symbol_count": {
+            "title": "Market Symbol Count",
+            "type": "integer"
+          },
+          "parquet_root_exists": {
+            "title": "Parquet Root Exists",
+            "type": "boolean"
+          },
+          "source_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Source Counts",
+            "type": "object"
+          },
+          "symbol_count": {
+            "title": "Symbol Count",
+            "type": "integer"
+          },
+          "unknown_symbol_count": {
+            "title": "Unknown Symbol Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "symbol_count",
+          "files_total",
+          "parquet_root_exists",
+          "duckdb_exists",
+          "source_counts",
+          "market_symbol_count",
+          "demo_symbol_count",
+          "unknown_symbol_count",
+          "hybrid_symbol_count"
+        ],
+        "title": "DataSummaryBlock",
+        "type": "object"
+      },
+      "DataSymbolSummary": {
+        "additionalProperties": true,
+        "properties": {
+          "coverage_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Coverage Days"
+          },
+          "data_source": {
+            "title": "Data Source",
+            "type": "string"
+          },
+          "files": {
+            "title": "Files",
+            "type": "integer"
+          },
+          "last_bar_age_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Bar Age Days"
+          },
+          "range_end": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Range End"
+          },
+          "range_start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Range Start"
+          },
+          "source_breakdown": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Source Breakdown",
+            "type": "object"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol",
+          "files",
+          "data_source",
+          "source_breakdown"
+        ],
+        "title": "DataSymbolSummary",
+        "type": "object"
+      },
+      "DateRangeModel": {
+        "additionalProperties": true,
+        "properties": {
+          "end": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "End"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Start"
+          }
+        },
+        "title": "DateRangeModel",
+        "type": "object"
+      },
+      "ErrorResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "error": {
+            "title": "Error",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "ErrorResponse",
+        "type": "object"
+      },
+      "ExecutionContextPayload": {
+        "additionalProperties": true,
+        "properties": {
+          "data_mode": {
+            "title": "Data Mode",
+            "type": "string"
+          },
+          "data_source": {
+            "title": "Data Source",
+            "type": "string"
+          },
+          "source_label": {
+            "title": "Source Label",
+            "type": "string"
+          },
+          "source_type": {
+            "title": "Source Type",
+            "type": "string"
+          },
+          "validation_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Validation Label"
+          },
+          "validation_method": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Validation Method"
+          },
+          "validation_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Validation Reason"
+          },
+          "validation_tone": {
+            "title": "Validation Tone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_type",
+          "source_label",
+          "data_source",
+          "data_mode",
+          "validation_tone"
+        ],
+        "title": "ExecutionContextPayload",
+        "type": "object"
+      },
+      "ExecutionControlPayload": {
+        "additionalProperties": true,
+        "properties": {
+          "capital": {
+            "title": "Capital",
+            "type": "number"
+          },
+          "config_text": {
+            "title": "Config Text",
+            "type": "string"
+          },
+          "gross_exposure_value": {
+            "title": "Gross Exposure Value",
+            "type": "number"
+          },
+          "interval_seconds": {
+            "title": "Interval Seconds",
+            "type": "integer"
+          },
+          "mode": {
+            "title": "Mode",
+            "type": "string"
+          },
+          "net_exposure_value": {
+            "title": "Net Exposure Value",
+            "type": "number"
+          },
+          "open_positions": {
+            "title": "Open Positions",
+            "type": "integer"
+          },
+          "pending_orders": {
+            "title": "Pending Orders",
+            "type": "integer"
+          },
+          "recent_event_count": {
+            "title": "Recent Event Count",
+            "type": "integer"
+          },
+          "running": {
+            "title": "Running",
+            "type": "boolean"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Id"
+          },
+          "status_note": {
+            "title": "Status Note",
+            "type": "string"
+          },
+          "status_tone": {
+            "title": "Status Tone",
+            "type": "string"
+          },
+          "strategies": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Strategies",
+            "type": "array"
+          },
+          "strategy_text": {
+            "title": "Strategy Text",
+            "type": "string"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          },
+          "timeframe": {
+            "title": "Timeframe",
+            "type": "string"
+          },
+          "uptime_label": {
+            "title": "Uptime Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "running",
+          "mode",
+          "symbol",
+          "timeframe",
+          "interval_seconds",
+          "capital",
+          "strategies",
+          "config_text",
+          "strategy_text",
+          "status_note",
+          "status_tone",
+          "uptime_label",
+          "recent_event_count",
+          "open_positions",
+          "pending_orders",
+          "gross_exposure_value",
+          "net_exposure_value"
+        ],
+        "title": "ExecutionControlPayload",
+        "type": "object"
+      },
+      "ExecutionEventMixPayload": {
+        "additionalProperties": true,
+        "properties": {
+          "by_level": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "By Level",
+            "type": "object"
+          },
+          "by_type": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "By Type",
+            "type": "object"
+          }
+        },
+        "required": [
+          "by_type",
+          "by_level"
+        ],
+        "title": "ExecutionEventMixPayload",
+        "type": "object"
+      },
+      "ExecutionRiskPayload": {
+        "additionalProperties": true,
+        "properties": {
+          "drawdown_ok": {
+            "title": "Drawdown Ok",
+            "type": "boolean"
+          },
+          "error_events": {
+            "title": "Error Events",
+            "type": "integer"
+          },
+          "kill_switch_active": {
+            "title": "Kill Switch Active",
+            "type": "boolean"
+          },
+          "kill_switch_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Kill Switch Reason"
+          },
+          "warning_events": {
+            "title": "Warning Events",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kill_switch_active",
+          "drawdown_ok",
+          "warning_events",
+          "error_events"
+        ],
+        "title": "ExecutionRiskPayload",
+        "type": "object"
+      },
+      "ExecutionSnapshotResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "captured_at": {
+            "title": "Captured At",
+            "type": "string"
+          },
+          "control": {
+            "$ref": "#/components/schemas/ExecutionControlPayload"
+          },
+          "event_mix": {
+            "$ref": "#/components/schemas/ExecutionEventMixPayload"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/SessionEventModel"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "execution_context": {
+            "$ref": "#/components/schemas/ExecutionContextPayload"
+          },
+          "orders": {
+            "items": {
+              "$ref": "#/components/schemas/OrderModel"
+            },
+            "title": "Orders",
+            "type": "array"
+          },
+          "positions": {
+            "items": {
+              "$ref": "#/components/schemas/PositionModel"
+            },
+            "title": "Positions",
+            "type": "array"
+          },
+          "risk": {
+            "$ref": "#/components/schemas/ExecutionRiskPayload"
+          },
+          "server_time_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Server Time Utc"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ExecutionStatusPayload"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/ExecutionSummaryPayload"
+          },
+          "telemetry": {
+            "$ref": "#/components/schemas/ExecutionTelemetryPayload"
+          }
+        },
+        "required": [
+          "captured_at",
+          "status",
+          "summary",
+          "control",
+          "telemetry",
+          "risk",
+          "positions",
+          "orders",
+          "events",
+          "event_mix",
+          "execution_context"
+        ],
+        "title": "ExecutionSnapshotResponse",
+        "type": "object"
+      },
+      "ExecutionStatusPayload": {
+        "additionalProperties": true,
+        "properties": {
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "session_label": {
+            "title": "Session Label",
+            "type": "string"
+          },
+          "session_tone": {
+            "title": "Session Tone",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "tone": {
+            "title": "Tone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "tone",
+          "summary",
+          "session_label",
+          "session_tone"
+        ],
+        "title": "ExecutionStatusPayload",
+        "type": "object"
+      },
+      "ExecutionSummaryPayload": {
+        "additionalProperties": true,
+        "properties": {
+          "cash": {
+            "title": "Cash",
+            "type": "number"
+          },
+          "drawdown": {
+            "title": "Drawdown",
+            "type": "number"
+          },
+          "equity": {
+            "title": "Equity",
+            "type": "number"
+          },
+          "exposure_pct": {
+            "description": "Net market exposure as a fraction of equity (e.g. 0.50 = 50%).",
+            "title": "Exposure Pct",
+            "type": "number"
+          },
+          "exposure_ratio": {
+            "default": 0.0,
+            "description": "Explicit ratio alias of exposure_pct (0.50 = 50%).",
+            "title": "Exposure Ratio",
+            "type": "number"
+          },
+          "gross_notional": {
+            "title": "Gross Notional",
+            "type": "number"
+          },
+          "mode": {
+            "title": "Mode",
+            "type": "string"
+          },
+          "order_count": {
+            "title": "Order Count",
+            "type": "integer"
+          },
+          "pending_notional": {
+            "title": "Pending Notional",
+            "type": "number"
+          },
+          "position_count": {
+            "title": "Position Count",
+            "type": "integer"
+          },
+          "strategy_text": {
+            "title": "Strategy Text",
+            "type": "string"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          },
+          "timeframe": {
+            "title": "Timeframe",
+            "type": "string"
+          },
+          "unrealized_pnl": {
+            "title": "Unrealized Pnl",
+            "type": "number"
+          }
+        },
+        "required": [
+          "mode",
+          "symbol",
+          "timeframe",
+          "strategy_text",
+          "position_count",
+          "order_count",
+          "gross_notional",
+          "pending_notional",
+          "unrealized_pnl",
+          "equity",
+          "cash",
+          "drawdown",
+          "exposure_pct"
+        ],
+        "title": "ExecutionSummaryPayload",
+        "type": "object"
+      },
+      "ExecutionTelemetryPayload": {
+        "additionalProperties": true,
+        "properties": {
+          "cash": {
+            "items": {
+              "type": "number"
+            },
+            "title": "Cash",
+            "type": "array"
+          },
+          "cash_last": {
+            "title": "Cash Last",
+            "type": "number"
+          },
+          "drawdown": {
+            "items": {
+              "type": "number"
+            },
+            "title": "Drawdown",
+            "type": "array"
+          },
+          "drawdown_last": {
+            "title": "Drawdown Last",
+            "type": "number"
+          },
+          "equity": {
+            "items": {
+              "type": "number"
+            },
+            "title": "Equity",
+            "type": "array"
+          },
+          "equity_last": {
+            "title": "Equity Last",
+            "type": "number"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Labels",
+            "type": "array"
+          },
+          "market_value": {
+            "items": {
+              "type": "number"
+            },
+            "title": "Market Value",
+            "type": "array"
+          },
+          "market_value_last": {
+            "title": "Market Value Last",
+            "type": "number"
+          },
+          "open_positions": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Open Positions",
+            "type": "array"
+          },
+          "pending_orders": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Pending Orders",
+            "type": "array"
+          },
+          "point_count": {
+            "title": "Point Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "point_count",
+          "labels",
+          "equity",
+          "cash",
+          "market_value",
+          "drawdown",
+          "open_positions",
+          "pending_orders",
+          "equity_last",
+          "cash_last",
+          "market_value_last",
+          "drawdown_last"
+        ],
+        "title": "ExecutionTelemetryPayload",
+        "type": "object"
+      },
+      "HistoryItemModel": {
+        "additionalProperties": true,
+        "properties": {
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Created At"
+          },
+          "record_id": {
+            "title": "Record Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "record_id"
+        ],
+        "title": "HistoryItemModel",
+        "type": "object"
+      },
+      "HistoryListResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/HistoryItemModel"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "HistoryListResponse",
+        "type": "object"
+      },
+      "HumanOverrideRequest": {
+        "additionalProperties": true,
+        "properties": {
+          "decision": {
+            "enum": [
+              "approved",
+              "overridden",
+              "rejected"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "emergency": {
+            "default": false,
+            "title": "Emergency",
+            "type": "boolean"
+          },
+          "reason": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "signal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Signal Id"
+          },
+          "strategy_id": {
+            "default": "unknown",
+            "title": "Strategy Id",
+            "type": "string"
+          },
+          "symbol": {
+            "default": "BTC/USDT",
+            "title": "Symbol",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision",
+          "reason"
+        ],
+        "title": "HumanOverrideRequest",
+        "type": "object"
+      },
+      "HumanOverrideResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "chain_valid": {
+            "default": true,
+            "title": "Chain Valid",
+            "type": "boolean"
+          },
+          "entry_hash": {
+            "title": "Entry Hash",
+            "type": "string"
+          },
+          "governance_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "NORMAL",
+                  "LIMIT",
+                  "BLOCK"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Governance State"
+          },
+          "override_count": {
+            "title": "Override Count",
+            "type": "integer"
+          },
+          "override_rate": {
+            "title": "Override Rate",
+            "type": "number"
+          },
+          "prev_hash": {
+            "title": "Prev Hash",
+            "type": "string"
+          },
+          "sample_count": {
+            "title": "Sample Count",
+            "type": "integer"
+          },
+          "server_time_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Server Time Utc"
+          }
+        },
+        "required": [
+          "entry_hash",
+          "prev_hash",
+          "override_rate",
+          "governance_state",
+          "sample_count",
+          "override_count"
+        ],
+        "title": "HumanOverrideResponse",
+        "type": "object"
+      },
+      "KillSwitchRequest": {
+        "additionalProperties": true,
+        "properties": {
+          "reason": {
+            "default": "station_manual_override",
+            "maxLength": 256,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "title": "KillSwitchRequest",
+        "type": "object"
+      },
+      "KillSwitchResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "cancelled_orders": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "integer"
+              }
+            ],
+            "title": "Cancelled Orders"
+          },
+          "closed_positions": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "integer"
+              }
+            ],
+            "title": "Closed Positions"
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Errors",
+            "type": "array"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          },
+          "server_time_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Server Time Utc"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "State"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "activated",
+                  "already_active",
+                  "partial",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Status"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "KillSwitchResponse",
+        "type": "object"
+      },
+      "KillSwitchStateModel": {
+        "additionalProperties": true,
+        "properties": {
+          "active": {
+            "title": "Active",
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "active"
+        ],
+        "title": "KillSwitchStateModel",
+        "type": "object"
+      },
+      "MonitoringActivityBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "event_levels": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Event Levels",
+            "type": "object"
+          },
+          "event_types": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Event Types",
+            "type": "object"
+          },
+          "validation_outcomes": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Validation Outcomes",
+            "type": "object"
+          }
+        },
+        "required": [
+          "event_levels",
+          "event_types",
+          "validation_outcomes"
+        ],
+        "title": "MonitoringActivityBlock",
+        "type": "object"
+      },
+      "MonitoringHealthBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "overall_label": {
+            "title": "Overall Label",
+            "type": "string"
+          },
+          "overall_tone": {
+            "title": "Overall Tone",
+            "type": "string"
+          },
+          "signals": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Signals",
+            "type": "array"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "overall_label",
+          "overall_tone",
+          "summary",
+          "signals"
+        ],
+        "title": "MonitoringHealthBlock",
+        "type": "object"
+      },
+      "MonitoringInternalMetricsBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "bar_latency_avg": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Bar Latency Avg"
+          },
+          "bar_latency_count": {
+            "default": 0.0,
+            "title": "Bar Latency Count",
+            "type": "number"
+          },
+          "order_latency_avg": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Order Latency Avg"
+          },
+          "order_latency_count": {
+            "default": 0.0,
+            "title": "Order Latency Count",
+            "type": "number"
+          },
+          "orders_filled_total": {
+            "default": 0.0,
+            "title": "Orders Filled Total",
+            "type": "number"
+          },
+          "orders_total": {
+            "default": 0.0,
+            "title": "Orders Total",
+            "type": "number"
+          },
+          "portfolio_cash": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Portfolio Cash"
+          },
+          "portfolio_drawdown": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Portfolio Drawdown"
+          },
+          "portfolio_value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Portfolio Value"
+          },
+          "positions_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Positions Count"
+          },
+          "risk_events_total": {
+            "default": 0.0,
+            "title": "Risk Events Total",
+            "type": "number"
+          },
+          "signal_latency_avg": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Signal Latency Avg"
+          },
+          "signal_latency_count": {
+            "default": 0.0,
+            "title": "Signal Latency Count",
+            "type": "number"
+          },
+          "signals_generated_total": {
+            "default": 0.0,
+            "title": "Signals Generated Total",
+            "type": "number"
+          }
+        },
+        "required": [
+          "available"
+        ],
+        "title": "MonitoringInternalMetricsBlock",
+        "type": "object"
+      },
+      "MonitoringLatestBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "research": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Research"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session"
+          },
+          "validation": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Validation"
+          }
+        },
+        "title": "MonitoringLatestBlock",
+        "type": "object"
+      },
+      "MonitoringMetricsBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "error_events": {
+            "title": "Error Events",
+            "type": "integer"
+          },
+          "research_runs": {
+            "title": "Research Runs",
+            "type": "integer"
+          },
+          "services_total": {
+            "title": "Services Total",
+            "type": "integer"
+          },
+          "services_up": {
+            "title": "Services Up",
+            "type": "integer"
+          },
+          "session_events": {
+            "title": "Session Events",
+            "type": "integer"
+          },
+          "session_runs": {
+            "title": "Session Runs",
+            "type": "integer"
+          },
+          "validation_go": {
+            "title": "Validation Go",
+            "type": "integer"
+          },
+          "validation_no_go": {
+            "title": "Validation No Go",
+            "type": "integer"
+          },
+          "validation_runs": {
+            "title": "Validation Runs",
+            "type": "integer"
+          },
+          "warning_events": {
+            "title": "Warning Events",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "services_up",
+          "services_total",
+          "validation_no_go",
+          "validation_go",
+          "warning_events",
+          "error_events",
+          "research_runs",
+          "validation_runs",
+          "session_runs",
+          "session_events"
+        ],
+        "title": "MonitoringMetricsBlock",
+        "type": "object"
+      },
+      "MonitoringPlatformBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "data_mode": {
+            "title": "Data Mode",
+            "type": "string"
+          },
+          "docker_available": {
+            "default": false,
+            "title": "Docker Available",
+            "type": "boolean"
+          },
+          "execution_mode": {
+            "title": "Execution Mode",
+            "type": "string"
+          },
+          "kill_switch_enabled": {
+            "title": "Kill Switch Enabled",
+            "type": "boolean"
+          },
+          "phase": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Phase"
+          },
+          "source_context": {
+            "$ref": "#/components/schemas/SourceContextModel"
+          },
+          "source_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Source Counts",
+            "type": "object"
+          },
+          "symbol_count": {
+            "title": "Symbol Count",
+            "type": "integer"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Version"
+          }
+        },
+        "required": [
+          "data_mode",
+          "symbol_count",
+          "source_counts",
+          "source_context",
+          "execution_mode",
+          "kill_switch_enabled"
+        ],
+        "title": "MonitoringPlatformBlock",
+        "type": "object"
+      },
+      "MonitoringRuntimeBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "active_session": {
+            "title": "Active Session",
+            "type": "boolean"
+          },
+          "open_positions": {
+            "title": "Open Positions",
+            "type": "integer"
+          },
+          "pending_orders": {
+            "title": "Pending Orders",
+            "type": "integer"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Id"
+          },
+          "status_label": {
+            "title": "Status Label",
+            "type": "string"
+          },
+          "status_tone": {
+            "title": "Status Tone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "active_session",
+          "open_positions",
+          "pending_orders",
+          "status_label",
+          "status_tone"
+        ],
+        "title": "MonitoringRuntimeBlock",
+        "type": "object"
+      },
+      "MonitoringServiceItem": {
+        "additionalProperties": true,
+        "properties": {
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "note": {
+            "title": "Note",
+            "type": "string"
+          },
+          "port": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Port"
+          },
+          "reachable": {
+            "title": "Reachable",
+            "type": "boolean"
+          },
+          "service_id": {
+            "title": "Service Id",
+            "type": "string"
+          },
+          "status_hint": {
+            "title": "Status Hint",
+            "type": "string"
+          },
+          "status_kind": {
+            "title": "Status Kind",
+            "type": "string"
+          },
+          "status_label": {
+            "title": "Status Label",
+            "type": "string"
+          },
+          "tone": {
+            "title": "Tone",
+            "type": "string"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Url"
+          }
+        },
+        "required": [
+          "service_id",
+          "label",
+          "reachable",
+          "status_kind",
+          "status_label",
+          "tone",
+          "note",
+          "status_hint"
+        ],
+        "title": "MonitoringServiceItem",
+        "type": "object"
+      },
+      "MonitoringSnapshotResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "actionable_alerts": {
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "title": "Actionable Alerts",
+            "type": "array"
+          },
+          "activity": {
+            "$ref": "#/components/schemas/MonitoringActivityBlock"
+          },
+          "alerts": {
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "title": "Alerts",
+            "type": "array"
+          },
+          "captured_at": {
+            "title": "Captured At",
+            "type": "string"
+          },
+          "health": {
+            "$ref": "#/components/schemas/MonitoringHealthBlock"
+          },
+          "internal_metrics": {
+            "$ref": "#/components/schemas/MonitoringInternalMetricsBlock"
+          },
+          "journal_events": {
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "title": "Journal Events",
+            "type": "array"
+          },
+          "latest": {
+            "$ref": "#/components/schemas/MonitoringLatestBlock"
+          },
+          "metrics": {
+            "$ref": "#/components/schemas/MonitoringMetricsBlock"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/MonitoringPlatformBlock"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/MonitoringRuntimeBlock"
+          },
+          "server_time_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Server Time Utc"
+          },
+          "services": {
+            "items": {
+              "$ref": "#/components/schemas/MonitoringServiceItem"
+            },
+            "title": "Services",
+            "type": "array"
+          }
+        },
+        "required": [
+          "captured_at",
+          "health",
+          "metrics",
+          "platform",
+          "runtime",
+          "services",
+          "activity",
+          "internal_metrics",
+          "alerts",
+          "latest"
+        ],
+        "title": "MonitoringSnapshotResponse",
+        "type": "object"
+      },
+      "MultiTfAnalysisRequestModel": {
+        "additionalProperties": true,
+        "properties": {
+          "end": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "End"
+          },
+          "fields": {
+            "default": "meta",
+            "enum": [
+              "full",
+              "meta"
+            ],
+            "title": "Fields",
+            "type": "string"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Start"
+          },
+          "symbols": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Symbols",
+            "type": "array"
+          },
+          "timeframes": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timeframes"
+          }
+        },
+        "required": [
+          "symbols"
+        ],
+        "title": "MultiTfAnalysisRequestModel",
+        "type": "object"
+      },
+      "MultiTfAnalysisResponseModel": {
+        "additionalProperties": true,
+        "properties": {
+          "partial": {
+            "title": "Partial",
+            "type": "boolean"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/MultiTfSymbolResultModel"
+            },
+            "title": "Results",
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "partial",
+          "warnings",
+          "results"
+        ],
+        "title": "MultiTfAnalysisResponseModel",
+        "type": "object"
+      },
+      "MultiTfCandleModel": {
+        "additionalProperties": true,
+        "properties": {
+          "close": {
+            "title": "Close",
+            "type": "number"
+          },
+          "high": {
+            "title": "High",
+            "type": "number"
+          },
+          "low": {
+            "title": "Low",
+            "type": "number"
+          },
+          "open": {
+            "title": "Open",
+            "type": "number"
+          },
+          "timestamp": {
+            "title": "Timestamp",
+            "type": "integer"
+          },
+          "volume": {
+            "title": "Volume",
+            "type": "number"
+          }
+        },
+        "required": [
+          "timestamp",
+          "open",
+          "high",
+          "low",
+          "close",
+          "volume"
+        ],
+        "title": "MultiTfCandleModel",
+        "type": "object"
+      },
+      "MultiTfSymbolResultModel": {
+        "additionalProperties": true,
+        "properties": {
+          "partial": {
+            "title": "Partial",
+            "type": "boolean"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          },
+          "timeframes": {
+            "items": {
+              "$ref": "#/components/schemas/MultiTfTimeframeResultModel"
+            },
+            "title": "Timeframes",
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "symbol",
+          "partial",
+          "warnings",
+          "timeframes"
+        ],
+        "title": "MultiTfSymbolResultModel",
+        "type": "object"
+      },
+      "MultiTfTimeframeResultModel": {
+        "additionalProperties": true,
+        "properties": {
+          "bars": {
+            "title": "Bars",
+            "type": "integer"
+          },
+          "candles": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/MultiTfCandleModel"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Candles"
+          },
+          "insufficient_data": {
+            "default": false,
+            "title": "Insufficient Data",
+            "type": "boolean"
+          },
+          "last_close": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Close"
+          },
+          "last_timestamp": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Timestamp"
+          },
+          "timeframe": {
+            "title": "Timeframe",
+            "type": "string"
+          },
+          "warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Warning"
+          }
+        },
+        "required": [
+          "timeframe",
+          "bars"
+        ],
+        "title": "MultiTfTimeframeResultModel",
+        "type": "object"
+      },
+      "OrderModel": {
+        "additionalProperties": true,
+        "properties": {
+          "notional": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Notional"
+          },
+          "order_id": {
+            "title": "Order Id",
+            "type": "string"
+          },
+          "order_type": {
+            "title": "Order Type",
+            "type": "string"
+          },
+          "price": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Price"
+          },
+          "quantity": {
+            "title": "Quantity",
+            "type": "number"
+          },
+          "side": {
+            "title": "Side",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "strategy_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Strategy Id"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id",
+          "symbol",
+          "side",
+          "order_type",
+          "status",
+          "quantity"
+        ],
+        "title": "OrderModel",
+        "type": "object"
+      },
+      "OverviewDataBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "market",
+                  "demo-seeded",
+                  "demo-ready",
+                  "hybrid",
+                  "source-unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Mode"
+          },
+          "source_context": {
+            "$ref": "#/components/schemas/SourceContextModel"
+          },
+          "source_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Source Counts",
+            "type": "object"
+          },
+          "symbol_count": {
+            "title": "Symbol Count",
+            "type": "integer"
+          },
+          "symbols": {
+            "items": {
+              "$ref": "#/components/schemas/OverviewSymbolItem"
+            },
+            "title": "Symbols",
+            "type": "array"
+          }
+        },
+        "required": [
+          "mode",
+          "symbol_count",
+          "source_counts",
+          "source_context",
+          "symbols"
+        ],
+        "title": "OverviewDataBlock",
+        "type": "object"
+      },
+      "OverviewExecutionBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "maker_fee": {
+            "title": "Maker Fee",
+            "type": "number"
+          },
+          "mode": {
+            "title": "Mode",
+            "type": "string"
+          },
+          "slippage": {
+            "title": "Slippage",
+            "type": "number"
+          },
+          "taker_fee": {
+            "title": "Taker Fee",
+            "type": "number"
+          }
+        },
+        "required": [
+          "mode",
+          "slippage",
+          "maker_fee",
+          "taker_fee"
+        ],
+        "title": "OverviewExecutionBlock",
+        "type": "object"
+      },
+      "OverviewMonitoringBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "grafana_port": {
+            "title": "Grafana Port",
+            "type": "integer"
+          },
+          "grafana_url": {
+            "title": "Grafana Url",
+            "type": "string"
+          },
+          "prometheus_port": {
+            "title": "Prometheus Port",
+            "type": "integer"
+          },
+          "prometheus_url": {
+            "title": "Prometheus Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prometheus_port",
+          "grafana_port",
+          "grafana_url",
+          "prometheus_url"
+        ],
+        "title": "OverviewMonitoringBlock",
+        "type": "object"
+      },
+      "OverviewResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/OverviewDataBlock"
+          },
+          "docker_available": {
+            "title": "Docker Available",
+            "type": "boolean"
+          },
+          "execution": {
+            "$ref": "#/components/schemas/OverviewExecutionBlock"
+          },
+          "monitoring": {
+            "$ref": "#/components/schemas/OverviewMonitoringBlock"
+          },
+          "phase": {
+            "title": "Phase",
+            "type": "string"
+          },
+          "risk": {
+            "$ref": "#/components/schemas/OverviewRiskBlock"
+          },
+          "server_time_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Server Time Utc"
+          },
+          "strategies": {
+            "$ref": "#/components/schemas/OverviewStrategiesBlock"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "phase",
+          "docker_available",
+          "monitoring",
+          "data",
+          "risk",
+          "execution",
+          "strategies"
+        ],
+        "title": "OverviewResponse",
+        "type": "object"
+      },
+      "OverviewRiskBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "daily_loss_limit": {
+            "title": "Daily Loss Limit",
+            "type": "number"
+          },
+          "kill_switch_enabled": {
+            "title": "Kill Switch Enabled",
+            "type": "boolean"
+          },
+          "max_drawdown": {
+            "title": "Max Drawdown",
+            "type": "number"
+          },
+          "weekly_loss_limit": {
+            "title": "Weekly Loss Limit",
+            "type": "number"
+          }
+        },
+        "required": [
+          "max_drawdown",
+          "daily_loss_limit",
+          "weekly_loss_limit",
+          "kill_switch_enabled"
+        ],
+        "title": "OverviewRiskBlock",
+        "type": "object"
+      },
+      "OverviewStrategiesBlock": {
+        "additionalProperties": true,
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/StrategySummary"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "count",
+          "items"
+        ],
+        "title": "OverviewStrategiesBlock",
+        "type": "object"
+      },
+      "OverviewSymbolItem": {
+        "additionalProperties": true,
+        "properties": {
+          "data_source": {
+            "title": "Data Source",
+            "type": "string"
+          },
+          "date_range": {
+            "anyOf": [
+              {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ],
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Date Range"
+          },
+          "files": {
+            "title": "Files",
+            "type": "integer"
+          },
+          "source_breakdown": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Source Breakdown",
+            "type": "object"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol",
+          "files",
+          "data_source",
+          "source_breakdown"
+        ],
+        "title": "OverviewSymbolItem",
+        "type": "object"
+      },
+      "PositionModel": {
+        "additionalProperties": true,
+        "properties": {
+          "current_price": {
+            "title": "Current Price",
+            "type": "number"
+          },
+          "entry_price": {
+            "title": "Entry Price",
+            "type": "number"
+          },
+          "market_value": {
+            "title": "Market Value",
+            "type": "number"
+          },
+          "pnl_pct": {
+            "title": "Pnl Pct",
+            "type": "number"
+          },
+          "quantity": {
+            "title": "Quantity",
+            "type": "number"
+          },
+          "side": {
+            "title": "Side",
+            "type": "string"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          },
+          "unrealized_pnl": {
+            "title": "Unrealized Pnl",
+            "type": "number"
+          }
+        },
+        "required": [
+          "symbol",
+          "side",
+          "quantity",
+          "entry_price",
+          "current_price",
+          "market_value",
+          "unrealized_pnl",
+          "pnl_pct"
+        ],
+        "title": "PositionModel",
+        "type": "object"
+      },
+      "ResearchRequest": {
+        "properties": {
+          "capital": {
+            "default": 10000.0,
+            "title": "Capital",
+            "type": "number"
+          },
+          "config_path": {
+            "default": "quantflow/config/default.yaml",
+            "title": "Config Path",
+            "type": "string"
+          },
+          "end": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "End"
+          },
+          "fee": {
+            "default": 0.001,
+            "title": "Fee",
+            "type": "number"
+          },
+          "params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Params"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Start"
+          },
+          "strategy": {
+            "default": "trend_following",
+            "title": "Strategy",
+            "type": "string"
+          },
+          "symbol": {
+            "default": "BTC/USDT",
+            "title": "Symbol",
+            "type": "string"
+          }
+        },
+        "title": "ResearchRequest",
+        "type": "object"
+      },
+      "ResearchResponse": {
+        "additionalProperties": true,
+        "description": "Nested response from ``POST /api/research``.",
+        "properties": {
+          "chart": {
+            "additionalProperties": true,
+            "title": "Chart",
+            "type": "object"
+          },
+          "config_summary": {
+            "additionalProperties": true,
+            "title": "Config Summary",
+            "type": "object"
+          },
+          "data_source": {
+            "title": "Data Source",
+            "type": "string"
+          },
+          "history_record": {
+            "additionalProperties": true,
+            "title": "History Record",
+            "type": "object"
+          },
+          "request": {
+            "additionalProperties": true,
+            "title": "Request",
+            "type": "object"
+          },
+          "result": {
+            "$ref": "#/components/schemas/BacktestResultPayload"
+          },
+          "server_time_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Server Time Utc"
+          },
+          "signals": {
+            "$ref": "#/components/schemas/SignalsCountPayload"
+          }
+        },
+        "required": [
+          "request",
+          "data_source",
+          "result",
+          "signals"
+        ],
+        "title": "ResearchResponse",
+        "type": "object"
+      },
+      "SeriesPayload": {
+        "additionalProperties": true,
+        "properties": {
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Labels",
+            "type": "array"
+          },
+          "values": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Values",
+            "type": "array"
+          }
+        },
+        "title": "SeriesPayload",
+        "type": "object"
+      },
+      "SessionEventModel": {
+        "additionalProperties": true,
+        "properties": {
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Created At"
+          },
+          "data": {
+            "additionalProperties": true,
+            "title": "Data",
+            "type": "object"
+          },
+          "event_type": {
+            "title": "Event Type",
+            "type": "string"
+          },
+          "level": {
+            "title": "Level",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Id"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_type",
+          "level",
+          "title",
+          "message"
+        ],
+        "title": "SessionEventModel",
+        "type": "object"
+      },
+      "SessionHealthModel": {
+        "additionalProperties": true,
+        "properties": {
+          "drawdown_ok": {
+            "default": true,
+            "title": "Drawdown Ok",
+            "type": "boolean"
+          },
+          "open_positions": {
+            "default": 0,
+            "title": "Open Positions",
+            "type": "integer"
+          },
+          "pending_orders": {
+            "default": 0,
+            "title": "Pending Orders",
+            "type": "integer"
+          },
+          "running": {
+            "default": false,
+            "title": "Running",
+            "type": "boolean"
+          }
+        },
+        "title": "SessionHealthModel",
+        "type": "object"
+      },
+      "SessionPortfolioModel": {
+        "additionalProperties": true,
+        "properties": {
+          "cash": {
+            "title": "Cash",
+            "type": "number"
+          },
+          "drawdown": {
+            "default": 0.0,
+            "title": "Drawdown",
+            "type": "number"
+          },
+          "equity": {
+            "title": "Equity",
+            "type": "number"
+          },
+          "market_value": {
+            "default": 0.0,
+            "title": "Market Value",
+            "type": "number"
+          },
+          "peak_equity": {
+            "default": 0.0,
+            "title": "Peak Equity",
+            "type": "number"
+          },
+          "positions": {
+            "default": 0,
+            "title": "Positions",
+            "type": "integer"
+          },
+          "total_value": {
+            "default": 0.0,
+            "title": "Total Value",
+            "type": "number"
+          }
+        },
+        "required": [
+          "cash",
+          "equity"
+        ],
+        "title": "SessionPortfolioModel",
+        "type": "object"
+      },
+      "SessionSnapshotResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "dashboard": {
+            "additionalProperties": true,
+            "title": "Dashboard",
+            "type": "object"
+          },
+          "event_summary": {
+            "additionalProperties": true,
+            "title": "Event Summary",
+            "type": "object"
+          },
+          "health": {
+            "$ref": "#/components/schemas/SessionHealthModel"
+          },
+          "kill_switch": {
+            "$ref": "#/components/schemas/KillSwitchStateModel"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Error"
+          },
+          "open_orders": {
+            "items": {
+              "$ref": "#/components/schemas/OrderModel"
+            },
+            "title": "Open Orders",
+            "type": "array"
+          },
+          "operator_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Operator Id"
+          },
+          "portfolio": {
+            "$ref": "#/components/schemas/SessionPortfolioModel"
+          },
+          "positions": {
+            "items": {
+              "$ref": "#/components/schemas/PositionModel"
+            },
+            "title": "Positions",
+            "type": "array"
+          },
+          "recent_events": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Recent Events",
+            "type": "array"
+          },
+          "request": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Request"
+          },
+          "running": {
+            "title": "Running",
+            "type": "boolean"
+          },
+          "server_time_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Server Time Utc"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Id"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Started At"
+          },
+          "telemetry": {
+            "additionalProperties": true,
+            "title": "Telemetry",
+            "type": "object"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "running",
+          "health",
+          "portfolio",
+          "positions",
+          "open_orders",
+          "kill_switch",
+          "recent_events"
+        ],
+        "title": "SessionSnapshotResponse",
+        "type": "object"
+      },
+      "SessionStartRequest": {
+        "properties": {
+          "capital": {
+            "default": 100000.0,
+            "title": "Capital",
+            "type": "number"
+          },
+          "config_path": {
+            "default": "quantflow/config/default.yaml",
+            "title": "Config Path",
+            "type": "string"
+          },
+          "interval_seconds": {
+            "default": 60,
+            "exclusiveMinimum": 0,
+            "title": "Interval Seconds",
+            "type": "integer"
+          },
+          "mode": {
+            "default": "paper",
+            "enum": [
+              "paper",
+              "sandbox",
+              "live"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "strategies": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Strategies",
+            "type": "array"
+          },
+          "symbol": {
+            "default": "BTC/USDT",
+            "title": "Symbol",
+            "type": "string"
+          },
+          "timeframe": {
+            "default": "1h",
+            "title": "Timeframe",
+            "type": "string"
+          }
+        },
+        "title": "SessionStartRequest",
+        "type": "object"
+      },
+      "SessionWhatIfCheckItem": {
+        "additionalProperties": true,
+        "properties": {
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "passed": {
+            "title": "Passed",
+            "type": "boolean"
+          },
+          "severity": {
+            "anyOf": [
+              {
+                "enum": [
+                  "ok",
+                  "warn",
+                  "block"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Severity"
+          }
+        },
+        "required": [
+          "name",
+          "passed",
+          "severity",
+          "message"
+        ],
+        "title": "SessionWhatIfCheckItem",
+        "type": "object"
+      },
+      "SessionWhatIfRequest": {
+        "additionalProperties": true,
+        "properties": {
+          "capital": {
+            "default": 10000.0,
+            "exclusiveMinimum": 0,
+            "title": "Capital",
+            "type": "number"
+          },
+          "mode": {
+            "default": "live",
+            "enum": [
+              "paper",
+              "sandbox",
+              "live"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "order_notional": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Order Notional"
+          },
+          "strategies": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Strategies",
+            "type": "array"
+          },
+          "symbol": {
+            "default": "BTC/USDT",
+            "title": "Symbol",
+            "type": "string"
+          },
+          "timeframe": {
+            "default": "1h",
+            "title": "Timeframe",
+            "type": "string"
+          }
+        },
+        "title": "SessionWhatIfRequest",
+        "type": "object"
+      },
+      "SessionWhatIfResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "ai_live_blocked": {
+            "default": false,
+            "title": "Ai Live Blocked",
+            "type": "boolean"
+          },
+          "blocked_strategies": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocked Strategies",
+            "type": "array"
+          },
+          "can_proceed": {
+            "title": "Can Proceed",
+            "type": "boolean"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/SessionWhatIfCheckItem"
+            },
+            "title": "Checks",
+            "type": "array"
+          },
+          "projected_exposure_ratio": {
+            "default": 0.0,
+            "title": "Projected Exposure Ratio",
+            "type": "number"
+          },
+          "risk_passed": {
+            "title": "Risk Passed",
+            "type": "boolean"
+          },
+          "risk_reason": {
+            "default": "",
+            "title": "Risk Reason",
+            "type": "string"
+          },
+          "server_time_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Server Time Utc"
+          }
+        },
+        "required": [
+          "can_proceed",
+          "risk_passed"
+        ],
+        "title": "SessionWhatIfResponse",
+        "type": "object"
+      },
+      "SignalsCountPayload": {
+        "additionalProperties": true,
+        "properties": {
+          "bars": {
+            "title": "Bars",
+            "type": "integer"
+          },
+          "entries": {
+            "title": "Entries",
+            "type": "integer"
+          },
+          "exits": {
+            "title": "Exits",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entries",
+          "exits",
+          "bars"
+        ],
+        "title": "SignalsCountPayload",
+        "type": "object"
+      },
+      "SourceContextModel": {
+        "additionalProperties": true,
+        "properties": {
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "message"
+        ],
+        "title": "SourceContextModel",
+        "type": "object"
+      },
+      "StrategySummary": {
+        "additionalProperties": true,
+        "description": "Public strategy metadata (internal ``config_path`` is redacted at HTTP boundary).",
+        "properties": {
+          "default_symbol": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Default Symbol"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "exit": {
+            "additionalProperties": true,
+            "title": "Exit",
+            "type": "object"
+          },
+          "param_space": {
+            "additionalProperties": true,
+            "title": "Param Space",
+            "type": "object"
+          },
+          "params": {
+            "additionalProperties": true,
+            "title": "Params",
+            "type": "object"
+          },
+          "risk": {
+            "additionalProperties": true,
+            "title": "Risk",
+            "type": "object"
+          },
+          "strategy_id": {
+            "title": "Strategy Id",
+            "type": "string"
+          },
+          "symbols": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Symbols",
+            "type": "array"
+          },
+          "timeframe": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timeframe"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "strategy_id",
+          "title",
+          "description",
+          "symbols",
+          "param_space",
+          "params",
+          "exit",
+          "risk"
+        ],
+        "title": "StrategySummary",
+        "type": "object"
+      },
+      "ValidationMetricItem": {
+        "additionalProperties": true,
+        "properties": {
+          "format": {
+            "default": "number",
+            "title": "Format",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "value": {
+            "default": null,
+            "title": "Value"
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "title": "ValidationMetricItem",
+        "type": "object"
+      },
+      "ValidationRequest": {
+        "properties": {
+          "capital": {
+            "default": 10000.0,
+            "title": "Capital",
+            "type": "number"
+          },
+          "config_path": {
+            "default": "quantflow/config/default.yaml",
+            "title": "Config Path",
+            "type": "string"
+          },
+          "end": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "End"
+          },
+          "fee": {
+            "default": 0.001,
+            "title": "Fee",
+            "type": "number"
+          },
+          "groups": {
+            "default": 4,
+            "title": "Groups",
+            "type": "integer"
+          },
+          "method": {
+            "default": "gate",
+            "enum": [
+              "gate",
+              "cpcv",
+              "dsr",
+              "wfo",
+              "pbo"
+            ],
+            "title": "Method",
+            "type": "string"
+          },
+          "n_trials": {
+            "default": 50,
+            "title": "N Trials",
+            "type": "integer"
+          },
+          "optimize_method": {
+            "default": "random",
+            "title": "Optimize Method",
+            "type": "string"
+          },
+          "optimize_objective": {
+            "default": "sharpe",
+            "title": "Optimize Objective",
+            "type": "string"
+          },
+          "optimize_trials": {
+            "default": 10,
+            "title": "Optimize Trials",
+            "type": "integer"
+          },
+          "params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Params"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Start"
+          },
+          "strategy": {
+            "default": "trend_following",
+            "title": "Strategy",
+            "type": "string"
+          },
+          "symbol": {
+            "default": "BTC/USDT",
+            "title": "Symbol",
+            "type": "string"
+          },
+          "test_groups": {
+            "default": 1,
+            "title": "Test Groups",
+            "type": "integer"
+          },
+          "wfo_windows": {
+            "default": 2,
+            "title": "Wfo Windows",
+            "type": "integer"
+          }
+        },
+        "title": "ValidationRequest",
+        "type": "object"
+      },
+      "ValidationResponse": {
+        "additionalProperties": true,
+        "description": "Nested response from ``POST /api/validate``.",
+        "properties": {
+          "backtest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BacktestResultPayload"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "data_source": {
+            "title": "Data Source",
+            "type": "string"
+          },
+          "history_record": {
+            "additionalProperties": true,
+            "title": "History Record",
+            "type": "object"
+          },
+          "method": {
+            "anyOf": [
+              {
+                "enum": [
+                  "gate",
+                  "cpcv",
+                  "dsr",
+                  "wfo",
+                  "pbo"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Method"
+          },
+          "request": {
+            "additionalProperties": true,
+            "title": "Request",
+            "type": "object"
+          },
+          "result": {
+            "additionalProperties": true,
+            "title": "Result",
+            "type": "object"
+          },
+          "server_time_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Server Time Utc"
+          },
+          "signals": {
+            "$ref": "#/components/schemas/SignalsCountPayload"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/ValidationSummaryPayload"
+          }
+        },
+        "required": [
+          "method",
+          "request",
+          "data_source",
+          "signals",
+          "summary"
+        ],
+        "title": "ValidationResponse",
+        "type": "object"
+      },
+      "ValidationSummaryPayload": {
+        "additionalProperties": true,
+        "properties": {
+          "decision": {
+            "title": "Decision",
+            "type": "string"
+          },
+          "highlights": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Highlights",
+            "type": "array"
+          },
+          "method": {
+            "title": "Method",
+            "type": "string"
+          },
+          "method_label": {
+            "title": "Method Label",
+            "type": "string"
+          },
+          "outcome_label": {
+            "title": "Outcome Label",
+            "type": "string"
+          },
+          "outcome_tone": {
+            "title": "Outcome Tone",
+            "type": "string"
+          },
+          "primary_metric_format": {
+            "default": "number",
+            "title": "Primary Metric Format",
+            "type": "string"
+          },
+          "primary_metric_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Primary Metric Label"
+          },
+          "primary_metric_value": {
+            "default": null,
+            "title": "Primary Metric Value"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "secondary_metrics": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationMetricItem"
+            },
+            "title": "Secondary Metrics",
+            "type": "array"
+          }
+        },
+        "required": [
+          "method",
+          "method_label",
+          "decision",
+          "outcome_label",
+          "outcome_tone",
+          "reason"
+        ],
+        "title": "ValidationSummaryPayload",
+        "type": "object"
+      },
+      "WorkbenchStateResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "state": {
+            "additionalProperties": true,
+            "title": "State",
+            "type": "object"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "WorkbenchStateResponse",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "QuantFlow Station API",
+    "version": "0.12.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/analysis/multi-tf": {
+      "post": {
+        "operationId": "analyzeMultiTf",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MultiTfAnalysisRequestModel"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MultiTfAnalysisResponseModel"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/data": {
+      "get": {
+        "operationId": "getDataSnapshot",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataSnapshotResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/data/download": {
+      "post": {
+        "operationId": "downloadData",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DataDownloadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataDownloadResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/data/seed-demo": {
+      "post": {
+        "operationId": "seedDemoData",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DataDownloadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataDownloadResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/data/tag-source": {
+      "post": {
+        "operationId": "tagDataSource",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DataSourceTagRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataSourceTagResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/execution": {
+      "get": {
+        "operationId": "getExecution",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionSnapshotResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/monitoring": {
+      "get": {
+        "operationId": "getMonitoring",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonitoringSnapshotResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/overview": {
+      "get": {
+        "operationId": "getOverview",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverviewResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/research": {
+      "post": {
+        "operationId": "runResearch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/research/history": {
+      "get": {
+        "operationId": "getResearchHistory",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/session": {
+      "get": {
+        "operationId": "getSession",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionSnapshotResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/session/events": {
+      "get": {
+        "operationId": "getSessionEvents",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/session/history": {
+      "get": {
+        "operationId": "getSessionHistory",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/session/kill-switch": {
+      "post": {
+        "operationId": "triggerKillSwitch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KillSwitchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KillSwitchResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/session/override": {
+      "get": {
+        "operationId": "getHumanOverrideStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HumanOverrideResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "recordHumanOverride",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HumanOverrideRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HumanOverrideResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/session/start": {
+      "post": {
+        "operationId": "startSession",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionSnapshotResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/session/stop": {
+      "post": {
+        "operationId": "stopSession",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionSnapshotResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/session/what-if": {
+      "post": {
+        "operationId": "sessionWhatIf",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionWhatIfRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionWhatIfResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/strategies": {
+      "get": {
+        "operationId": "listStrategies",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/StrategySummary"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/validate": {
+      "post": {
+        "operationId": "runValidation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/validate/history": {
+      "get": {
+        "operationId": "getValidationHistory",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    },
+    "/api/workbench/state": {
+      "get": {
+        "operationId": "getWorkbenchState",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkbenchStateResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "saveWorkbenchState",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkbenchStateResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error"
+          }
+        }
+      }
+    }
+  }
+}
