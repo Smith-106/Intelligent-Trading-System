@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -10,32 +10,77 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { WhatIfPreviewCard } from "@/components/WhatIfPreviewCard";
+import {
+  api,
+  type SessionWhatIfRequest,
+  type SessionWhatIfResponse,
+} from "@/lib/api-client";
 
 interface LiveModeConfirmDialogProps {
   open: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   isSubmitting: boolean;
+  /** W3-PR5: run pure side-effect-free RiskEngine what-if check before live start. */
+  sessionConfig?: SessionWhatIfRequest;
 }
 
 /**
- * P0 H3: 实盘启动确认对话框
- * 两种方式之一即可启用确认按钮：
- * 1. 勾选"我了解风险"
- * 2. 输入确认词"START LIVE"
+ * P0 H3 + W3-PR5: 实盘启动双因素 + what-if 预演确认对话框
+ * 必须同时满足：
+ * 1. RiskEngine what-if 预演通过且无未晋升 AI/ML 策略阻断
+ * 2. 勾选“我了解风险”
+ * 3. 且输入确认词 "START LIVE"
  */
 export function LiveModeConfirmDialog({
   open,
   onConfirm,
   onCancel,
   isSubmitting,
+  sessionConfig,
 }: LiveModeConfirmDialogProps) {
   const [acknowledged, setAcknowledged] = useState(false);
   const [confirmText, setConfirmText] = useState("");
+  const [whatIf, setWhatIf] = useState<SessionWhatIfResponse | null>(null);
+  const [whatIfLoading, setWhatIfLoading] = useState(false);
+  const [whatIfError, setWhatIfError] = useState<string | null>(null);
 
-  // REV-022-RV10: was `||` — ticking the box OR typing the passphrase alone
-        // unlocked live trading. High-risk confirmations require both factors.
-        const isConfirmed = acknowledged && confirmText.toUpperCase() === "START LIVE";
+  useEffect(() => {
+    if (!open || !sessionConfig) {
+      setWhatIf(null);
+      setWhatIfError(null);
+      setWhatIfLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setWhatIfLoading(true);
+    setWhatIfError(null);
+    void api
+      .sessionWhatIf(sessionConfig)
+      .then((res) => {
+        if (!cancelled) setWhatIf(res);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setWhatIf(null);
+          setWhatIfError(err instanceof Error ? err.message : "what-if 校验失败");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setWhatIfLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, sessionConfig]);
+
+  const whatIfAllowed =
+    !sessionConfig || (!whatIfLoading && !whatIfError && whatIf?.can_proceed === true && !whatIf.ai_live_blocked);
+
+  // REV-022-RV10 + W3-PR5: high-risk confirmations require BOTH factors AND clean what-if gate.
+  const isConfirmed =
+    acknowledged && confirmText.toUpperCase() === "START LIVE" && whatIfAllowed;
 
   const handleClose = () => {
     setAcknowledged(false);
@@ -63,6 +108,14 @@ export function LiveModeConfirmDialog({
         </DialogHeader>
 
         <div className="grid gap-4 py-4">
+          {sessionConfig && (
+            <WhatIfPreviewCard
+              result={whatIf}
+              loading={whatIfLoading}
+              error={whatIfError}
+            />
+          )}
+
           <div className="space-y-3">
             <label className="flex cursor-pointer items-center space-x-2">
               <input
@@ -79,7 +132,7 @@ export function LiveModeConfirmDialog({
 
             <div>
               <label htmlFor="live-confirm-text" className="text-sm font-medium">
-                或输入确认词以继续：
+                且输入确认词以继续：
               </label>
               <Input
                 id="live-confirm-text"

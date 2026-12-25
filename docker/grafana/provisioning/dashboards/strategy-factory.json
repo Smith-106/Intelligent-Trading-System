@@ -59,11 +59,12 @@
       "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] }
     },
     {
-      "title": "Model Registry Decisions",
+      "title": "Active Strategies & Research GO Decision",
       "type": "stat",
       "gridPos": { "h": 6, "w": 24, "x": 0, "y": 16 },
       "targets": [
-        { "expr": "count(quantflow_strategy_pnl)", "legendFormat": "active strategies", "refId": "A" }
+        { "expr": "count(quantflow_strategy_pnl)", "legendFormat": "active strategies", "refId": "A" },
+        { "expr": "quantflow_research_go_decision", "legendFormat": "research GO ({{primary_mode}})", "refId": "B" }
       ],
       "fieldConfig": {
         "defaults": { "unit": "none" },

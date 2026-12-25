@@ -29,8 +29,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from quantflow.common.monitoring_sink import NullMonitoringSink  # noqa: E402
 
-class _RecordingSink:
+
+class _RecordingSink(NullMonitoringSink):
     def __init__(self) -> None:
         self.alerts: list[dict[str, Any]] = []
 
@@ -39,8 +41,9 @@ class _RecordingSink:
         message: str,
         level: str = "info",
         extra: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> dict[str, bool]:
         self.alerts.append({"message": message, "level": level, "extra": extra or {}})
+        return {}
 
 
 class _Pos:

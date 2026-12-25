@@ -160,7 +160,7 @@ export function ChartsPanel() {
                 <summary className="cursor-pointer list-none rounded-md px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground">
                   更多 ▾
                 </summary>
-                <div className="absolute right-0 z-20 mt-1 w-max min(420px, calc(100vw - 2rem)) rounded-lg border bg-popover p-3 shadow-lg">
+                <div className="absolute right-0 z-20 mt-1 w-[min(420px,calc(100vw-2rem))] rounded-lg border bg-popover p-3 shadow-lg">
                   <p className="mb-1 text-[10px] uppercase tracking-wide text-muted-foreground">
                     日内（5m 基网格）
                   </p>

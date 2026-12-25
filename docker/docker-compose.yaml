@@ -1,14 +1,10 @@
-# ISS-005 / ISS-006 (SEC-012/015/016): hardening notes
-#   - Images pinned to a fixed major tag (no `:latest`) so a supply-chain push
-#     cannot silently change what runs in production.
-#   - Redis bound to 127.0.0.1 only and password-protected (requirepass);
-#     it is an internal cache, never exposed to the host network directly.
-#   - Grafana admin password MUST come from the operator env (no hardcoded
-#     `admin`); if unset, compose fails fast via the `${VAR:?...}` form.
-#   - quantflow runs read-only-rootfs + no-new-privileges; the writable
-#     mounts (data/logs/config) are explicit. The published port is bound to
-#     host loopback so the station is not reachable off-box without an
-#     explicit override.
+# ISS-005 / ISS-006 / W1-PR5: single-host lightweight hardening notes
+#   - Images pinned to fixed tags (no `:latest`).
+#   - Unused Redis container retired (W1-PR5): process-local TTLCache + SQLite WAL
+#     provide zero-tax single-host durability without an unused Redis daemon.
+#   - Alertmanager runs loopback-only (127.0.0.1:9093) for ISA-18.2 routing/inhibition.
+#   - Grafana admin password MUST come from operator env (`${VAR:?...}`).
+#   - quantflow runs read-only-rootfs + no-new-privileges, loopback-bound.
 services:
   quantflow:
     build:
@@ -30,9 +26,6 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-    depends_on:
-      redis:
-        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/metrics"]
       interval: 30s
@@ -48,32 +41,6 @@ services:
           memory: 256M
           cpus: "0.5"
 
-  redis:
-    image: redis:7-alpine
-    container_name: quantflow-redis
-    restart: unless-stopped
-    # ISS-005 (SEC-013): Redis is an internal cache — bind only to loopback on
-    # the host and require authentication. The password is read from the
-    # operator env; compose fails fast if it is unset.
-    command: ["redis-server", "--requirepass", "${QUANTFLOW_REDIS_PASSWORD:?QUANTFLOW_REDIS_PASSWORD must be set}", "--bind", "0.0.0.0"]
-    environment:
-      QUANTFLOW_REDIS_PASSWORD: ${QUANTFLOW_REDIS_PASSWORD:?QUANTFLOW_REDIS_PASSWORD must be set}
-    ports:
-      - "127.0.0.1:6379:6379"
-    volumes:
-      - redis-data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "-a", "$${QUANTFLOW_REDIS_PASSWORD}", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    security_opt:
-      - no-new-privileges:true
-    deploy:
-      resources:
-        limits:
-          memory: 128M
-
   prometheus:
     image: prom/prometheus:v3.2.1
     container_name: quantflow-prometheus
@@ -83,6 +50,7 @@ services:
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      - ./alert_rules_ops.yml:/etc/prometheus/alert_rules_ops.yml:ro
       - prometheus-data:/prometheus
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:9090/-/healthy"]
@@ -95,6 +63,29 @@ services:
       resources:
         limits:
           memory: 256M
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    container_name: quantflow-alertmanager
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--web.listen-address=0.0.0.0:9093"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9093/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 64M
 
   grafana:
     image: grafana/grafana:11.5.2
@@ -123,8 +114,6 @@ services:
           memory: 256M
 
 volumes:
-  redis-data:
   prometheus-data:
   grafana-data:
   log-data:
-

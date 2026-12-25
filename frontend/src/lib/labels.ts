@@ -16,6 +16,7 @@ export function labelFor(map: Record<string, string>, value: string | undefined 
 /** Session/execution mode. */
 export const MODE_LABELS: Record<string, string> = {
   paper: "模拟盘",
+  sandbox: "沙盒盘",
   live: "实盘",
 };
 

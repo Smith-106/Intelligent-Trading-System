@@ -1,0 +1,138 @@
+groups:
+  - name: quantflow_operational_integrity
+    rules:
+      # === Reconciliation Alerts ===
+      - alert: ReconciliationDriftCritical
+        expr: quantflow_reconciliation_drift_bps > 100
+        for: 2m
+        labels:
+          severity: critical
+          category: reconciliation_drift
+        annotations:
+          summary: "Position drift exceeds 1% threshold"
+          description: "Reconciliation detected {{ $value }}bps drift between L4 and exchange positions."
+          runbook_url: "docs/operations-guide.md#reconciliation-drift"
+          operator_action: "Hold new entries (CANCEL_ONLY), compare WAL + OKX positions, and reconcile."
+
+      - alert: OrphanOrderDetected
+        expr: sum(increase(quantflow_reconciliation_orphan_orders_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+          category: orphan_order
+        annotations:
+          summary: "Orphan order detected on exchange"
+          description: "Orders exist on exchange but are not tracked locally."
+          runbook_url: "docs/operations-guide.md#orphan-orders"
+          operator_action: "Inspect OKX open orders and cancel untracked orders via Station or CLI."
+
+      - alert: ReconciliationLoopStopped
+        expr: time() - quantflow_reconciliation_last_run_timestamp_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+          category: system_health
+        annotations:
+          summary: "Reconciliation background loop appears stopped"
+          description: "No reconciliation run completed in the last 10 minutes."
+          runbook_url: "docs/operations-guide.md#reconciliation-loop"
+          operator_action: "Check TradingSession background task status and trigger manual reconciliation."
+
+      # === Data Quality Alerts ===
+      - alert: DataFeedStale
+        expr: quantflow_dq_data_staleness_seconds > 60
+        for: 2m
+        labels:
+          severity: warning
+          category: data_staleness
+        annotations:
+          summary: "Data feed stale for {{ $labels.symbol }}"
+          description: "Last valid bar was {{ $value }}s ago (threshold: 60s)."
+          runbook_url: "docs/operations-guide.md#data-staleness"
+          operator_action: "Verify exchange market data feed and clock drift."
+
+      - alert: DataQualityCritical
+        expr: (quantflow_dq_quality_score_sum / clamp_min(quantflow_dq_quality_score_count, 1)) < 0.5
+        for: 5m
+        labels:
+          severity: critical
+          category: data_anomaly
+        annotations:
+          summary: "Data quality critically low for {{ $labels.symbol }}"
+          description: "Composite quality score below 0.5 for 5 minutes."
+          runbook_url: "docs/operations-guide.md#data-quality"
+          operator_action: "Pause affected symbol entries and inspect OHLCV / funding feed integrity."
+
+      - alert: DQViolationsSpike
+        expr: rate(quantflow_dq_violations_total[5m]) > 10
+        for: 3m
+        labels:
+          severity: warning
+          category: data_anomaly
+        annotations:
+          summary: "Data quality violations spiking"
+          description: "{{ $value }} violations/sec detected (type: {{ $labels.violation_type }})."
+          runbook_url: "docs/operations-guide.md#data-quality"
+          operator_action: "Check upstream feed anomalies and DQ violation logs."
+
+      # === Order Management Alerts ===
+      - alert: OrderTimeoutRateHigh
+        expr: sum(rate(quantflow_orders_timed_out_total[5m])) / clamp_min(sum(rate(quantflow_orders_total[5m])), 1e-9) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          category: order_timeout
+        annotations:
+          summary: "Order timeout rate exceeds 10%"
+          description: "More than 10% of submitted orders are timing out."
+          runbook_url: "docs/operations-guide.md#order-timeouts"
+          operator_action: "Check gateway latency, tick/lot precision, and open order cancellations."
+
+      - alert: PendingOrdersAccumulating
+        expr: quantflow_session_open_orders > 50
+        for: 10m
+        labels:
+          severity: warning
+          category: execution_failure
+        annotations:
+          summary: "Pending orders accumulating"
+          description: "{{ $value }} orders open for >10 minutes."
+          runbook_url: "docs/operations-guide.md#pending-orders"
+          operator_action: "Inspect OrderManager active book and cancel stale orders."
+
+      # === System Health ===
+      - alert: GatewayDisconnected
+        expr: quantflow_gateway_connected == 0
+        for: 1m
+        labels:
+          severity: critical
+          category: connectivity
+        annotations:
+          summary: "Exchange gateway disconnected"
+          description: "Gateway connection lost. New entries are frozen pending reconnect reconciliation."
+          runbook_url: "docs/operations-guide.md#gateway-connectivity"
+          operator_action: "Check OKX API status, proxy connectivity, and reconnect reconciliation."
+
+      - alert: KillSwitchActivated
+        expr: quantflow_kill_switch_active == 1
+        for: 0s
+        labels:
+          severity: critical
+          category: risk_threshold
+        annotations:
+          summary: "Kill Switch ACTIVATED"
+          description: "Emergency stop triggered. All new trading halted."
+          runbook_url: "docs/operations-guide.md#kill-switch"
+          operator_action: "Verify all positions flat and orders cancelled on exchange before manual reset."
+
+      - alert: DegradationTierElevated
+        expr: quantflow_degradation_tier >= 2
+        for: 0s
+        labels:
+          severity: critical
+          category: system_health
+        annotations:
+          summary: "Degradation tier >= CANCEL_ONLY ({{ $value }})"
+          description: "System entered TIER_2_CANCEL_ONLY or TIER_3_HARD_STOP."
+          runbook_url: "docs/operations-guide.md#degradation-tiers"
+          operator_action: "Inspect active degradation conditions in Station and complete reconciliation."

@@ -15,10 +15,12 @@ function dataModeLabel(mode: string): string {
   return labelFor(DATA_MODE_LABELS, mode);
 }
 
-function dataModeTone(mode: string): "go" | "warn" | "default" {
-  if (mode === "live") return "go";
-  if (mode === "parquet") return "default";
-  return "warn";
+function dataModeTone(mode: string): "go" | "warn" | "danger" | "default" {
+  // W3-PR2: align with service.py _resolve_data_mode values.
+  if (mode === "market") return "go";
+  if (mode === "demo-seeded" || mode === "hybrid") return "warn";
+  if (mode === "source-unknown") return "danger";
+  return "default";
 }
 
 export function OverviewPanel() {

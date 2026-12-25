@@ -25,8 +25,6 @@ def check_dependencies():
     }
     optional = {
         "build": "build",
-        "vectorbt": "vectorbt",
-        "redis": "redis",
         "structlog": "structlog",
         "scipy": "scipy",
         "sklearn": "scikit-learn",

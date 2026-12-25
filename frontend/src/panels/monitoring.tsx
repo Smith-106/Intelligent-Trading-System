@@ -1,11 +1,12 @@
-import {  } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { PanelError, PanelLoading, usePanelQuery } from "@/hooks/use-panel-query";
-import { api, type MonitoringSnapshot } from "@/lib/api-client";
+import { api, type HumanOverrideResponse, type MonitoringSnapshot } from "@/lib/api-client";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { MetricsRow, StatusRow } from "@/components/metric-card";
 import { CollapsibleSection } from "@/components/collapsible-section";
+import { OverrideRateMeter } from "@/components/OverrideRateMeter";
 import { AlertTriangle, XCircle, RefreshCw } from "lucide-react";
 import { DATA_MODE_LABELS, labelFor } from "@/lib/labels";
 
@@ -25,9 +26,14 @@ function healthToneClass(tone: string): string {
 export function MonitoringPanel() {
   const { data, isLoading, error, refetch, isFetching } = usePanelQuery(
     ["monitoring"],
-    () => api.monitoring(),
+    ({ signal }) => api.monitoring(signal),
     15000,
   );
+  const { data: overrideStatus } = useQuery({
+    queryKey: ["override-status"],
+    queryFn: ({ signal }) => api.overrideStatus(signal),
+    refetchInterval: 30000,
+  });
 
   if (isLoading) return <PanelLoading />;
 
@@ -37,19 +43,33 @@ export function MonitoringPanel() {
 
   if (!data) return null;
 
-  return <MonitoringContent data={data} onRefresh={() => refetch()} isRefreshing={isFetching} />;
+  return (
+    <MonitoringContent
+      data={data}
+      overrideStatus={overrideStatus}
+      onRefresh={() => refetch()}
+      isRefreshing={isFetching}
+    />
+  );
 }
 
 function MonitoringContent({
   data,
+  overrideStatus,
   onRefresh,
   isRefreshing,
 }: {
   data: MonitoringSnapshot;
+  overrideStatus: HumanOverrideResponse | undefined;
   onRefresh: () => void;
   isRefreshing: boolean;
 }) {
   const { health, metrics, platform, runtime, services, internal_metrics, alerts } = data;
+  const actionableAlerts =
+    data.actionable_alerts && data.actionable_alerts.length > 0
+      ? data.actionable_alerts
+      : alerts.filter((a) => a.tone === "danger" || a.severity === "critical");
+  const journalEvents = data.journal_events ?? [];
 
   return (
     <div className="@container space-y-6">
@@ -179,19 +199,19 @@ function MonitoringContent({
           </CardHeader>
           <CardContent>
             <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
-              {internal_metrics.portfolio_value !== null && (
+              {internal_metrics.portfolio_value != null && (
                 <div>
                   <p className="text-xs text-muted-foreground">组合价值</p>
                   <p className="text-lg font-bold">{internal_metrics.portfolio_value.toLocaleString()}</p>
                 </div>
               )}
-              {internal_metrics.portfolio_cash !== null && (
+              {internal_metrics.portfolio_cash != null && (
                 <div>
                   <p className="text-xs text-muted-foreground">现金</p>
                   <p className="text-lg font-bold">{internal_metrics.portfolio_cash.toLocaleString()}</p>
                 </div>
               )}
-              {internal_metrics.positions_count !== null && (
+              {internal_metrics.positions_count != null && (
                 <div>
                   <p className="text-xs text-muted-foreground">持仓数</p>
                   <p className="text-lg font-bold">{internal_metrics.positions_count}</p>
@@ -214,15 +234,18 @@ function MonitoringContent({
         </Card>
       )}
 
-      {/* Alerts */}
-      {alerts.length > 0 && (
+      {/* W3-PR5: Human Override Rate Governance Ledger */}
+      <OverrideRateMeter status={overrideStatus} />
+
+      {/* Actionable Alerts (W3-PR5: never truncated at [:6], sorted critical-first) */}
+      {actionableAlerts.length > 0 && (
         <Card>
           <CardHeader className="pb-3">
-            <CardTitle className="text-base">告警 ({alerts.length})</CardTitle>
+            <CardTitle className="text-base">待处理告警 ({actionableAlerts.length})</CardTitle>
           </CardHeader>
           <CardContent>
             <div className="space-y-2">
-              {alerts.map((alert, i) => (
+              {actionableAlerts.map((alert, i) => (
                 <div
                   key={i}
                   className={`flex items-start gap-3 rounded-lg border p-3 ${
@@ -252,11 +275,30 @@ function MonitoringContent({
         </Card>
       )}
 
+      {/* Non-blocking platform / data journal notices */}
+      {journalEvents.length > 0 && (
+        <CollapsibleSection title={`平台与环境日志 (${journalEvents.length})`}>
+          <div className="space-y-2">
+            {journalEvents.map((item, i) => (
+              <div key={i} className="rounded-lg border border-border p-3 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="font-medium text-foreground">{item.title}</span>
+                  <Badge variant="outline" className="text-xs">
+                    {item.source}
+                  </Badge>
+                </div>
+                <p className="mt-1 text-muted-foreground">{item.message}</p>
+              </div>
+            ))}
+          </div>
+        </CollapsibleSection>
+      )}
+
       {/* Platform Info — RC-2 (P2-11): 参考性信息默认折叠 */}
       <CollapsibleSection title="平台信息">
         <div className="space-y-1">
-          <StatusRow label="版本" value={`v${platform.version}`} />
-          <StatusRow label="阶段" value={platform.phase} />
+          <StatusRow label="版本" value={`v${platform.version ?? "-"}`} />
+          <StatusRow label="阶段" value={platform.phase ?? "-"} />
           <StatusRow label="数据模式" value={labelFor(DATA_MODE_LABELS, platform.data_mode)} />
           <StatusRow label="交易对数" value={platform.symbol_count} />
           <StatusRow

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { PanelErrorBoundary } from "@/components/ErrorBoundary";
 import { useUIStore } from "@/stores/ui-store";
 import { Sidebar } from "./sidebar";
 import { Topbar } from "./topbar";
@@ -28,7 +29,7 @@ function MainFocus({ children }: { children: React.ReactNode }) {
       {/* key 变化触发重挂载动画（200ms 淡入上移） */}
       {/* RC-9 (P3-3): 超宽屏内容限宽 1920px，居中显示 */}
       <div key={activePanel} className="animate-panel-enter mx-auto max-w-[1920px]">
-        {children}
+        <PanelErrorBoundary resetKey={activePanel}>{children}</PanelErrorBoundary>
       </div>
     </main>
   );

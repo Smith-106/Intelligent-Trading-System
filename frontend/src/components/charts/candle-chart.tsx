@@ -21,6 +21,7 @@ import {
   type ISeriesApi,
 } from "lightweight-charts";
 import { prepareCandles, toCandlestickData, toVolumeData, type RawCandle } from "@/lib/candle-data";
+import { resolveCssColorToHex, resolveCssColorToRgba } from "@/lib/color";
 
 interface ChartTheme {
   background: string;
@@ -29,25 +30,30 @@ interface ChartTheme {
   border: string;
   upColor: string;
   downColor: string;
+  upVolumeColor: string;
+  downVolumeColor: string;
 }
 
 function resolveTheme(): ChartTheme {
   const css = getComputedStyle(document.documentElement);
-  const v = (name: string, fallback: string): string =>
-    css.getPropertyValue(name).trim() || fallback;
+  const raw = (name: string): string => css.getPropertyValue(name).trim();
   const dark = document.documentElement.classList.contains("dark");
+  const upRaw = raw("--status-go");
+  const downRaw = raw("--status-danger");
   return {
-    background: v("--card", "#111318"),
-    textColor: v("--muted-foreground", "#8b8f98"),
+    background: resolveCssColorToHex(raw("--card"), dark ? "#111318" : "#fcfcfd"),
+    textColor: resolveCssColorToHex(raw("--muted-foreground"), "#8b8f98"),
     // REV-018-RV4/5: --border is too faint to act as a chart reference grid
     // (near-invisible on light, muddy on dark). A fixed low-alpha overlay
     // derived from the theme polarity keeps the grid legible without
     // competing with the candles.
     gridLine: dark ? "rgba(148, 163, 184, 0.14)" : "rgba(100, 116, 139, 0.16)",
-    border: v("--border", "#262a31"),
-    // project-wide green-up/red-down convention
-    upColor: v("--status-go", "#22c55e"),
-    downColor: v("--status-danger", "#ef4444"),
+    border: resolveCssColorToHex(raw("--border"), "#262a31"),
+    // project-wide green-up/red-down convention (resolved OKLCH -> valid Canvas sRGB)
+    upColor: resolveCssColorToHex(upRaw, "#22c55e"),
+    downColor: resolveCssColorToHex(downRaw, "#ef4444"),
+    upVolumeColor: resolveCssColorToRgba(upRaw, 0.4, "rgba(34, 197, 94, 0.4)"),
+    downVolumeColor: resolveCssColorToRgba(downRaw, 0.4, "rgba(239, 68, 68, 0.4)"),
   };
 }
 
@@ -76,6 +82,7 @@ export function CandleChart({ candles, showVolume = true, className }: CandleCha
     const chart = createChart(el, {
       autoSize: true,
       layout: {
+        attributionLogo: false,
         background: { type: ColorType.Solid, color: t.background },
         textColor: t.textColor,
         fontFamily: "inherit",
@@ -146,7 +153,7 @@ export function CandleChart({ candles, showVolume = true, className }: CandleCha
         const { candles: cur, showVolume: vol } = dataRef.current;
         if (vol && volumeSeriesRef.current && cur.length > 0) {
           volumeSeriesRef.current.setData(
-            toVolumeData(prepareCandles(cur), `${t.upColor}66`, `${t.downColor}66`),
+            toVolumeData(prepareCandles(cur), t.upVolumeColor, t.downVolumeColor),
           );
         }
       });
@@ -165,7 +172,7 @@ export function CandleChart({ candles, showVolume = true, className }: CandleCha
     const normalized = prepareCandles(candles);
     const candleData: CandlestickData[] = toCandlestickData(normalized);
     const volumeData: HistogramData[] = showVolume
-      ? toVolumeData(normalized, `${t.upColor}66`, `${t.downColor}66`)
+      ? toVolumeData(normalized, t.upVolumeColor, t.downVolumeColor)
       : [];
     candle.setData(candleData);
     volume.setData(volumeData);

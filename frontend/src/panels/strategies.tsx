@@ -9,7 +9,6 @@ import { SectionHeader } from "@/components/metric-card";
 import { EmptyState, ErrorState } from "@/components/feedback";
 import { useStrategiesQuery } from "@/hooks/use-strategies-query";
 import { Search, RefreshCw, ChevronRight } from "lucide-react";
-import { CopyableText } from "@/components/copyable-text";
 
 export function StrategiesPanel() {
   // REV-019-RV6: shared hook — polling no longer depends on mount order.
@@ -269,16 +268,6 @@ function StrategyDetail({ strategy, onClose }: { strategy: Strategy; onClose: ()
             </div>
           </div>
         )}
-
-        {/* Config Path */}
-        <div>
-          <SectionHeader title="配置文件" />
-          <CopyableText
-            value={strategy.config_path}
-            display={strategy.config_path}
-            className="w-full justify-start truncate rounded bg-muted/30 px-2 py-1 text-muted-foreground"
-          />
-        </div>
       </CardContent>
     </Card>
   );

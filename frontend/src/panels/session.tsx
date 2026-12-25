@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { PanelError, PanelLoading, usePanelQuery } from "@/hooks/use-panel-query";
-import { api, type SessionStartRequest, type Strategy } from "@/lib/api-client";
+import { api, type Strategy } from "@/lib/api-client";
+import { useWorkbenchStore } from "@/stores/workbench-store";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -33,14 +34,18 @@ const { data: strategies } = useStrategiesQuery();
     (query) => (query.state.data?.running ? 5000 : false),
   );
 
-  const [form, setForm] = useState<SessionStartRequest>({
-    mode: "paper",
-    strategies: ["trend_following"],
-    symbol: "BTC/USDT",
-    timeframe: "1h",
-    interval_seconds: 60,
-    capital: 10000,
-  });
+  const form = useWorkbenchStore((s) => s.sessionForm);
+  const setForm = useWorkbenchStore((s) => s.setSessionForm);
+  const whatIfConfig = useMemo(
+    () => ({
+      mode: form.mode,
+      strategies: form.strategies,
+      symbol: form.symbol,
+      timeframe: form.timeframe,
+      capital: form.capital,
+    }),
+    [form.mode, form.strategies, form.symbol, form.timeframe, form.capital],
+  );
 
   // REV-023-RV2: unified feedback — one toast (instant) + one inline notice
   // (traceable, auto-clears after 8s) for both session mutations.
@@ -58,7 +63,10 @@ const { data: strategies } = useStrategiesQuery();
 
   const stopFeedback = useMutationFeedback({
     mutationFn: () => api.sessionStop(),
-    onSuccess: { title: "会话已停止", description: `会话已于 ${fmtDateTime(new Date())} 优雅退出。` },
+    onSuccess: {
+      title: "会话已停止",
+      description: () => `会话已于 ${fmtDateTime(new Date())} 优雅退出。`,
+    },
     // P0 H7: 停止失败强反馈——最危险形态，用户以为已停止实际仍在跑
     onError: { title: "停止失败", description: "会话可能仍在运行，请立即检查执行情况面板。" },
     onSettledExtra: () => {
@@ -91,6 +99,7 @@ const { data: strategies } = useStrategiesQuery();
 
   const isRunning = snapshot?.running ?? false;
   const portfolio = snapshot?.portfolio ?? { cash: 0, equity: 0, drawdown: 0 };
+  const drawdown = portfolio.drawdown ?? 0;
   const positions = snapshot?.positions ?? [];
   const orders = snapshot?.open_orders ?? [];
 
@@ -216,9 +225,9 @@ const { data: strategies } = useStrategiesQuery();
           // drawdown field itself is already peak-relative — absolute-value
           // thresholds are the whole story.
           tone:
-            Math.abs(portfolio.drawdown) > 0.05
+            Math.abs(drawdown) > 0.05
               ? "danger"
-              : Math.abs(portfolio.drawdown) > 0.02
+              : Math.abs(drawdown) > 0.02
                 ? "warn"
                 : "go",
         }}
@@ -226,11 +235,11 @@ const { data: strategies } = useStrategiesQuery();
           { label: "现金", value: fmtMoney(portfolio.cash) },
           {
             label: "回撤",
-            value: fmtPct(Math.abs(portfolio.drawdown)),
+            value: fmtPct(Math.abs(drawdown)),
             tone:
-              Math.abs(portfolio.drawdown) > 0.05
+              Math.abs(drawdown) > 0.05
                 ? "danger"
-                : Math.abs(portfolio.drawdown) > 0.02
+                : Math.abs(drawdown) > 0.02
                   ? "warn"
                   : "default",
           },
@@ -253,10 +262,13 @@ const { data: strategies } = useStrategiesQuery();
                 <select
                   value={form.mode}
                   id="session-mode"
-                  onChange={(e) => setForm({ ...form, mode: e.target.value })}
+                  onChange={(e) =>
+                    setForm({ ...form, mode: e.target.value as "paper" | "sandbox" | "live" })
+                  }
                   className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                 >
                   <option value="paper">模拟盘</option>
+                  <option value="sandbox">沙盒盘</option>
                   <option value="live">实盘</option>
                 </select>
               </div>
@@ -405,12 +417,13 @@ const { data: strategies } = useStrategiesQuery();
         </Card>
       )}
 
-      {/* P0 H3: 实盘启动确认对话框 */}
+      {/* P0 H3 + W3-PR5: 实盘启动双因素 + what-if 预演确认对话框 */}
       <LiveModeConfirmDialog
         open={showLiveConfirm}
         onConfirm={handleConfirmLiveStart}
         onCancel={() => setShowLiveConfirm(false)}
         isSubmitting={startMutation.isPending}
+        sessionConfig={whatIfConfig}
       />
     </div>
   );

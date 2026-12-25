@@ -1,5 +1,5 @@
 /**
- * 回撤曲线 AreaChart — Recharts 实现。
+ * 回撤曲线 AreaChart — Recharts 实现（W3-PR3 零 inline style，兼容严格 CSP）。
  *
  * drawdown 经 zipTelemetry 已转为百分比（0.05 → 5）。
  * Area 使用 status-danger 色，正值 = 回撤幅度。
@@ -19,6 +19,31 @@ import { fmtPct } from "@/lib/format";
 
 interface DrawdownChartProps {
   telemetry: Telemetry;
+}
+
+function DrawdownTooltip({
+  active,
+  label,
+  payload,
+}: {
+  active?: boolean;
+  label?: string;
+  payload?: Array<{ value?: number | string }>;
+}) {
+  if (!active || !payload || payload.length === 0) return null;
+  const raw = payload[0]?.value;
+  const num = typeof raw === "number" ? raw : Number(raw ?? 0);
+  return (
+    <div className="rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground shadow-md">
+      {label && <p className="mb-1 text-muted-foreground">{label}</p>}
+      <div className="flex items-center justify-between gap-4 tabular-nums">
+        <span className="text-muted-foreground">回撤</span>
+        <span className="font-medium text-status-danger">
+          {Number.isFinite(num) ? `${num.toFixed(2)}%` : "-"}
+        </span>
+      </div>
+    </div>
+  );
 }
 
 export function DrawdownChart({ telemetry }: DrawdownChartProps) {
@@ -59,19 +84,7 @@ export function DrawdownChart({ telemetry }: DrawdownChartProps) {
             axisLine={false}
             width={52}
           />
-          <Tooltip
-            contentStyle={{
-              backgroundColor: "var(--color-card)",
-              border: "1px solid var(--color-border)",
-              borderRadius: 8,
-              fontSize: 12,
-              color: "var(--color-foreground)",
-            }}
-            formatter={(value: number | string | Array<number | string>) => {
-              const num = typeof value === "number" ? value : Number(value);
-              return [`${num.toFixed(2)}%`, "回撤"];
-            }}
-          />
+          <Tooltip content={<DrawdownTooltip />} />
           <Area
             type="monotone"
             dataKey="drawdown"

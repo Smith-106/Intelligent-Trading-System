@@ -169,7 +169,7 @@ def rebalance_cost_sensitivity(
 
     from quantflow.common.config import AppConfig, ExecutionConfig, RiskConfig
     from quantflow.data.store import DataStore
-    from quantflow.strategy.research.paper_replay import (
+    from quantflow.trading.replay import (
         RecordingSink,
         aggregate,
         build_multi_symbol_session,

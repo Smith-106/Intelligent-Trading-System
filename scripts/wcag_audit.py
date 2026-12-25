@@ -234,18 +234,8 @@ MUTED_LARGE_PAIRS = [
     {"name": "muted text on card", "fg": "--muted-foreground", "bg": "--card", "level": "AA-large"},
 ]
 
-# Known out-of-scope failures: severity=warning (non-blocking).
-# These pairs are tracked for future fixes but do NOT block CI.
-# Format: (theme, pair_name)
-KNOWN_WARNING_PAIRS = {
-    # Light: Badge status-go (2.98:1) and status-danger (3.81:1) — future scope
-    ("light", "Badge go text"),
-    ("light", "Badge danger text"),
-    # Light: warning-foreground on warning bg — inverse use case, not Badge text
-    ("light", "warning text on warning"),
-    # Dark: destructive-foreground on destructive — pre-existing, future scope
-    ("dark", "destructive text on destructive"),
-}
+# W3-PR3: Zero WCAG AA exemptions — every light & dark pair must pass strictly.
+KNOWN_WARNING_PAIRS: set[tuple[str, str]] = set()
 
 
 # ---------------------------------------------------------------------------

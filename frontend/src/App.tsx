@@ -10,6 +10,8 @@ import { ExecutionPanel } from "@/panels/execution";
 import { SessionPanel } from "@/panels/session";
 import { StrategiesPanel } from "@/panels/strategies";
 import { ChartsPanel } from "@/panels/charts";
+import { AuthTokenDialog } from "@/components/AuthTokenDialog";
+import { RootErrorBoundary } from "@/components/ErrorBoundary";
 import { Toaster } from "@/components/ui/toaster";
 import { GlobalRefreshHandler } from "@/components/GlobalRefreshHandler";
 import { useUIStore, type PanelId } from "@/stores/ui-store";
@@ -45,12 +47,13 @@ export function App() {
   }, [queryClient]);
 
   return (
-    <>
+    <RootErrorBoundary>
       <GlobalRefreshHandler />
       <Layout onRefresh={handleRefresh}>
         <ActiveComponent />
       </Layout>
+      <AuthTokenDialog />
       <Toaster />
-    </>
+    </RootErrorBoundary>
   );
 }

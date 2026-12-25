@@ -1,4 +1,4 @@
-import {  } from "@tanstack/react-query";
+import { useState } from "react";
 import { PanelError, PanelLoading, usePanelQuery } from "@/hooks/use-panel-query";
 import { api, type ExecutionSnapshot } from "@/lib/api-client";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -9,6 +9,10 @@ import { CollapsibleSection } from "@/components/collapsible-section";
 import { EquityChart } from "@/components/charts/equity-chart";
 import { DrawdownChart } from "@/components/charts/drawdown-chart";
 import { KillSwitchButton } from "@/components/KillSwitchButton";
+import {
+  DecisionTrustDrawer,
+  type DecisionTrustSignal,
+} from "@/components/DecisionTrustDrawer";
 import { RefreshCw } from "lucide-react";
 import { CopyableText } from "@/components/copyable-text";
 import { fmtDateTime, fmtMoney, fmtPct } from "@/lib/format";
@@ -55,6 +59,7 @@ function ExecutionContent({
   isRefreshing: boolean;
 }) {
   const { status, summary, control, risk, positions, orders, events, telemetry } = data;
+  const [selectedSignal, setSelectedSignal] = useState<DecisionTrustSignal | null>(null);
 
   return (
     <div className="@container space-y-6">
@@ -173,7 +178,10 @@ function ExecutionContent({
             </div>
             <div>
               <p className="text-xs text-muted-foreground">暴露度</p>
-              <p className="text-lg font-bold">{summary.exposure_pct.toFixed(1)}%</p>
+              {/* W3-PR2: exposure_pct / exposure_ratio is a 0..1 fraction (0.50 -> 50.0%) */}
+              <p className="text-lg font-bold tabular-nums">
+                {fmtPct(summary.exposure_ratio ?? summary.exposure_pct, 1)}
+              </p>
             </div>
           </div>
         </CardContent>
@@ -305,6 +313,37 @@ function ExecutionContent({
                   </Badge>
                   <Badge variant="outline" className="text-xs">{event.event_type}</Badge>
                   <span className="text-sm">{event.title}</span>
+                  {event.event_type === "signal" && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-2 text-xs"
+                      onClick={() => {
+                        const raw = (event.data ?? {}) as Record<string, unknown>;
+                        setSelectedSignal({
+                          signal_id:
+                            typeof event.record_id === "string" ? event.record_id : undefined,
+                          strategy_id: String(raw.strategy_id ?? summary.strategy_text),
+                          symbol: String(raw.symbol ?? summary.symbol),
+                          direction: typeof raw.direction === "string" ? raw.direction : undefined,
+                          strength: typeof raw.strength === "number" ? raw.strength : undefined,
+                          confidence_lower:
+                            typeof raw.confidence_lower === "number" ? raw.confidence_lower : null,
+                          confidence_upper:
+                            typeof raw.confidence_upper === "number" ? raw.confidence_upper : null,
+                          factor_attributions:
+                            raw.factor_attributions && typeof raw.factor_attributions === "object"
+                              ? (raw.factor_attributions as Record<string, number>)
+                              : null,
+                          model_version:
+                            typeof raw.model_version === "string" ? raw.model_version : null,
+                          ai_lane: typeof raw.ai_lane === "string" ? raw.ai_lane : null,
+                        });
+                      }}
+                    >
+                      决策归因
+                    </Button>
+                  )}
                   {typeof event.created_at === "string" && (
                     <span className="ml-auto text-xs text-muted-foreground">
                       {fmtDateTime(event.created_at)}
@@ -317,6 +356,14 @@ function ExecutionContent({
           </div>
         </CollapsibleSection>
       )}
+
+      <DecisionTrustDrawer
+        signal={selectedSignal}
+        open={selectedSignal !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedSignal(null);
+        }}
+      />
     </div>
   );
 }

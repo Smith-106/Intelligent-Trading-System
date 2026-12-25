@@ -22,7 +22,7 @@ export function fmtDateTime(value: string | number | Date): string {
 }
 
 /** `yyyy-MM-dd` — pure dates. */
-export function fmtDate(value: string | number | Date | null): string {
+export function fmtDate(value: string | number | Date | null | undefined): string {
   if (value == null) return "-";
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return "-";

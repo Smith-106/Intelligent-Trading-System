@@ -8,7 +8,7 @@
  */
 
 import { useQuery } from "@tanstack/react-query";
-import type { Query, UseQueryResult } from "@tanstack/react-query";
+import type { Query, QueryFunctionContext, UseQueryResult } from "@tanstack/react-query";
 
 import { ErrorState } from "@/components/feedback";
 
@@ -45,16 +45,16 @@ export function PanelError({
   );
 }
 
-/** Thin useQuery wrapper pinning the standard shape (queryKey/queryFn/interval). */
+/** Thin useQuery wrapper pinning the standard shape (queryKey/queryFn/interval + AbortSignal). */
 export function usePanelQuery<TData>(
   queryKey: readonly unknown[],
-  queryFn: () => Promise<TData>,
+  queryFn: (ctx: QueryFunctionContext) => Promise<TData>,
   refetchInterval?:
     | number
     // hy3 RV-008：用 react-query 的 Query 类型收窄 any 逃逸；泛型绑定到本面板的 TData，
     // 以便调用方函数式 interval 直接读取 query.state.data 字段（如 session 的 running）。
     | ((query: Query<TData, Error>) => number | false),
 ): UseQueryResult<TData, Error> {
-  // refetchInterval 现已类型正确，无需 as never 双重断言。
+  // refetchInterval 现已类型正确，无需 as never 双重断言；ctx.signal 自动透传。
   return useQuery({ queryKey, queryFn, refetchInterval });
 }

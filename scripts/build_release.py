@@ -9,11 +9,13 @@ import json
 import subprocess
 import sys
 import tomllib
+import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 PACKAGE_INIT_PATH = REPO_ROOT / "quantflow" / "__init__.py"
+FRONTEND_DIST_INDEX = REPO_ROOT / "quantflow" / "web" / "static" / "dist" / "index.html"
 DIST_DIR = REPO_ROOT / "dist"
 DOCS_DIR = REPO_ROOT / "docs" / "release"
 
@@ -31,6 +33,29 @@ def load_package_version() -> str:
         if "__version__" in line
     )
     return version_line.split("=", maxsplit=1)[1].strip().strip('"')
+
+
+def ensure_frontend_dist() -> Path:
+    """Verify the built Station frontend bundle exists prior to wheel packaging."""
+    if not FRONTEND_DIST_INDEX.is_file():
+        raise FileNotFoundError(
+            f"Missing built frontend bundle: {FRONTEND_DIST_INDEX}. "
+            "Run `cd frontend && npm ci && npm run build` before packaging."
+        )
+    return FRONTEND_DIST_INDEX
+
+
+def verify_wheel_contains_frontend(wheel_path: Path) -> None:
+    """Assert the built wheel bundles quantflow/web/static/dist/index.html."""
+    if not wheel_path.is_file():
+        raise FileNotFoundError(f"Missing wheel artifact: {wheel_path}")
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        names = set(zf.namelist())
+    required = "quantflow/web/static/dist/index.html"
+    if required not in names:
+        raise RuntimeError(
+            f"Wheel {wheel_path.name} is missing required Station frontend asset: {required}"
+        )
 
 
 def run_build() -> None:
@@ -147,7 +172,9 @@ def main() -> int:
     DIST_DIR.mkdir(exist_ok=True)
     release_dir = ensure_release_docs(version)
     if not args.skip_build:
+        ensure_frontend_dist()
         run_build()
+    verify_wheel_contains_frontend(DIST_DIR / f"quantflow-{version}-py3-none-any.whl")
     checksums = write_checksums(version)
     manifest_path = write_manifest(version, args.tag or expected_tag, checksums, release_dir)
 

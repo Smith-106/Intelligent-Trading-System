@@ -9,7 +9,7 @@ import { SectionHeader } from "@/components/metric-card";
 import { EmptyState, ErrorState } from "@/components/feedback";
 import { useWorkbenchStore } from "@/stores/workbench-store";
 import { Play, RefreshCw } from "lucide-react";
-import { fmtDateTime } from "@/lib/format";
+import { fmtDateTime, fmtPct } from "@/lib/format";
 import { toFiniteNumber } from "@/lib/form-utils";
 import { useStrategiesQuery } from "@/hooks/use-strategies-query";
 import { useMutationFeedback } from "@/hooks/use-mutation-feedback";
@@ -113,6 +113,7 @@ const { data: strategies } = useStrategiesQuery();
                 >
                   <option value="gate">Gate (CPCV+DSR+PBO+WFO)</option>
                   <option value="cpcv">CPCV</option>
+                  <option value="dsr">DSR (Deflated Sharpe)</option>
                   <option value="wfo">WFO</option>
                   <option value="pbo">PBO</option>
                 </select>
@@ -179,38 +180,68 @@ const { data: strategies } = useStrategiesQuery();
             {validationFeedback.mutation.isPending ? (
               <div className="py-8 text-center text-sm text-muted-foreground">验证中...</div>
             ) : result ? (
-              <div className="space-y-4">
-                <div className="flex items-center gap-2">
-                  <Badge variant={decisionTone(String(result.decision))}>
-                    {String(result.decision)}
-                  </Badge>
-                  <Badge variant="outline">{String(result.method)}</Badge>
-                </div>
+              (() => {
+                const summary = result.summary;
+                const decisionText = String(summary?.outcome_label || summary?.decision || "N/A");
+                const methodText = String(summary?.method_label || result.method || "N/A");
+                const formatMetricValue = (val: unknown, fmtHint?: string): string => {
+                  if (val == null) return "-";
+                  if (typeof val === "number") {
+                    if (fmtHint === "percent") return fmtPct(val);
+                    if (fmtHint === "integer") return String(Math.round(val));
+                    return val.toFixed(4);
+                  }
+                  return String(val);
+                };
+                const metricEntries: Array<{ label: string; value: string }> = [];
+                if (summary?.primary_metric_label) {
+                  metricEntries.push({
+                    label: summary.primary_metric_label,
+                    value: formatMetricValue(
+                      summary.primary_metric_value,
+                      summary.primary_metric_format,
+                    ),
+                  });
+                }
+                for (const item of summary?.secondary_metrics ?? []) {
+                  metricEntries.push({
+                    label: item.label,
+                    value: formatMetricValue(item.value, item.format),
+                  });
+                }
+                return (
+                  <div className="space-y-4">
+                    <div className="flex items-center gap-2">
+                      <Badge variant={decisionTone(String(summary?.decision ?? decisionText))}>
+                        {decisionText}
+                      </Badge>
+                      <Badge variant="outline">{methodText}</Badge>
+                      {result.data_source && (
+                        <Badge variant="secondary">{result.data_source}</Badge>
+                      )}
+                    </div>
 
-                {typeof result.reason === "string" && result.reason && (
-                  <div>
-                    <SectionHeader title="原因" />
-                    <p className="text-sm text-muted-foreground">{result.reason}</p>
-                  </div>
-                )}
-
-                <div>
-                  <SectionHeader title="验证指标" />
-                  <div className="grid grid-cols-2 gap-3 rounded-lg bg-muted/30 p-3">
-                    {(result.metrics
-                      ? Object.entries(result.metrics as Record<string, unknown>)
-                      : []
-                    ).map(([key, value]) => (
-                      <div key={key}>
-                        <p className="text-xs text-muted-foreground">{key}</p>
-                        <p className="text-sm font-semibold">
-                          {typeof value === "number" ? value.toFixed(4) : String(value)}
-                        </p>
+                    {summary?.reason && (
+                      <div>
+                        <SectionHeader title="原因" />
+                        <p className="text-sm text-muted-foreground">{summary.reason}</p>
                       </div>
-                    ))}
+                    )}
+
+                    <div>
+                      <SectionHeader title="验证指标" />
+                      <div className="grid grid-cols-2 gap-3 rounded-lg bg-muted/30 p-3">
+                        {metricEntries.map((entry) => (
+                          <div key={entry.label}>
+                            <p className="text-xs text-muted-foreground">{entry.label}</p>
+                            <p className="text-sm font-semibold tabular-nums">{entry.value}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </div>
+                );
+              })()
             ) : (
               <div className="py-8 text-center text-sm text-muted-foreground">
                 配置参数后启动验证

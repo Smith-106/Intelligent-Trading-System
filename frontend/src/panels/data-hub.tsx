@@ -230,7 +230,7 @@ export function DataPanel() {
                       <td className="hidden py-2 pr-4 sm:table-cell">{fmtDate(sym.range_end)}</td>
                       <td className="py-2 pr-4">{sym.coverage_days ?? "—"}</td>
                       <td className="py-2">
-                        {sym.last_bar_age_days !== null ? (
+                        {sym.last_bar_age_days != null ? (
                           <span
                             className={
                               sym.last_bar_age_days < 7
@@ -255,15 +255,18 @@ export function DataPanel() {
         </CardContent>
       </Card>
 
-      {/* Storage Info — RC-2 (P2-11): 技术路径默认折叠 */}
+      {/* Storage Info — RC-2 (P2-11) + W3-PR2: no redacted filesystem paths or duplicate labels */}
       <CollapsibleSection title="存储信息">
         <div className="space-y-1">
-          <StatusRow label="Parquet 目录" value={storage.parquet_dir} />
-          <StatusRow label="DuckDB 路径" value={storage.duckdb_path} />
           <StatusRow
-            label="Parquet 目录"
+            label="Parquet 存储状态"
             value={summary.parquet_root_exists ? "存在" : "不存在"}
             tone={summary.parquet_root_exists ? "go" : "danger"}
+          />
+          <StatusRow
+            label="DuckDB 状态"
+            value={summary.duckdb_exists ? "已就绪" : "未创建"}
+            tone={summary.duckdb_exists ? "go" : "default"}
           />
           <StatusRow label="执行模式" value={storage.execution_mode} />
         </div>

@@ -9,7 +9,7 @@ import { SectionHeader } from "@/components/metric-card";
 import { EmptyState, ErrorState } from "@/components/feedback";
 import { useWorkbenchStore } from "@/stores/workbench-store";
 import { Play, RefreshCw } from "lucide-react";
-import { fmtDateTime } from "@/lib/format";
+import { fmtDateTime, fmtMoney, fmtPct } from "@/lib/format";
 import { toFiniteNumber } from "@/lib/form-utils";
 import { useStrategiesQuery } from "@/hooks/use-strategies-query";
 import { useMutationFeedback } from "@/hooks/use-mutation-feedback";
@@ -167,35 +167,60 @@ const { data: strategies } = useStrategiesQuery();
             {researchFeedback.mutation.isPending ? (
               <div className="py-8 text-center text-sm text-muted-foreground">研究中...</div>
             ) : result ? (
-              <div className="space-y-4">
-                <div className="flex items-center gap-2">
-                  <Badge variant="go">{result.strategy}</Badge>
-                  <Badge variant="outline">{result.symbol}</Badge>
-                </div>
+              (() => {
+                const reqStrategy = String(
+                  result.request?.strategy ?? result.result?.strategy_id ?? "",
+                );
+                const reqSymbol = String(result.request?.symbol ?? result.result?.symbol ?? "");
+                const res = result.result;
+                const metricCards: Array<{ label: string; value: string }> = res
+                  ? [
+                      { label: "期末资金", value: fmtMoney(res.final_capital) },
+                      { label: "总收益率", value: fmtPct(res.total_return) },
+                      { label: "年化收益", value: fmtPct(res.annual_return) },
+                      { label: "夏普比率", value: res.sharpe_ratio.toFixed(3) },
+                      { label: "索提诺比率", value: res.sortino_ratio.toFixed(3) },
+                      { label: "卡玛比率", value: res.calmar_ratio.toFixed(3) },
+                      { label: "最大回撤", value: fmtPct(Math.abs(res.max_drawdown)) },
+                      { label: "胜率", value: fmtPct(res.win_rate) },
+                      { label: "盈亏比", value: res.profit_factor.toFixed(3) },
+                      { label: "交易次数", value: String(res.num_trades) },
+                    ]
+                  : [];
+                const reportText = res?.report_markdown ?? "";
+                return (
+                  <div className="space-y-4">
+                    <div className="flex items-center gap-2">
+                      <Badge variant="go">{reqStrategy}</Badge>
+                      <Badge variant="outline">{reqSymbol}</Badge>
+                      {result.data_source && (
+                        <Badge variant="secondary">{result.data_source}</Badge>
+                      )}
+                    </div>
 
-                <div>
-                  <SectionHeader title="回测指标" />
-                  <div className="grid grid-cols-2 gap-3 rounded-lg bg-muted/30 p-3">
-                    {(result.metrics ? Object.entries(result.metrics) : []).map(([key, value]) => (
-                      <div key={key}>
-                        <p className="text-xs text-muted-foreground">{key}</p>
-                        <p className="text-sm font-semibold">
-                          {typeof value === "number" ? value.toFixed(4) : String(value)}
+                    <div>
+                      <SectionHeader title="回测指标" />
+                      <div className="grid grid-cols-2 gap-3 rounded-lg bg-muted/30 p-3">
+                        {metricCards.map((item) => (
+                          <div key={item.label}>
+                            <p className="text-xs text-muted-foreground">{item.label}</p>
+                            <p className="text-sm font-semibold tabular-nums">{item.value}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {reportText && (
+                      <div>
+                        <SectionHeader title="报告" />
+                        <p className="whitespace-pre-wrap text-xs text-muted-foreground">
+                          {reportText}
                         </p>
                       </div>
-                    ))}
+                    )}
                   </div>
-                </div>
-
-                {result.report && (
-                  <div>
-                    <SectionHeader title="报告" />
-                    <p className="whitespace-pre-wrap text-xs text-muted-foreground">
-                      {result.report}
-                    </p>
-                  </div>
-                )}
-              </div>
+                );
+              })()
             ) : (
               <div className="py-8 text-center text-sm text-muted-foreground">
                 配置参数后启动研究
