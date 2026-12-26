@@ -132,7 +132,7 @@ def _extract_estimator_weights(estimator: Any, n_features: int) -> np.ndarray | 
             if w is not None:
                 fold_weights.append(w)
         if fold_weights:
-            return np.mean(np.vstack(fold_weights), axis=0)
+            return np.asarray(np.mean(np.vstack(fold_weights), axis=0), dtype=float)
         return None
 
     coef = getattr(estimator, "coef_", None)

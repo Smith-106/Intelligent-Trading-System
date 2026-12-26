@@ -173,5 +173,14 @@ class GatewayBase(ABC):
         this as a no-op (exchange feed owns the book).
         """
 
+    async def fetch_time(self) -> int | None:
+        """Fetch exchange server time in epoch milliseconds (optional override).
+
+        Returns ``None`` when the gateway does not expose a time endpoint.
+        Concrete default keeps custom and test ``GatewayBase`` subclasses
+        instantiable without modification.
+        """
+        return None
+
     async def subscribe(self, channel: str, callback: Any = None) -> None:
         """Subscribe to a market data channel. Override for WebSocket support."""

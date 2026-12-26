@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from quantflow.common.clock import Clock, SystemClock
 from quantflow.common.models import Portfolio, Position, strategy_id_constituents
 from quantflow.common.numeric import decimal_notional, decimal_realized_pnl, to_decimal
+from quantflow.common.portfolio_governance import (
+    PendingReservation,
+    PendingReservationLedger,
+    SleeveRegistry,
+)
 from quantflow.common.validators import POSITION_EPSILON
 
 logger = logging.getLogger(__name__)
@@ -24,6 +30,7 @@ class PendingEntry:
     strategy_id: str
     reserved_at_ms: int
     original_notional: float = 0.0
+    direction: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +40,9 @@ class PendingView:
     total: float
     by_symbol: dict[str, float]
     by_strategy: dict[str, float]
+    order_ids: frozenset[str] = field(default_factory=frozenset)
+    signed_total: float | None = None
+    signed_by_symbol: dict[str, float] = field(default_factory=dict)
 
 
 class PortfolioManager:
@@ -47,8 +57,12 @@ class PortfolioManager:
         initial_capital: float = 100000.0,
         *,
         clock: Clock | None = None,
+        reservation_ledger: PendingReservationLedger | None = None,
+        sleeve_registry: SleeveRegistry | None = None,
     ) -> None:
         self._clock: Clock = clock or SystemClock()
+        self._reservation_ledger: PendingReservationLedger | None = reservation_ledger
+        self._sleeve_registry: SleeveRegistry | None = sleeve_registry
         self._initial_capital = initial_capital
         self._cash = initial_capital
         self._positions: dict[str, Position] = {}
@@ -435,19 +449,51 @@ class PortfolioManager:
 
     # --- Pending Exposure Ledger (M4-5.1) ---
 
-    def reserve(self, order_id: str, symbol: str, notional: float, strategy_id: str = "") -> None:
+    def _resolve_sleeve_id(self, strategy_id: str) -> str:
+        if self._sleeve_registry is not None and strategy_id:
+            first_sid = (strategy_id_constituents(strategy_id) or [strategy_id])[0]
+            pol = self._sleeve_registry.resolve(first_sid)
+            if pol is not None:
+                return pol.sleeve_id
+        return "default"
+
+    def reserve(
+        self,
+        order_id: str,
+        symbol: str,
+        notional: float,
+        strategy_id: str = "",
+        *,
+        direction: int = 1,
+    ) -> None:
         """Freeze notional exposure before order submission.
 
         MUST be called BEFORE gateway.send_order. Idempotent per order_id
         (re-reserve overwrites — protects against retry paths).
         """
+        norm_dir = 1 if direction >= 0 else -1
+        now_ms = self._clock.now_ms()
         self._pending[order_id] = PendingEntry(
             symbol=symbol,
             notional=notional,
             strategy_id=strategy_id,
-            reserved_at_ms=self._clock.now_ms(),
+            reserved_at_ms=now_ms,
             original_notional=notional,
+            direction=norm_dir,
         )
+        if self._reservation_ledger is not None and math.isfinite(notional) and notional > 0.0:
+            self._reservation_ledger.release(order_id)
+            self._reservation_ledger.reserve(
+                PendingReservation(
+                    order_id=order_id,
+                    symbol=symbol,
+                    strategy_id=strategy_id,
+                    sleeve_id=self._resolve_sleeve_id(strategy_id),
+                    notional_usd=float(notional),
+                    reserved_at_ms=now_ms,
+                    direction=norm_dir,
+                )
+            )
 
     def rekey_pending(self, old_order_id: str, new_order_id: str) -> None:
         """Move a pending reservation from local_order_id to exchange order_id (W0-PR3).
@@ -460,6 +506,8 @@ class PortfolioManager:
         entry = self._pending.pop(old_order_id, None)
         if entry is not None:
             self._pending[new_order_id] = entry
+        if self._reservation_ledger is not None:
+            self._reservation_ledger.rekey(old_order_id, new_order_id)
 
     def confirm(self, order_id: str) -> None:
         """Release reservation after full fill confirmed.
@@ -468,6 +516,8 @@ class PortfolioManager:
         confirm only removes the pending shadow — it does NOT touch cash/positions.
         """
         self._pending.pop(order_id, None)
+        if self._reservation_ledger is not None:
+            self._reservation_ledger.release(order_id)
 
     def partial_confirm(self, order_id: str, cumulative_filled_notional: float) -> None:
         """Reduce reservation based on cumulative filled notional (M4-5.14 / W0-PR3).
@@ -483,6 +533,8 @@ class PortfolioManager:
         remaining = orig - cumulative_filled_notional
         if remaining <= POSITION_EPSILON:
             del self._pending[order_id]
+            if self._reservation_ledger is not None:
+                self._reservation_ledger.release(order_id)
         else:
             self._pending[order_id] = PendingEntry(
                 symbol=entry.symbol,
@@ -490,16 +542,23 @@ class PortfolioManager:
                 strategy_id=entry.strategy_id,
                 reserved_at_ms=entry.reserved_at_ms,
                 original_notional=orig,
+                direction=entry.direction,
             )
+            if self._reservation_ledger is not None:
+                self._reservation_ledger.partial_update(order_id, remaining)
 
     def release(self, order_id: str) -> None:
         """Release reservation on reject/timeout/cancel. Full amount freed."""
         self._pending.pop(order_id, None)
+        if self._reservation_ledger is not None:
+            self._reservation_ledger.release(order_id)
 
     def release_all(self) -> int:
         """Release all pending reservations (Kill Switch activation). Returns count."""
         count = len(self._pending)
         self._pending.clear()
+        if self._reservation_ledger is not None:
+            self._reservation_ledger.clear()
         return count
 
     def pending_for_symbol(self, symbol: str) -> float:
@@ -515,14 +574,24 @@ class PortfolioManager:
         """Build a read-only snapshot for risk checks (M4-5.2)."""
         by_symbol: dict[str, float] = {}
         by_strategy: dict[str, float] = {}
+        signed_by_symbol: dict[str, float] = {}
+        signed_total = 0.0
         for entry in self._pending.values():
             by_symbol[entry.symbol] = by_symbol.get(entry.symbol, 0.0) + entry.notional
+            signed_delta = entry.direction * entry.notional
+            signed_by_symbol[entry.symbol] = signed_by_symbol.get(entry.symbol, 0.0) + signed_delta
+            signed_total += signed_delta
             if entry.strategy_id:
                 by_strategy[entry.strategy_id] = (
                     by_strategy.get(entry.strategy_id, 0.0) + entry.notional
                 )
         return PendingView(
-            total=self.total_pending_exposure, by_symbol=by_symbol, by_strategy=by_strategy
+            total=self.total_pending_exposure,
+            by_symbol=by_symbol,
+            by_strategy=by_strategy,
+            order_ids=frozenset(self._pending.keys()),
+            signed_total=signed_total,
+            signed_by_symbol=signed_by_symbol,
         )
 
     def sweep_stale_pending(self, max_age_ms: int = 120_000) -> list[str]:
@@ -546,4 +615,6 @@ class PortfolioManager:
                 now_ms - entry.reserved_at_ms,
             )
             del self._pending[oid]
+            if self._reservation_ledger is not None:
+                self._reservation_ledger.release(oid)
         return stale

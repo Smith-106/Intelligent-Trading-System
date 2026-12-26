@@ -303,6 +303,32 @@ export interface MonitoringActivityBlock {
   [key: string]: unknown;
 }
 
+export interface MonitoringDrillReceiptBlock {
+  drill_type: string;
+  executed_at_utc: string;
+  operator_id: string;
+  passed: boolean;
+  recovery_seconds: number;
+  notes?: string;
+  [key: string]: unknown;
+}
+
+export interface MonitoringErrorBudgetBlock {
+  tier: string;
+  remaining_pct: number;
+  postmortem_required: boolean;
+  feature_releases_allowed: boolean;
+  reason: string;
+  [key: string]: unknown;
+}
+
+export interface MonitoringGovernanceBlock {
+  algo_inventory_count?: number;
+  error_budget: MonitoringErrorBudgetBlock;
+  latest_drill: MonitoringDrillReceiptBlock;
+  [key: string]: unknown;
+}
+
 export interface MonitoringHealthBlock {
   overall_label: string;
   overall_tone: string;
@@ -398,6 +424,7 @@ export interface MonitoringSnapshotResponse {
   services: Array<MonitoringServiceItem>;
   activity: MonitoringActivityBlock;
   internal_metrics: MonitoringInternalMetricsBlock;
+  governance?: MonitoringGovernanceBlock | null;
   alerts: Array<AlertItem>;
   actionable_alerts?: Array<AlertItem>;
   journal_events?: Array<AlertItem>;

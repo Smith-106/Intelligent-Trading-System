@@ -6,6 +6,21 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-26
+
+> **准机构北极星（QI-W0..QI-W3）生产接线收口与 CI/Release 绿灯大版本**（后端 `0.12.0 → 0.13.0`，前端 Station 维持 `0.5.0` 独立 SemVer）：修复 Linux/Python 3.11 洁净环境 Mypy 3 处报错，关闭 6 组 P1 架构与安全审计遗留项并全部接线至生产主路径；全仓维持 `branch = true` + `fail_under = 100` 双 100% 覆盖率（25,564 stmts / 7,220 branches，3,757 tests passed）与 73 schemas OpenAPI→TS 单源契约同步。
+
+### Fixed (P0 CI/Release Blocker)
+- **Linux / Python 3.11 洁净环境 Mypy 清零**：`pyproject.toml` `[tool.mypy.overrides]` 补齐 `"PIL"` / `"PIL.*"` 缺失 stub 豁免，消除 `chart_ocr.py:120` 与 `test_coverage_kol_discord_ocr.py:168` 在未装 Pillow 环境下的 `[import-not-found]`；`quantflow/strategy/model_artifact.py:135` 显式转为 `np.asarray(..., dtype=float)` 消除 `[no-any-return]`。
+
+### Added & Hardened (QI-W0..QI-W3 & P1 Audit Closure)
+- **熔断器 HALF_OPEN 探活与零跨层私有属性**：`GatewayBase` / `PaperGateway` / `OKXGateway` 新增公开 `async fetch_time() -> int | None`（`OKXGateway.fetch_time` 受 `CALL_TIMEOUT` 约束且不双计健康账）；`ExchangeHealthMonitor.probe_half_open` 在探针返回 `None` 时严格返回 `False`；`TradingSession` 彻底移除 `getattr(gateway, "_exchange", None)` 跨层私有属性抓取。
+- **密码学双人审批与 ESMA 累积再校准守卫接入主晋升链**：`quantflow/common/promotion_governance.py` 新增 `sign_human_approval()` 并加固 `DualHumanApproval.verify(hmac_key)`（角色绑定、分隔符/空白/同人/同角色校验）；`PromotionGateFSM.evaluate_stage_2_to_3` 与 `ModelRegistry.promote_to_live` 强制校验 HMAC-SHA256 双人签名（拒绝仅正则校验的单人 `HumanLiveApproval`，fail-closed），并接入 `EsmaRecalibrationGuard`（含未来时间戳立即停机防护）。
+- **多 Sleeve 资本治理、有符号净敞口与共享预留账本**：`PendingReservationLedger` 补齐 `direction`、重复 `order_id` 拒绝、`rekey` / `partial_update` / `clear` / `entries` / `order_ids` 与有符号净敞口查询；`PortfolioManager` 与 `PendingReservationLedger` 全生命周期同步；`RiskEngine` 接入有符号净敞口与 `PendingView.order_ids` 去重；`TradingSession` 自动装载 `algo_inventory.yaml`（`SleeveRegistry`）、共享 `PendingReservationLedger` 与 `LinearCVaRConstraintRepairer`。
+- **统计门诚实矩估计与对称资金费率按 Bar 归一化**：`validation_gate` 改为基于单次 `BacktestEngine` 策略权益收益计算 DSR / MinTRL 偏度与超额峰度（并复用至 `Model-5`）；新增 `_infer_bar_hours()` 按 bar 时长将 `assumed_abs_funding_per_8h` 归一化为 `funding_abs_drag_per_bar`，并在 `BacktestEngine` 中对多空双向对称扣减，消除 1h 周期 8 倍计费与空头反向补贴偏差。
+- **生产运维与灰度治理接线**：`quantflow/web/service.py`（`MonitoringGovernanceBlock`）与 `quantflow status` CLI 实时展示 RTS 6 `algo_inventory.yaml` 数量、`ErrorBudgetPolicy` 与诚实待演练的 `RehearsalDrillReceipt`（`passed=False`）；`TradingSession` 接线 `HysteresisRollbackPolicy`、`BlueGreenHandoverPlan` 与 `_periodic_maintenance()` 周期性 `check_canary_rollback()` 评估，CLI 与 Station 启动入口同步配置。
+- **边界与并发安全加固**：`AppConfig` 实现 `__deepcopy__` 与 `model_copy(deep=True)` 自动重绑 `_parent_app_ref`；`StationHistoryStore` 剔除缺失/损坏 `created_at` 记录并提供 `_io_lock` 原子 `append_human_override_checked()`，`HumanOverrideRequest.reason` 拒绝纯空白字符串，`/api/session/override` 将并发超限 `ValueError` 转为 HTTP `409`；`OpenInterestFeatures.compute` 拒绝缺 USD 列并清理零除 `±inf`。
+
 ## [0.12.0] — 2026-12-26
 
 > **四波次全维度架构重构与可靠性收口大版本**（后端 `0.11.2 → 0.12.0`，前端 Station `0.4.0 → 0.5.0`）：落地 `W0-PR1` 至 `W3-PR6` 全部 20 项重构 PR、DuckDB 2.0 / Pandas 3.1 兼容修复、`mypy quantflow tests` 零报错、`branch = true` 行+分支双 100% 覆盖率门禁（24,633 stmts / 6,926 branches，3,712 tests）与 `requirements-lock.txt` 依赖锁刷新。

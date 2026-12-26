@@ -11,6 +11,7 @@ import contextlib
 import inspect
 import logging
 import math
+from collections import deque
 from collections.abc import Callable, Sequence
 from time import perf_counter
 from typing import Any
@@ -24,7 +25,7 @@ from quantflow.common.clock import (
     ReplayClock,
     SystemClock,
     UuidIdProvider,
-    check_exchange_clock_drift,
+    evaluate_clock_drift,
     make_client_order_id,
 )
 from quantflow.common.config import AppConfig
@@ -42,10 +43,16 @@ from quantflow.common.models import (
 from quantflow.common.monitoring_sink import MonitoringSink, NullMonitoringSink
 from quantflow.common.portfolio_governance import (
     CVaRConstraintRepairer,
+    LinearCVaRConstraintRepairer,
     PendingReservationLedger,
     SleeveRegistry,
 )
 from quantflow.common.pretrade import DegradationTier, HardRiskLimits, PreTradeHardGuard
+from quantflow.common.promotion_governance import (
+    BlueGreenHandoverPlan,
+    HysteresisRollbackPolicy,
+    build_sleeve_registry_from_inventory,
+)
 from quantflow.common.redaction import redact_secrets
 from quantflow.common.tracing import TracingContext, get_correlation_id
 from quantflow.common.validators import POSITION_EPSILON
@@ -61,7 +68,7 @@ from quantflow.signal.generator import SignalGenerator
 from quantflow.signal.optimizer import MeanVarianceOptimizer, RiskParityOptimizer
 from quantflow.signal.portfolio import PortfolioManager
 from quantflow.signal.position_sizer import PositionSizer
-from quantflow.signal.risk_engine import RiskEngine
+from quantflow.signal.risk_engine import RiskEngine, classify_override_governance
 from quantflow.strategy.base import StrategyBase, StrategyContext
 
 logger = logging.getLogger(__name__)
@@ -137,6 +144,10 @@ class TradingSession:
         override_rate_provider: Callable[[], tuple[float, int]] | None = None,
         model_registry: Any | None = None,
         active_model_id: str | None = None,
+        rollback_policy: HysteresisRollbackPolicy | None = None,
+        handover_plan: BlueGreenHandoverPlan | None = None,
+        error_budget_provider: Callable[[], bool] | None = None,
+        drift_action_provider: Callable[[], str | None] | None = None,
     ) -> None:
         self._config = config
         self._initial_capital = float(initial_capital)
@@ -184,6 +195,36 @@ class TradingSession:
             )
         self._model_registry: Any | None = model_registry
         self._active_model_id: str | None = active_model_id
+        self._override_rate_provider = override_rate_provider
+        self._error_budget_provider = error_budget_provider
+        self._drift_action_provider = drift_action_provider
+        self._rollback_policy: HysteresisRollbackPolicy = (
+            rollback_policy
+            if rollback_policy is not None
+            else HysteresisRollbackPolicy(
+                consecutive_breaches_required=1,
+                cooldown_seconds=0.0,
+                max_rollbacks_per_24h=2,
+            )
+        )
+        self._handover_plan: BlueGreenHandoverPlan | None = handover_plan
+        self._canary_breach_streak: int = 0
+        self._canary_rollback_timestamps_s: deque[float] = deque()
+        self._sleeve_registry: SleeveRegistry = (
+            sleeve_registry
+            if sleeve_registry is not None
+            else build_sleeve_registry_from_inventory(
+                beta_limit=float(config.risk.book_risk_budget.beta_sleeve),
+                overlay_limit=float(config.risk.book_risk_budget.overlay_sleeve),
+                max_cvar_95=abs(float(config.risk.cvar_limit)),
+            )
+        )
+        self._reservation_ledger: PendingReservationLedger = (
+            reservation_ledger if reservation_ledger is not None else PendingReservationLedger()
+        )
+        self._cvar_repairer: CVaRConstraintRepairer = (
+            cvar_repairer if cvar_repairer is not None else LinearCVaRConstraintRepairer()
+        )
         self._degradation: DegradationController = degradation or DegradationController(
             clock=self._clock,
             monitoring_sink=self._sink,
@@ -243,9 +284,9 @@ class TradingSession:
             exchange_exposure_limit_pct=config.risk.exchange_exposure_limit_pct,
             book_risk_budget=book_budget,
             override_rate_provider=override_rate_provider,
-            sleeve_registry=sleeve_registry,
-            reservation_ledger=reservation_ledger,
-            cvar_repairer=cvar_repairer,
+            sleeve_registry=self._sleeve_registry,
+            reservation_ledger=self._reservation_ledger,
+            cvar_repairer=self._cvar_repairer,
         )
         self._position_sizer = PositionSizer(
             method="kelly",
@@ -271,6 +312,8 @@ class TradingSession:
         self._portfolio = PortfolioManager(
             initial_capital=self._initial_capital,
             clock=self._clock,
+            reservation_ledger=self._reservation_ledger,
+            sleeve_registry=self._sleeve_registry,
         )
         # s5 (T-s5-02): portfolio-level risk-parity allocation. Default OFF
         # (enabled=False) — None optimizer = zero per-bar overhead and the
@@ -639,17 +682,22 @@ class TradingSession:
         """
         gateway = self._execution.gateway
         fetch_time = getattr(gateway, "fetch_time", None) if gateway is not None else None
-        if fetch_time is None and gateway is not None:
-            exchange = getattr(gateway, "_exchange", None)
-            fetch_time = getattr(exchange, "fetch_time", None) if exchange is not None else None
         if not callable(fetch_time) or not inspect.iscoroutinefunction(
             getattr(fetch_time, "func", fetch_time)
         ):
             return None
 
-        result = await check_exchange_clock_drift(
-            fetch_time,
-            self._clock,
+        before_ms = self._clock.now_ms()
+        raw_server_ts = await fetch_time()
+        after_ms = self._clock.now_ms()
+        if raw_server_ts is None:
+            return None
+        local_mid_ms = (before_ms + after_ms) // 2
+        server_float = float(raw_server_ts)
+        server_ms = round(server_float * 1000.0) if server_float < 1e11 else round(server_float)
+        result = evaluate_clock_drift(
+            local_ms=local_mid_ms,
+            server_ms=server_ms,
             warn_ms=warn_ms,
             cancel_only_ms=cancel_only_ms,
         )
@@ -1119,6 +1167,26 @@ class TradingSession:
             self._record_signal_latency(signal.strategy_id, started_at)
             return
 
+        current_cvar = self._risk_engine.current_cvar_95
+        if current_cvar is not None and current_cvar < 0.0:
+            first_sid = (strategy_id_constituents(signal.strategy_id) or [signal.strategy_id])[0]
+            sleeve_policy = self._sleeve_registry.resolve(first_sid)
+            portfolio_limit_mag = abs(float(self._config.risk.cvar_limit))
+            cvar_limit_mag = (
+                min(portfolio_limit_mag, float(sleeve_policy.max_cvar_95))
+                if sleeve_policy is not None and sleeve_policy.max_cvar_95 > 0.0
+                else portfolio_limit_mag
+            )
+            repair = self._risk_engine.repair_notional_for_cvar(
+                proposed_notional_usd=size,
+                current_cvar_95=abs(current_cvar),
+                cvar_limit_95=cvar_limit_mag,
+            )
+            if not repair.approved or repair.repaired_notional_usd <= 0.0:
+                self._record_signal_latency(signal.strategy_id, started_at)
+                return
+            size = repair.repaired_notional_usd
+
         # Calculate quantity
         quantity = size / signal.price
 
@@ -1135,7 +1203,14 @@ class TradingSession:
             self._clock.now_ms(),
         )
         notional = size  # size is already in quote currency (notional)
-        self._portfolio.reserve(local_order_id, signal.symbol, notional, signal.strategy_id)
+        reserve_direction = 1 if signal.direction == Direction.LONG else -1
+        self._portfolio.reserve(
+            local_order_id,
+            signal.symbol,
+            notional,
+            signal.strategy_id,
+            direction=reserve_direction,
+        )
 
         try:
             order = await self._execution.submit_order(
@@ -1445,6 +1520,29 @@ class TradingSession:
                 self._state_store.save_checkpoint(self._build_snapshot())
             except Exception as e:
                 logger.error("Checkpoint save failed: %s", e)
+        if self._model_registry is not None and self._active_model_id:
+            try:
+                override_state = "NORMAL"
+                if self._override_rate_provider is not None:
+                    rate, samples = self._override_rate_provider()
+                    override_state = classify_override_governance(rate, samples)
+                err_exhausted = (
+                    bool(self._error_budget_provider())
+                    if self._error_budget_provider is not None
+                    else False
+                )
+                drift_act = (
+                    self._drift_action_provider()
+                    if self._drift_action_provider is not None
+                    else None
+                )
+                self.check_canary_rollback(
+                    error_budget_exhausted=err_exhausted,
+                    drift_action=drift_act,
+                    override_governance_state=override_state,
+                )
+            except Exception as e:
+                logger.error("Periodic canary rollback check failed: %s", e)
 
     def _push_session_health(self, *, last_bar_age_seconds: float) -> None:
         strategy_id = self._strategies[0].name if self._strategies else "default"
@@ -2285,6 +2383,26 @@ class TradingSession:
             self._portfolio.update_cash(cash_delta)
         self._portfolio.set_capital_baseline(capital)
 
+    @property
+    def handover_plan(self) -> BlueGreenHandoverPlan | None:
+        return self._handover_plan
+
+    @property
+    def rollback_policy(self) -> HysteresisRollbackPolicy:
+        return self._rollback_policy
+
+    def configure_canary_governance(
+        self,
+        *,
+        rollback_policy: HysteresisRollbackPolicy | None = None,
+        handover_plan: BlueGreenHandoverPlan | None = None,
+    ) -> None:
+        """Configure canary rollback hysteresis and blue/green handover plan."""
+        if rollback_policy is not None:
+            self._rollback_policy = rollback_policy
+        if handover_plan is not None:
+            self._handover_plan = handover_plan
+
     def check_canary_rollback(
         self,
         *,
@@ -2292,9 +2410,44 @@ class TradingSession:
         drift_action: str | None = None,
         override_governance_state: str = "NORMAL",
     ) -> dict[str, Any] | None:
-        """Evaluate canary live rollback via the bound ModelRegistry (QI-W2 / W2-09)."""
+        """Evaluate canary live rollback via HysteresisRollbackPolicy & ModelRegistry."""
         if self._model_registry is None or not self._active_model_id:
             return None
+        triggered = (
+            error_budget_exhausted
+            or str(drift_action or "").strip().lower() in {"deterministic_fallback", "halt_entries"}
+            or override_governance_state.strip().upper() == "BLOCK"
+        )
+        if not triggered:
+            self._canary_breach_streak = 0
+            return dict(
+                self._model_registry.retire_on_rollback(
+                    self._active_model_id,
+                    error_budget_exhausted=False,
+                    drift_action=drift_action,
+                    override_governance_state=override_governance_state,
+                )
+            )
+        self._canary_breach_streak += 1
+        if self._canary_breach_streak < self._rollback_policy.consecutive_breaches_required:
+            return None
+        now_s = self._clock.now_s()
+        cutoff_24h = now_s - 86_400.0
+        while (
+            self._canary_rollback_timestamps_s
+            and self._canary_rollback_timestamps_s[0] < cutoff_24h
+        ):
+            self._canary_rollback_timestamps_s.popleft()
+        if len(self._canary_rollback_timestamps_s) >= self._rollback_policy.max_rollbacks_per_24h:
+            return None
+        if (
+            self._canary_rollback_timestamps_s
+            and (now_s - self._canary_rollback_timestamps_s[-1])
+            < self._rollback_policy.cooldown_seconds
+        ):
+            return None
+        self._canary_breach_streak = 0
+        self._canary_rollback_timestamps_s.append(now_s)
         return dict(
             self._model_registry.retire_on_rollback(
                 self._active_model_id,

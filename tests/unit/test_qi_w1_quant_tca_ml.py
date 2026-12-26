@@ -270,9 +270,10 @@ class TestQIW1StatGatesAndPitData:
         )
         assert res_explicit_funding["decision"] == "GO"
 
-        # Constant close exercises <4 / zero-std moment fallback branch cleanly
+        # Zero-trade strategy exercises <4 / zero-std strategy-return moment fallback cleanly
         flat_close = pd.Series(np.full(320, 100.0), index=idx)
-        res_flat = validation_gate(flat_close, entries, exits, require_min_trl=False)
+        no_entries = pd.Series(False, index=idx)
+        res_flat = validation_gate(flat_close, no_entries, exits, require_min_trl=False)
         assert res_flat["decision"] == "GO"
         assert captured_dsr["skew"] == 0.0
         assert captured_dsr["excess_kurtosis"] == 0.0

@@ -76,8 +76,8 @@ def _go_report() -> dict[str, Any]:
     }
 
 
-def _sign_dual(model_id: str, cap: float, approver: str, ts: str, key: str) -> str:
-    msg = f"{model_id}|{cap:.2f}|{approver}|{ts}".encode()
+def _sign_dual(model_id: str, cap: float, approver: str, role: str, ts: str, key: str) -> str:
+    msg = f"{model_id}|{cap:.2f}|{approver}|{role}|{ts}".encode()
     return hmac.new(key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
@@ -275,10 +275,13 @@ class TestQIW2PromotionGovernanceAndCanaryFSM:
         key = "test-hmac-secret-key"
         ts = "2026-12-26T00:00:00Z"
         p_sig = HumanApprovalSignature(
-            "alice", "risk_officer", _sign_dual("m1", 25_000.0, "alice", ts, key), ts
+            "alice",
+            "risk_officer",
+            _sign_dual("m1", 25_000.0, "alice", "risk_officer", ts, key),
+            ts,
         )
         s_sig = HumanApprovalSignature(
-            "bob", "ops_lead", _sign_dual("m1", 25_000.0, "bob", ts, key), ts
+            "bob", "ops_lead", _sign_dual("m1", 25_000.0, "bob", "ops_lead", ts, key), ts
         )
         dual = DualHumanApproval("m1", 25_000.0, p_sig, s_sig)
         assert dual.verify(key) == []

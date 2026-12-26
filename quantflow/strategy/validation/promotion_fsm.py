@@ -26,12 +26,19 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
 from quantflow.common.drift_protocol import FallbackAction
+from quantflow.common.ml_governance import (
+    EsmaRecalibrationGuard,
+    RecalibrationRecord,
+    RecalibrationVerdict,
+)
+from quantflow.common.promotion_governance import DualHumanApproval
 
 __all__ = [
     "HumanLiveApproval",
@@ -214,12 +221,17 @@ class PromotionGateFSM:
         max_is_pct: float = 50.0,
         max_psi: float | None = None,
         max_psi_ceiling: float = 0.20,
-        human_approval: HumanLiveApproval | None = None,
+        human_approval: HumanLiveApproval | DualHumanApproval | None = None,
+        approval_hmac_key: str | None = None,
+        expected_model_id: str | None = None,
         require_human_approval: bool = True,
         override_rate: float = 0.0,
         override_sample_count: int = 0,
         max_override_rate: float = 0.08,
         ai_bypass_lane: bool = False,
+        recalibration_records: Sequence[RecalibrationRecord] = (),
+        recalibration_now_ms: int | None = None,
+        recalibration_guard: EsmaRecalibrationGuard | None = None,
     ) -> PromotionTransitionResult:
         """Evaluate Stage 2 (Shadow / Paper) -> Stage 3 (Canary Live) gate.
 
@@ -243,11 +255,46 @@ class PromotionGateFSM:
             )
         if max_psi is not None and (not math.isfinite(max_psi) or max_psi >= max_psi_ceiling):
             reasons.append(f"covariate PSI {max_psi} >= {max_psi_ceiling}")
+
+        dual_approval_verified = False
         if human_approval is None:
             if require_human_approval:
-                reasons.append("explicit human_approval signature and notional cap required")
+                reasons.append("explicit verified DualHumanApproval signature and cap required")
+        elif isinstance(human_approval, DualHumanApproval):
+            approval_errors: list[str] = []
+            if (
+                expected_model_id is not None
+                and human_approval.model_id.strip() != expected_model_id.strip()
+            ):
+                approval_errors.append(
+                    f"dual_human_approval model_id={human_approval.model_id!r} "
+                    f"does not match expected_model_id={expected_model_id!r}"
+                )
+            approval_errors.extend(human_approval.verify(approval_hmac_key or ""))
+            if approval_errors:
+                reasons.extend(approval_errors)
+            else:
+                dual_approval_verified = True
         else:
             reasons.extend(human_approval.validate())
+            reasons.append(
+                "single HumanLiveApproval regex-only payload is insufficient; "
+                "verified DualHumanApproval with HMAC-SHA256 is required"
+            )
+
+        if recalibration_records:
+            guard = recalibration_guard or EsmaRecalibrationGuard()
+            now_ms = (
+                int(recalibration_now_ms)
+                if recalibration_now_ms is not None
+                else int(time.time() * 1000)
+            )
+            verdict, detail = guard.evaluate(tuple(recalibration_records), now_ms=now_ms)
+            if verdict == RecalibrationVerdict.HALT_RECALIBRATION:
+                reasons.append(f"ESMA recalibration guard halt: {detail}")
+            elif verdict == RecalibrationVerdict.REQUIRE_DUAL_REVIEW and not dual_approval_verified:
+                reasons.append(f"ESMA recalibration guard requires verified dual review: {detail}")
+
         if override_sample_count >= 20 and (
             not math.isfinite(override_rate) or override_rate > max_override_rate
         ):

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.json_schema import models_json_schema
 
 from quantflow import __version__
@@ -585,6 +585,29 @@ class MonitoringInternalMetricsBlock(_StationModel):
     signal_latency_avg: float | None = None
 
 
+class MonitoringErrorBudgetBlock(_StationModel):
+    tier: str
+    remaining_pct: float
+    postmortem_required: bool
+    feature_releases_allowed: bool
+    reason: str
+
+
+class MonitoringDrillReceiptBlock(_StationModel):
+    drill_type: str
+    executed_at_utc: str
+    operator_id: str
+    passed: bool
+    recovery_seconds: float
+    notes: str = ""
+
+
+class MonitoringGovernanceBlock(_StationModel):
+    algo_inventory_count: int = 0
+    error_budget: MonitoringErrorBudgetBlock
+    latest_drill: MonitoringDrillReceiptBlock
+
+
 class MonitoringLatestBlock(_StationModel):
     research: dict[str, Any] | None = None
     validation: dict[str, Any] | None = None
@@ -601,6 +624,7 @@ class MonitoringSnapshotResponse(_StationModel):
     services: list[MonitoringServiceItem]
     activity: MonitoringActivityBlock
     internal_metrics: MonitoringInternalMetricsBlock
+    governance: MonitoringGovernanceBlock | None = None
     alerts: list[AlertItem]
     actionable_alerts: list[AlertItem] = Field(default_factory=list)
     journal_events: list[AlertItem] = Field(default_factory=list)
@@ -655,6 +679,14 @@ class HumanOverrideRequest(_StationModel):
     symbol: str = "BTC/USDT"
     reason: str = Field(..., min_length=1, max_length=256)
     emergency: bool = False
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_non_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("reason must not be blank or whitespace-only")
+        return stripped
 
 
 class HumanOverrideResponse(_StationModel):

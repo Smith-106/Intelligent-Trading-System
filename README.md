@@ -1,10 +1,10 @@
 # QuantFlow
 
-> 当前版本 **v0.12.0**（前端 Station v0.5.0，独立演进）— 详见 [docs/release/v0.12.0/release-notes.md](docs/release/v0.12.0/release-notes.md)
+> 当前版本 **v0.13.0**（前端 Station v0.5.0，独立演进）— 详见 [docs/release/v0.13.0/release-notes.md](docs/release/v0.13.0/release-notes.md)
 
 个人 Crypto 量化交易系统 — 从策略研究到实盘交易的完整闭环。
 
-> 🏆 **覆盖率 100/100**：`quantflow/**` 行覆盖 100% + 分支覆盖 100%（24,633 stmts / 6,926 branches 全 0 缺失），3,712 tests passed，`branch = true` + `fail_under = 100` 双门禁生效
+> 🏆 **覆盖率 100/100**：`quantflow/**` 行覆盖 100% + 分支覆盖 100%（25,564 stmts / 7,220 branches 全 0 缺失），3,757 tests passed，`branch = true` + `fail_under = 100` 双门禁生效
 
 ## 产品定位（先读）
 
@@ -39,7 +39,7 @@
 - **单一特征管道 & PIT 契约**：`CanonicalFeaturePipeline` 单 DAG + 21 经典核心与扩展指标 + 6 个 Elliott Wave 注册名 + 因果滚动 MAD 清洗 + 规范 `OpenInterestRecord`
 - **防过拟合与诚实统计门**：哈希链 SQLite `TrialLedger`（零抽屉效应）+ 逐期 DSR / MinTRL / CSCV-PBO / Purged-WFO + `Model-5` 净超额 + 4 分量 Implementation Shortfall + 4-Stage `PromotionGateFSM`
 - **AI 增强与漂移自愈**：Meta-Labeling + FinBERT 情绪分析 + 签名 `ModelArtifact`（SHA-256 + DAG 哈希）+ 差异化 `DriftMonitor`（PSI/KS/Wasserstein/Label-Shift/Concept-Drift 自动降仓/回退确定性基线）+ Google ML Test Score 28 项门禁（7.0/7.0）
-- **QuantFlow Station v0.5.0**：React 19 + Vite + TypeScript 现代前端 + aiohttp 业务后端，25 个 REST/SSE API 端点，OpenAPI→TS 单源契约，零 `unsafe-inline` 严格 CSP + WCAG 28/28 对比度门 + What-If 试算 + 滚动 30 日人机 Override Rate 监控
+- **QuantFlow Station v0.5.0**：React 19 + Vite + TypeScript 现代前端 + aiohttp 业务后端，25 个 REST/SSE API 端点，OpenAPI→TS 单源契约（73 schemas），零 `unsafe-inline` 严格 CSP + WCAG 28/28 对比度门 + What-If 试算 + 滚动 30 日人机 Override Rate 与 SRE Error Budget / RTS 6 治理快照
 - **对账引擎**：持仓漂移检测 + 孤儿订单发现 + 哈希链审计日志 + 会话崩溃恢复（Checkpoint v2 + WAL）
 - **数据质量**：实时数据流健康监控 + 进程内 TTLCache 与 SQLite WAL 轻量持久化（已于 v0.12.0 退役未使用的 Redis 容器税）
 - **交易所健康**：单交易所滞回熔断器（`min_samples` 保护 + `CANCEL_ONLY` / `HALF_OPEN` 探活恢复）
@@ -47,7 +47,7 @@
 - **智能告警**：ISA-18.2 理性化告警路由（15 类别 × 4 优先级 + 滑动窗口去重 + 24×7 99.99% 多窗烧蚀率 SLO + 本地环回 Alertmanager）
 - **配置驱动**：策略参数、风控规则、交易对全部 YAML 管理，`ConfigDict(extra="forbid")` 严格配置校验
 - **多 Symbol 组合**：共享账本 multi-symbol 回放 + **symbol-level 周期再平衡 Risk Parity**（WFO OOS 验证）
-- **覆盖率 100/100（v0.12.0）**：`quantflow/**` 行+分支双 100%（24,633 stmts / 6,926 branches），`branch = true` + `fail_under = 100` 门禁，3,712 tests，`mypy quantflow tests` 零报错
+- **覆盖率 100/100（v0.13.0）**：`quantflow/**` 行+分支双 100%（25,564 stmts / 7,220 branches），`branch = true` + `fail_under = 100` 门禁，3,757 tests，`mypy quantflow tests` 496 文件零报错
 
 ## 架构
 

@@ -46,8 +46,13 @@ class EsmaRecalibrationGuard:
         *,
         now_ms: int,
     ) -> tuple[RecalibrationVerdict, str]:
+        if any(r.timestamp_ms > now_ms for r in records):
+            return (
+                RecalibrationVerdict.HALT_RECALIBRATION,
+                "future_recalibration_timestamp",
+            )
         window_ms = 30 * 86_400_000
-        recent = [r for r in records if 0 <= (now_ms - r.timestamp_ms) <= window_ms]
+        recent = [r for r in records if (now_ms - r.timestamp_ms) <= window_ms]
         for rec in recent:
             if not (
                 math.isfinite(rec.psi_delta_vs_baseline)

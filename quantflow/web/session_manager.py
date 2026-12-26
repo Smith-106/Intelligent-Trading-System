@@ -20,6 +20,10 @@ from quantflow.common.config import load_config, resolve_config_path_safe
 from quantflow.common.event_bus import Event, EventBus
 from quantflow.common.models import EVENT_FILL, EVENT_ORDER, EVENT_RISK, EVENT_SIGNAL
 from quantflow.common.numeric import safe_number
+from quantflow.common.promotion_governance import (
+    BlueGreenHandoverPlan,
+    HysteresisRollbackPolicy,
+)
 from quantflow.common.redaction import redact_secrets
 from quantflow.common.signal_trust_bridge import translate_signal_event_for_station
 from quantflow.common.validators import validate_symbol
@@ -219,19 +223,31 @@ class StationSessionManager:
                     raise ValueError(f"Unknown strategy: {strategy_name}")
                 strategies.append(factory(None))
 
+            session_id = self._build_session_id()
+            prev_session_id = self._runtime.session_id if self._runtime else "shadow-baseline"
             session = TradingSession(
                 config,
                 strategies,
                 monitoring_sink=create_default_sink(),
                 override_rate_provider=self._override_rate_snapshot,
             )
+            if hasattr(session, "configure_canary_governance"):
+                session.configure_canary_governance(
+                    rollback_policy=HysteresisRollbackPolicy(),
+                    handover_plan=BlueGreenHandoverPlan(
+                        blue_session_id=prev_session_id,
+                        green_session_id=session_id,
+                        symbol_scope=(request.symbol,),
+                        notional_cap_usd=float(request.capital),
+                        reconciled_before_cutover=(request.mode != "live"),
+                    ),
+                )
             session.adjust_capital(request.capital)
             gateway_config = _gateway_config_from_env(
                 request.mode,
                 sandbox=(request.mode == "sandbox"),
             )
             await session.start(mode=request.mode, gateway_config=gateway_config)
-            session_id = self._build_session_id()
 
             loop_task = asyncio.create_task(
                 session.run_data_loop(

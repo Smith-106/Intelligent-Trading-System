@@ -32,6 +32,12 @@ from quantflow.common.config import (  # noqa: F401
 from quantflow.common.exceptions import DataError
 from quantflow.common.models import Direction, Portfolio, Position, Signal
 from quantflow.common.numeric import safe_number
+from quantflow.common.promotion_governance import load_algorithm_inventory
+from quantflow.common.sre_governance import (
+    ErrorBudgetPolicy,
+    ErrorBudgetSnapshot,
+    RehearsalDrillReceipt,
+)
 from quantflow.common.validators import validate_symbol
 from quantflow.data.store import DataStore, partition_lock
 from quantflow.monitoring.metrics import (
@@ -1647,47 +1653,22 @@ class StationService:
         operator_id: str | None = None,
     ) -> tuple[dict[str, Any], int]:
         """Record a hash-chained human override decision and enforce 8%/15% governance (W3-PR5)."""
-        current = self.history_store.human_override_summary()
-        if (
-            current["governance_state"] == "BLOCK"
-            and not request.emergency
-            and request.decision in {"overridden", "rejected"}
-        ):
-            return (
-                {
-                    **current,
-                    "error": (
-                        "Human override rate exceeds 15% BLOCK ceiling; "
-                        "non-emergency overrides are rejected."
-                    ),
-                },
-                409,
-            )
-        try:
-            result = self.history_store.append_human_override(
-                decision=request.decision,
-                signal_id=request.signal_id,
-                strategy_id=request.strategy_id,
-                symbol=request.symbol,
-                reason=request.reason,
-                emergency=request.emergency,
-                operator_id=operator_id,
-            )
-        except ValueError as exc:
-            return (
-                {
-                    **current,
-                    "chain_valid": False,
-                    "error": str(exc),
-                },
-                409,
-            )
-        update_override_metrics(
+        result, status = self.history_store.append_human_override_checked(
             decision=request.decision,
-            override_rate=float(result["override_rate"]),
-            governance_state=str(result["governance_state"]),
+            signal_id=request.signal_id,
+            strategy_id=request.strategy_id,
+            symbol=request.symbol,
+            reason=request.reason,
+            emergency=request.emergency,
+            operator_id=operator_id,
         )
-        return result, 200
+        if status == 200:
+            update_override_metrics(
+                decision=request.decision,
+                override_rate=float(result["override_rate"]),
+                governance_state=str(result["governance_state"]),
+            )
+        return result, status
 
     @staticmethod
     def _monitoring_internal_metrics() -> dict[str, Any]:
@@ -2155,6 +2136,18 @@ class StationService:
         actionable_alerts.sort(key=lambda item: _sev_rank.get(str(item.get("severity")), 2))
         alerts = [*actionable_alerts, *journal_events]
 
+        algo_inventory = load_algorithm_inventory()
+        eb_decision = ErrorBudgetPolicy().evaluate(
+            ErrorBudgetSnapshot(downtime_minutes=float(error_events))
+        )
+        drill_receipt = RehearsalDrillReceipt(
+            drill_type="kill_switch_quarterly",
+            executed_at_utc="",
+            operator_id="unassigned",
+            passed=False,
+            recovery_seconds=0.0,
+            notes="pending_quarterly_drill",
+        )
         now_iso = datetime.now(UTC).isoformat()
         return {
             "captured_at": now_iso,
@@ -2212,6 +2205,24 @@ class StationService:
                 "validation_outcomes": dict(validation_outcomes),
             },
             "internal_metrics": internal_metrics,
+            "governance": {
+                "algo_inventory_count": len(algo_inventory),
+                "error_budget": {
+                    "tier": eb_decision.tier.value,
+                    "remaining_pct": round(eb_decision.remaining_pct, 2),
+                    "postmortem_required": eb_decision.postmortem_required,
+                    "feature_releases_allowed": eb_decision.feature_releases_allowed,
+                    "reason": eb_decision.reason,
+                },
+                "latest_drill": {
+                    "drill_type": drill_receipt.drill_type,
+                    "executed_at_utc": drill_receipt.executed_at_utc,
+                    "operator_id": drill_receipt.operator_id,
+                    "passed": drill_receipt.passed,
+                    "recovery_seconds": drill_receipt.recovery_seconds,
+                    "notes": drill_receipt.notes,
+                },
+            },
             "alerts": alerts,
             "actionable_alerts": actionable_alerts,
             "journal_events": journal_events,

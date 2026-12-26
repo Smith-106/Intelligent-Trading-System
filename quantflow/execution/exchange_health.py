@@ -183,10 +183,12 @@ class ExchangeHealthMonitor:
         if fn is None:
             return False
         try:
-            await fn()
+            result = await fn()
         except Exception as e:
             logger.warning("Exchange health half-open probe failed: %s", redact_secrets(str(e)))
             self.record_api_error(code="half_open_probe_failed")
+            return False
+        if result is None:
             return False
         self.record_success()
         return True

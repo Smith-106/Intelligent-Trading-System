@@ -204,27 +204,29 @@ class StationHistoryStore:
             in_window: list[dict[str, Any]] = []
             for item in filtered:
                 raw_ts = item.get("created_at")
-                if isinstance(raw_ts, str):
-                    try:
-                        parsed = datetime.fromisoformat(raw_ts)
-                        if parsed.tzinfo is None:
-                            parsed = parsed.replace(tzinfo=UTC)
-                    except ValueError:
-                        parsed = None
-                    if parsed is not None and parsed < cutoff:
-                        continue
+                if not isinstance(raw_ts, str):
+                    continue
+                try:
+                    parsed = datetime.fromisoformat(raw_ts)
+                except ValueError:
+                    continue
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                if parsed < cutoff:
+                    continue
                 in_window.append(item)
             filtered = in_window
         return filtered[-window:] if window > 0 else filtered
 
-    def human_override_summary(
+    def _build_override_summary(
         self,
+        records: list[dict[str, Any]],
         *,
-        window: int = 100,
-        window_days: int = 30,
+        chain_valid: bool,
+        window: int,
+        window_days: int,
+        server_time_utc: str | None = None,
     ) -> dict[str, Any]:
-        """Return rolling override rate, governance state (NORMAL/LIMIT/BLOCK), and chain validity."""
-        chain_valid, records = self.verify_human_override_chain()
         recent = self._filter_override_window(records, window=window, window_days=window_days)
         sample_count = len(recent)
         override_count = sum(
@@ -243,8 +245,57 @@ class StationHistoryStore:
             "sample_count": sample_count,
             "override_count": override_count,
             "chain_valid": chain_valid,
-            "server_time_utc": _utc_now(),
+            "server_time_utc": server_time_utc or _utc_now(),
         }
+
+    def _write_override_record_locked(
+        self,
+        *,
+        path: Path,
+        existing: list[dict[str, Any]],
+        decision: str,
+        strategy_id: str,
+        symbol: str,
+        reason: str,
+        signal_id: str | None,
+        emergency: bool,
+        operator_id: str | None,
+    ) -> dict[str, Any]:
+        prev_hash = str(existing[-1]["entry_hash"]) if existing else GENESIS_OVERRIDE_HASH
+        record: dict[str, Any] = {
+            "record_id": f"override-{uuid4().hex[:12]}",
+            "created_at": _utc_now(),
+            "decision": decision,
+            "signal_id": signal_id,
+            "strategy_id": strategy_id,
+            "symbol": symbol,
+            "reason": reason[:256],
+            "emergency": bool(emergency),
+            "operator_id": operator_id,
+            "prev_hash": prev_hash,
+        }
+        record["entry_hash"] = self._compute_override_hash(record)
+        line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return record
+
+    def human_override_summary(
+        self,
+        *,
+        window: int = 100,
+        window_days: int = 30,
+    ) -> dict[str, Any]:
+        """Return rolling override rate, governance state (NORMAL/LIMIT/BLOCK), and chain validity."""
+        chain_valid, records = self.verify_human_override_chain()
+        return self._build_override_summary(
+            records,
+            chain_valid=chain_valid,
+            window=window,
+            window_days=window_days,
+        )
 
     def append_human_override(
         self,
@@ -266,46 +317,98 @@ class StationHistoryStore:
             chain_valid, existing = self.verify_human_override_chain()
             if not chain_valid:
                 raise ValueError("human_overrides.jsonl hash chain is corrupted; refusing append")
-            prev_hash = str(existing[-1]["entry_hash"]) if existing else GENESIS_OVERRIDE_HASH
-            record: dict[str, Any] = {
-                "record_id": f"override-{uuid4().hex[:12]}",
-                "created_at": _utc_now(),
-                "decision": decision,
-                "signal_id": signal_id,
-                "strategy_id": strategy_id,
-                "symbol": symbol,
-                "reason": reason[:256],
-                "emergency": bool(emergency),
-                "operator_id": operator_id,
-                "prev_hash": prev_hash,
-            }
-            record["entry_hash"] = self._compute_override_hash(record)
-            line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(line)
-                handle.flush()
-                os.fsync(handle.fileno())
+            record = self._write_override_record_locked(
+                path=path,
+                existing=existing,
+                decision=decision,
+                strategy_id=strategy_id,
+                symbol=symbol,
+                reason=reason,
+                signal_id=signal_id,
+                emergency=emergency,
+                operator_id=operator_id,
+            )
             records = [*existing, record]
 
-        recent = self._filter_override_window(records, window=window, window_days=window_days)
-        sample_count = len(recent)
-        override_count = sum(
-            1
-            for item in recent
-            if str(item.get("decision", "")).lower() in {"overridden", "rejected"}
+        return self._build_override_summary(
+            records,
+            chain_valid=chain_valid,
+            window=window,
+            window_days=window_days,
+            server_time_utc=record["created_at"],
         )
-        override_rate = override_count / sample_count if sample_count > 0 else 0.0
-        governance_state = classify_override_governance(override_rate, sample_count)
-        return {
-            "entry_hash": record["entry_hash"],
-            "prev_hash": record["prev_hash"],
-            "override_rate": round(override_rate, 6),
-            "governance_state": governance_state,
-            "sample_count": sample_count,
-            "override_count": override_count,
-            "chain_valid": chain_valid,
-            "server_time_utc": record["created_at"],
-        }
+
+    def append_human_override_checked(
+        self,
+        *,
+        decision: str,
+        strategy_id: str,
+        symbol: str,
+        reason: str,
+        signal_id: str | None = None,
+        emergency: bool = False,
+        operator_id: str | None = None,
+        window: int = 100,
+        window_days: int = 30,
+    ) -> tuple[dict[str, Any], int]:
+        """Atomically verify hash chain + BLOCK ceiling and append under ``_io_lock``."""
+        path = self.base_dir / "human_overrides.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self._io_lock:
+            chain_valid, existing = self.verify_human_override_chain()
+            current = self._build_override_summary(
+                existing,
+                chain_valid=chain_valid,
+                window=window,
+                window_days=window_days,
+            )
+            if not chain_valid:
+                return (
+                    {
+                        **current,
+                        "chain_valid": False,
+                        "error": "human_overrides.jsonl hash chain is corrupted; refusing append",
+                    },
+                    409,
+                )
+            if (
+                current["governance_state"] == "BLOCK"
+                and not emergency
+                and decision in {"overridden", "rejected"}
+            ):
+                return (
+                    {
+                        **current,
+                        "error": (
+                            "Human override rate exceeds 15% BLOCK ceiling; "
+                            "non-emergency overrides are rejected."
+                        ),
+                    },
+                    409,
+                )
+            record = self._write_override_record_locked(
+                path=path,
+                existing=existing,
+                decision=decision,
+                strategy_id=strategy_id,
+                symbol=symbol,
+                reason=reason,
+                signal_id=signal_id,
+                emergency=emergency,
+                operator_id=operator_id,
+            )
+            records = [*existing, record]
+
+        return (
+            self._build_override_summary(
+                records,
+                chain_valid=True,
+                window=window,
+                window_days=window_days,
+                server_time_utc=record["created_at"],
+            ),
+            200,
+        )
 
     def list_human_overrides(self, limit: int = 50) -> list[dict[str, Any]]:
         return self._list("human_overrides", limit=limit)

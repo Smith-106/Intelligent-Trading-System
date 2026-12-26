@@ -210,8 +210,8 @@ class TestHistoryStore30dWindowFsyncAndFailClosed:
         filtered = StationHistoryStore._filter_override_window(
             sample_records, window=10, window_days=30
         )
-        assert len(filtered) == 4
-        assert all(item["created_at"] != old_iso for item in filtered)
+        assert len(filtered) == 2
+        assert [item["created_at"] for item in filtered] == [recent_iso, naive_recent_iso]
 
         # window_days=0 disables calendar cutoff; window=0 disables tail cap
         unfiltered = StationHistoryStore._filter_override_window(

@@ -1082,6 +1082,10 @@ def run(
         quantflow run --mode paper --strategy trend_following,mean_reversion
         quantflow run --mode paper --symbols BTC/USDT,ETH/USDT
     """
+    from quantflow.common.promotion_governance import (
+        BlueGreenHandoverPlan,
+        HysteresisRollbackPolicy,
+    )
     from quantflow.monitoring.sink import create_default_sink
     from quantflow.trading.session import TradingSession
 
@@ -1122,6 +1126,17 @@ def run(
         initial_capital=capital,
         monitoring_sink=create_default_sink(),
     )
+    if hasattr(session, "configure_canary_governance"):
+        session.configure_canary_governance(
+            rollback_policy=HysteresisRollbackPolicy(),
+            handover_plan=BlueGreenHandoverPlan(
+                blue_session_id="shadow-baseline",
+                green_session_id=f"cli-{mode}",
+                symbol_scope=tuple(symbol_list),
+                notional_cap_usd=float(capital),
+                reconciled_before_cutover=(mode != "live"),
+            ),
+        )
 
     async def _run_session() -> None:
         try:
@@ -1876,11 +1891,37 @@ def status() -> None:
     table.add_row("Indicators", f"Ready ({len(FACTOR_NAMES)} factors)")
     # REV-024: hardcoded list went stale as strategies were added — read the
     # live catalog instead.
+    from quantflow.common.promotion_governance import load_algorithm_inventory
+    from quantflow.common.sre_governance import (
+        ErrorBudgetPolicy,
+        ErrorBudgetSnapshot,
+        RehearsalDrillReceipt,
+    )
     from quantflow.strategy.catalog import get_strategy_definitions
 
+    inventory = load_algorithm_inventory()
+    eb_decision = ErrorBudgetPolicy().evaluate(ErrorBudgetSnapshot())
+    drill_receipt = RehearsalDrillReceipt(
+        drill_type="kill_switch_quarterly",
+        executed_at_utc="",
+        operator_id="unassigned",
+        passed=False,
+        recovery_seconds=0.0,
+        notes="pending_quarterly_drill",
+    )
+
     table.add_row("Strategies", ", ".join(sorted(get_strategy_definitions())))
+    table.add_row("Algo Inventory", f"{len(inventory)} registered (RTS 6)")
     table.add_row("Validation", "CPCV + DSR + PBO + WFO + Gate")
     table.add_row("Risk Engine", "Kelly + VaR/CVaR + Drawdown")
+    table.add_row(
+        "Error Budget",
+        f"{eb_decision.tier.value} ({eb_decision.remaining_pct:.1f}% remaining)",
+    )
+    table.add_row(
+        "DR Drill",
+        f"{drill_receipt.drill_type} ({'PASS' if drill_receipt.passed else 'PENDING'})",
+    )
     table.add_row("Paper Trade", "Ready (PaperGateway)")
     table.add_row("OKX Gateway", "Ready (CCXT async + reconnect)")
     table.add_row("Kill Switch", "Ready")

@@ -83,7 +83,7 @@ class OpenInterestFeatures:
     """
 
     def compute(self, oi: pd.DataFrame) -> pd.DataFrame:
-        if oi.empty:
+        if oi.empty or ("oi_usd" not in oi.columns and "open_interest_usd" not in oi.columns):
             return pd.DataFrame()
         cols = [
             c
@@ -96,8 +96,8 @@ class OpenInterestFeatures:
         usd_col = "oi_usd" if "oi_usd" in df.columns else "open_interest_usd"
         canonical_usd = pd.to_numeric(df[usd_col], errors="coerce").astype("float64")
         # pct_change(1/3) are causal (current vs past) — no future data.
-        df["oi_change_1"] = canonical_usd.pct_change(1)
-        df["oi_change_3"] = canonical_usd.pct_change(3)
+        df["oi_change_1"] = canonical_usd.pct_change(1).replace([np.inf, -np.inf], np.nan)
+        df["oi_change_3"] = canonical_usd.pct_change(3).replace([np.inf, -np.inf], np.nan)
         if "open_interest" in df.columns:
             oi_num = pd.to_numeric(df["open_interest"], errors="coerce").astype("float64")
             valid_denom = oi_num.where(np.isfinite(oi_num) & (oi_num > 0.0))

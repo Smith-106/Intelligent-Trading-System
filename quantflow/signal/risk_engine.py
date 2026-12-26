@@ -149,6 +149,11 @@ class RiskEngine:
         policy = self._sleeve_registry.resolve(strategy_id)
         return policy.sleeve_id if policy is not None else None
 
+    @property
+    def current_cvar_95(self) -> float | None:
+        """Return cached historical CVaR (negative loss fraction) when available."""
+        return self._var_cache_cvar if self._var_cache_len >= 0 else None
+
     def repair_notional_for_cvar(
         self,
         *,
@@ -420,6 +425,7 @@ class RiskEngine:
                 self.resolve_sleeve(c) == sleeve for c in pos_constituents
             ):
                 sleeve_abs += abs_notion
+        seen_order_ids: frozenset[str] = frozenset()
         if pending:
             if not all(math.isfinite(v) for v in pending.by_symbol.values()) or not all(
                 math.isfinite(v) for v in pending.by_strategy.values()
@@ -431,7 +437,12 @@ class RiskEngine:
                 )
             pend_sum = float(sum(v for v in pending.by_symbol.values() if v > 0))
             gross += pend_sum
-            net += delta_sign * pend_sum
+            net += (
+                float(pending.signed_total)
+                if pending.signed_total is not None
+                else delta_sign * pend_sum
+            )
+            seen_order_ids = pending.order_ids
             for p_sid, p_val in pending.by_strategy.items():
                 if p_val <= 0:
                     continue
@@ -443,11 +454,13 @@ class RiskEngine:
                 ):
                     sleeve_abs += float(p_val)
         if self._reservation_ledger is not None:
-            ledger_total = float(self._reservation_ledger.total_notional())
-            gross += ledger_total
-            net += delta_sign * ledger_total
-            if sleeve is not None:
-                sleeve_abs += float(self._reservation_ledger.sleeve_notional(sleeve))
+            for entry in self._reservation_ledger.entries():
+                if entry.order_id in seen_order_ids:
+                    continue
+                gross += entry.notional_usd
+                net += entry.direction * entry.notional_usd
+                if sleeve is not None and entry.sleeve_id == sleeve:
+                    sleeve_abs += entry.notional_usd
 
         # Proposed add: use strength as fraction of equity when size unknown.
         strength = min(max(raw_strength, 0.0), 1.0)

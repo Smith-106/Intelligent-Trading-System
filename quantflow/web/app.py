@@ -469,11 +469,14 @@ async def _session_override(request: web.Request) -> web.Response:
     except ValueError as exc:
         return _error_response(exc)
     operator_id = manager.current_operator_id()
-    result, status = await asyncio.to_thread(
-        service.record_human_override,
-        req,
-        operator_id=operator_id,
-    )
+    try:
+        result, status = await asyncio.to_thread(
+            service.record_human_override,
+            req,
+            operator_id=operator_id,
+        )
+    except ValueError as exc:
+        return _error_response(exc, status=409)
     return web.json_response(result, status=status)
 
 

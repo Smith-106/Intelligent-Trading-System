@@ -41,6 +41,16 @@ logger = logging.getLogger(__name__)
 SignalFunction = Callable[..., tuple[pd.Series, pd.Series]]
 
 
+def _infer_bar_hours(index: pd.Index, annualize_factor: int) -> float:
+    """Infer bar duration in hours from a DatetimeIndex or fallback annualize_factor."""
+    if isinstance(index, pd.DatetimeIndex) and len(index) >= 2:
+        deltas = index.to_series().diff().dropna().dt.total_seconds()
+        positive = deltas[deltas > 0.0]
+        if not positive.empty:
+            return float(positive.median()) / 3600.0
+    return 8760.0 / max(float(annualize_factor), 1.0)
+
+
 def validation_gate(
     close: pd.Series,
     entries: pd.Series,
@@ -161,12 +171,31 @@ def validation_gate(
         results["checks"]["dsr"] = {"passed": False, "reason": "no finite oos_sharpe"}
         return results
     best_oos_sharpe = float(np.nanmax(oos_sharpes))
-    close_rets = (
-        close.pct_change().replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
+    bar_hours = _infer_bar_hours(close.index, annualize_factor)
+    abs_funding_drag_per_bar = (
+        0.0
+        if funding_rates is not None or assumed_abs_funding_per_8h <= 0.0
+        else float(assumed_abs_funding_per_8h) * (bar_hours / 8.0)
     )
-    if close_rets.size >= 4 and float(np.std(close_rets, ddof=1)) > 0.0:
-        ret_skew = float(stats.skew(close_rets, bias=False))
-        ret_excess_kurtosis = float(stats.kurtosis(close_rets, fisher=True, bias=False))
+    strategy_bt = BacktestEngine().run_backtest(
+        close,
+        entries,
+        exits,
+        initial_capital=initial_capital,
+        fee=fee,
+        slippage=slippage,
+        funding_rates=funding_rates,
+        funding_abs_drag_per_bar=abs_funding_drag_per_bar,
+    )
+    strat_rets = (
+        strategy_bt.equity_curve.pct_change()
+        .replace([np.inf, -np.inf], np.nan)
+        .dropna()
+        .to_numpy(dtype=float)
+    )
+    if strat_rets.size >= 4 and float(np.std(strat_rets, ddof=1)) > 0.0:
+        ret_skew = float(stats.skew(strat_rets, bias=False))
+        ret_excess_kurtosis = float(stats.kurtosis(strat_rets, fisher=True, bias=False))
     else:
         ret_skew = 0.0
         ret_excess_kurtosis = 0.0
@@ -295,27 +324,9 @@ def validation_gate(
 
     # Step 4 (Optional): Model-5 Benchmark Excess Gate (net of fee/slippage/funding/compute/latency/IS)
     if benchmark_close is not None:
-        eff_funding_rates = (
-            funding_rates
-            if funding_rates is not None
-            else (
-                pd.Series(float(assumed_abs_funding_per_8h), index=close.index, dtype=float)
-                if assumed_abs_funding_per_8h > 0.0
-                else None
-            )
-        )
-        bt = BacktestEngine().run_backtest(
-            close,
-            entries,
-            exits,
-            initial_capital=initial_capital,
-            fee=fee,
-            slippage=slippage,
-            funding_rates=eff_funding_rates,
-        )
         bh_eq = buy_hold_equity_from_close(benchmark_close)
         excess_rep = excess_vs_benchmark(
-            bt.equity_curve,
+            strategy_bt.equity_curve,
             bh_eq,
             label=strategy_id or "strategy",
             benchmark_label="BENCHMARK_HODL",

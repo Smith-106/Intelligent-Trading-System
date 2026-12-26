@@ -132,6 +132,7 @@ class BacktestEngine:
         fill_timing: FillTiming | str = FillTiming.NEXT_OPEN,
         slippage: float = 0.0,
         funding_rates: pd.Series | None = None,
+        funding_abs_drag_per_bar: float = 0.0,
         volumes: pd.Series | None = None,
         max_participation_rate: float | None = None,
         compute_is: bool = False,
@@ -203,6 +204,7 @@ class BacktestEngine:
 
         fee_rate = max(0.0, float(fee))
         slip_rate = max(0.0, float(slippage))
+        abs_funding_drag = max(0.0, float(funding_abs_drag_per_bar))
         cost_rate = fee_rate + slip_rate
 
         equity = np.full(n, initial_capital, dtype=float)
@@ -265,6 +267,10 @@ class BacktestEngine:
                         )
                         accrued_funding += f_delta
                         total_funding_pnl += f_delta
+                    if abs_funding_drag > 0.0:
+                        drag_delta = -(units * float(close_values[i])) * abs_funding_drag
+                        accrued_funding += drag_delta
+                        total_funding_pnl += drag_delta
                     mtm = _mtm_equity(
                         entry_dir=entry_dir,
                         reserved_cash=reserved_cash,

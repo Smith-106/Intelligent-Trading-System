@@ -716,6 +716,27 @@ class OKXGateway(GatewayBase):
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 16.0)
 
+    async def fetch_time(self) -> int | None:
+        """Fetch exchange server time in epoch milliseconds without double health counting.
+
+        Does NOT call ``_health_record_*`` so ``ExchangeHealthMonitor.probe_half_open``
+        remains the sole health accountant during HALF_OPEN recovery probes.
+        """
+        if not self._connected or not self._exchange:
+            raise GatewayError("OKX gateway not connected")
+        try:
+            raw = await asyncio.wait_for(self._exchange.fetch_time(), timeout=CALL_TIMEOUT)
+        except TimeoutError as e:
+            raise GatewayError("OKX fetch_time timed out") from e
+        except Exception as e:
+            raise GatewayError(f"OKX fetch_time failed: {_safe_error(e)}") from e
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0.0:
+            return None
+        return round(val * 1000.0) if val < 1e11 else round(val)
+
     @property
     def is_connected(self) -> bool:
         return self._connected

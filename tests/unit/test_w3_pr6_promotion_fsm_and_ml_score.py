@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from quantflow.common.drift_protocol import FallbackAction
+from quantflow.common.promotion_governance import DualHumanApproval, sign_human_approval
 from quantflow.strategy.model_registry import (
     STATUS_LIVE,
     STATUS_PAPER,
@@ -99,20 +100,53 @@ class TestPromotionGateFSM:
         assert len(failed.reasons) == 5
 
     def test_stage_2_to_3_all_guards_and_mid_soak_retryable(self) -> None:
-        valid_approval = HumanLiveApproval(
+        hmac_key = "w3-pr6-promotion-hmac-key"
+        ts = "2026-12-26T00:00:00Z"
+        legacy_single = HumanLiveApproval(
             approved_by="ops-lead",
             approval_signature="hmac-sha256:" + "a" * 64,
             notional_cap_usd=25_000.0,
-            approved_at="2026-12-26T00:00:00Z",
+            approved_at=ts,
         )
-        assert valid_approval.validate() == []
-        assert valid_approval.to_dict()["notional_cap_usd"] == 25_000.0
+        assert legacy_single.validate() == []
+        assert legacy_single.to_dict()["notional_cap_usd"] == 25_000.0
+
+        # Single regex-only HumanLiveApproval MUST be rejected fail-closed
+        single_rejected = PromotionGateFSM.evaluate_stage_2_to_3(
+            paper_readiness_passed=True,
+            human_approval=legacy_single,
+        )
+        assert single_rejected.allowed is False
+        assert any("DualHumanApproval" in r for r in single_rejected.reasons)
+
+        valid_approval = DualHumanApproval(
+            model_id="m-fsm",
+            notional_cap_usd=25_000.0,
+            primary=sign_human_approval(
+                model_id="m-fsm",
+                notional_cap_usd=25_000.0,
+                approver_id="ops-lead",
+                role="ops_lead",
+                signed_at_utc=ts,
+                hmac_key=hmac_key,
+            ),
+            secondary=sign_human_approval(
+                model_id="m-fsm",
+                notional_cap_usd=25_000.0,
+                approver_id="risk-officer",
+                role="risk_officer",
+                signed_at_utc=ts,
+                hmac_key=hmac_key,
+            ),
+        )
 
         ok = PromotionGateFSM.evaluate_stage_2_to_3(
             paper_readiness_passed=True,
             implementation_shortfall_pct=18.5,
             max_psi=0.08,
             human_approval=valid_approval,
+            approval_hmac_key=hmac_key,
+            expected_model_id="m-fsm",
             override_rate=0.04,
             override_sample_count=30,
         )
@@ -124,6 +158,7 @@ class TestPromotionGateFSM:
             paper_readiness_passed=False,
             paper_readiness_reasons=("paper_days=3 < 7",),
             human_approval=valid_approval,
+            approval_hmac_key=hmac_key,
         )
         assert mid_soak_custom.allowed is False
         assert mid_soak_custom.to_stage == PromotionStage.STAGE_2_SHADOW
@@ -139,7 +174,7 @@ class TestPromotionGateFSM:
         assert mid_soak_default.allowed is False
         assert mid_soak_default.retryable is True
         assert any("soak" in r for r in mid_soak_default.reasons)
-        assert any("human_approval" in r for r in mid_soak_default.reasons)
+        assert any("DualHumanApproval" in r for r in mid_soak_default.reasons)
 
         # Invalid approval, IS > 50%, PSI >= 0.20, Override > 8%, AI bypass lane
         bad_approval = HumanLiveApproval(
@@ -159,7 +194,7 @@ class TestPromotionGateFSM:
         assert blocked.allowed is False
         assert blocked.to_stage == PromotionStage.STAGE_2_SHADOW
         assert blocked.retryable is False
-        assert len(blocked.reasons) == 7
+        assert len(blocked.reasons) == 8
 
         # Optional human approval disabled succeeds when other checks pass
         optional_ok = PromotionGateFSM.evaluate_stage_2_to_3(
@@ -235,22 +270,40 @@ class TestModelRegistryPromotionAndRollback:
 
         # Missing human approval keeps candidate in STAGE_2_SHADOW
         reg.attach_paper_evidence("m-soak", {"paper_days": 30, "fills": 40})
-        with pytest.raises(ModelRegistryError, match="human_approval"):
+        with pytest.raises(ModelRegistryError, match="DualHumanApproval"):
             reg.promote_to_live("m-soak")
         still_shadow = reg.get("m-soak")
         assert still_shadow is not None
         assert still_shadow["status"] == STATUS_PAPER
 
         # Override rate > 8% blocks promotion while keeping STAGE_2_SHADOW
-        approval = HumanLiveApproval(
-            approved_by="risk-officer",
-            approval_signature="ed25519:" + "b" * 64,
+        hmac_key = "soak-dual-approval-key"
+        ts = "2026-12-26T00:00:00Z"
+        approval = DualHumanApproval(
+            model_id="m-soak",
             notional_cap_usd=10_000.0,
+            primary=sign_human_approval(
+                model_id="m-soak",
+                notional_cap_usd=10_000.0,
+                approver_id="risk-officer",
+                role="risk_officer",
+                signed_at_utc=ts,
+                hmac_key=hmac_key,
+            ),
+            secondary=sign_human_approval(
+                model_id="m-soak",
+                notional_cap_usd=10_000.0,
+                approver_id="ops-lead",
+                role="ops_lead",
+                signed_at_utc=ts,
+                hmac_key=hmac_key,
+            ),
         )
         with pytest.raises(ModelRegistryError, match="Override Rate"):
             reg.promote_to_live(
                 "m-soak",
                 human_approval=approval,
+                approval_hmac_key=hmac_key,
                 override_rate=0.11,
                 override_sample_count=25,
             )
@@ -259,6 +312,7 @@ class TestModelRegistryPromotionAndRollback:
         live = reg.promote_to_live(
             "m-soak",
             human_approval=approval,
+            approval_hmac_key=hmac_key,
             override_rate=0.05,
             override_sample_count=25,
             implementation_shortfall_pct=15.0,
@@ -266,7 +320,7 @@ class TestModelRegistryPromotionAndRollback:
         )
         assert live["status"] == STATUS_LIVE
         assert live["promotion_stage"] == PromotionStage.STAGE_3_CANARY_LIVE.value
-        assert live["human_approval"]["approved_by"] == "risk-officer"
+        assert live["human_approval"]["primary"]["approver_id"] == "risk-officer"
 
         # No-op rollback check keeps model live
         unchanged = reg.retire_on_rollback("m-soak")

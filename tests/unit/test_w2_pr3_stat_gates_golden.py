@@ -502,14 +502,15 @@ class TestPurgedWFOInFoldIAFAndModel5Gate:
                 sharpe_ratio=2.0,
             )
             bench_flat = pd.Series(np.full(100, 100.0), index=idx)
-            # Use 300 bars so MinTRL for SR=2.0 (~172 bars) passes
-            idx300 = pd.date_range("2024-01-01", periods=300, freq="D")
-            c300 = pd.Series(np.linspace(100.0, 180.0, 300), index=idx300)
+            # Use 400 bars so MinTRL for SR=2.0 (~330 bars with real strategy-return
+            # entry/exit fee+slippage skew and excess kurtosis) passes.
+            idx300 = pd.date_range("2024-01-01", periods=400, freq="D")
+            c300 = pd.Series(np.linspace(100.0, 180.0, 400), index=idx300)
             e300 = pd.Series(False, index=idx300)
             x300 = pd.Series(False, index=idx300)
             e300.iloc[0] = True
-            x300.iloc[290] = True
-            b300 = pd.Series(np.full(300, 100.0), index=idx300)
+            x300.iloc[390] = True
+            b300 = pd.Series(np.full(400, 100.0), index=idx300)
 
             g_go = validation_gate(
                 c300,

@@ -14,13 +14,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from quantflow.common.drift_protocol import FallbackAction, ModelArtifactManifest
+from quantflow.common.ml_governance import EsmaRecalibrationGuard, RecalibrationRecord
+from quantflow.common.promotion_governance import DualHumanApproval
 from quantflow.strategy.validation.cost_fidelity import (
     CostFidelityError,
     assert_promotion_cost_ready,
@@ -70,10 +73,12 @@ class ModelRegistry:
         *,
         paper_readiness: PaperReadinessConfig | Mapping[str, Any] | None = None,
         require_human_approval: bool = True,
+        approval_hmac_key: str | None = None,
     ) -> None:
         self._dir = Path(registry_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
         self._require_human_approval = bool(require_human_approval)
+        self._approval_hmac_key = approval_hmac_key
         if isinstance(paper_readiness, PaperReadinessConfig):
             self._paper_readiness = paper_readiness
         elif isinstance(paper_readiness, Mapping):
@@ -181,12 +186,16 @@ class ModelRegistry:
         model_id: str,
         *,
         paper_evidence: Mapping[str, Any] | None = None,
-        human_approval: HumanLiveApproval | None = None,
+        human_approval: HumanLiveApproval | DualHumanApproval | None = None,
+        approval_hmac_key: str | None = None,
         require_human_approval: bool | None = None,
         override_rate: float = 0.0,
         override_sample_count: int = 0,
         implementation_shortfall_pct: float | None = None,
         max_psi: float | None = None,
+        recalibration_records: Sequence[RecalibrationRecord] = (),
+        recalibration_now_ms: int | None = None,
+        recalibration_guard: EsmaRecalibrationGuard | None = None,
     ) -> dict[str, Any]:
         """Promote a paper model to canary live (requires intact paper registration).
 
@@ -252,15 +261,29 @@ class ModelRegistry:
             if require_human_approval is None
             else bool(require_human_approval)
         )
+        effective_hmac_key = (
+            approval_hmac_key
+            if approval_hmac_key is not None
+            else (
+                self._approval_hmac_key
+                if self._approval_hmac_key is not None
+                else os.environ.get("QUANTFLOW_APPROVAL_HMAC_KEY")
+            )
+        )
         fsm_result = PromotionGateFSM.evaluate_stage_2_to_3(
             paper_readiness_passed=True,
             implementation_shortfall_pct=implementation_shortfall_pct,
             max_psi=max_psi,
             human_approval=human_approval,
+            approval_hmac_key=effective_hmac_key,
+            expected_model_id=model_id,
             require_human_approval=enforce_human,
             override_rate=override_rate,
             override_sample_count=override_sample_count,
             ai_bypass_lane=False,
+            recalibration_records=recalibration_records,
+            recalibration_now_ms=recalibration_now_ms,
+            recalibration_guard=recalibration_guard,
         )
         if not fsm_result.allowed:
             reason = "promotion gate (STAGE_2_SHADOW -> STAGE_3_CANARY_LIVE): " + "; ".join(

@@ -446,6 +446,10 @@ class PaperGateway(GatewayBase):
             strategy_id=existing.strategy_id or strategy_id,
         )
 
+    async def fetch_time(self) -> int | None:
+        """Return simulated exchange server time in epoch milliseconds."""
+        return self._clock.now_ms()
+
     @property
     def is_connected(self) -> bool:
         return True

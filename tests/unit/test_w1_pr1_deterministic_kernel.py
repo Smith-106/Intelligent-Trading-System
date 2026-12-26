@@ -424,7 +424,7 @@ class TestComponentClockAndDecimalWiring:
         assert res_crit is not None and res_crit.status == ClockDriftStatus.CANCEL_ONLY
         assert "clock_drift" in session._risk_pauses.reasons
 
-        # Gateway without fetch_time, falling back to _exchange.fetch_time
+        # Gateway without public fetch_time must NOT tunnel into private _exchange
         class _InnerExchange:
             async def fetch_time(self) -> int:
                 return 1_700_000_000_050
@@ -433,6 +433,12 @@ class TestComponentClockAndDecimalWiring:
             _exchange = _InnerExchange()
 
         session._execution._gateway = _WrapperGw()  # type: ignore[assignment]
+        assert await session.check_clock_drift() is None
+        assert "clock_drift" in session._risk_pauses.reasons
+
+        # Public gateway.fetch_time recovers cleanly
+        gw.ts_ms = 1_700_000_000_050
+        session._execution._gateway = gw  # type: ignore[assignment]
         res_recovered = await session.check_clock_drift()
         assert res_recovered is not None and res_recovered.status == ClockDriftStatus.OK
         assert "clock_drift" not in session._risk_pauses.reasons

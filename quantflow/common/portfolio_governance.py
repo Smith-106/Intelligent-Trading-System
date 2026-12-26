@@ -40,6 +40,7 @@ class PendingReservation:
     sleeve_id: str
     notional_usd: float
     reserved_at_ms: int
+    direction: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +64,9 @@ class SleeveRegistry:
     def register_policy(self, policy: SleevePolicy) -> None:
         self._policies[policy.sleeve_id] = policy
 
+    def has_policy(self, sleeve_id: str) -> bool:
+        return sleeve_id in self._policies
+
     def bind(self, strategy_id: str, sleeve_id: str) -> None:
         if sleeve_id not in self._policies:
             raise KeyError(f"Unknown sleeve_id: {sleeve_id!r}")
@@ -83,12 +87,70 @@ class PendingReservationLedger:
     def reserve(self, entry: PendingReservation) -> None:
         if not math.isfinite(entry.notional_usd) or entry.notional_usd <= 0.0:
             raise ValueError("notional_usd must be finite and > 0")
+        if entry.direction not in (-1, 1):
+            raise ValueError("direction must be -1 or 1")
         with self._lock:
+            if entry.order_id in self._entries:
+                raise ValueError(f"Duplicate pending reservation order_id: {entry.order_id!r}")
             self._entries[entry.order_id] = entry
 
     def release(self, order_id: str) -> PendingReservation | None:
         with self._lock:
             return self._entries.pop(order_id, None)
+
+    def rekey(self, old_order_id: str, new_order_id: str) -> PendingReservation | None:
+        if not new_order_id or old_order_id == new_order_id:
+            return None
+        with self._lock:
+            entry = self._entries.pop(old_order_id, None)
+            if entry is None:
+                return None
+            moved = PendingReservation(
+                order_id=new_order_id,
+                symbol=entry.symbol,
+                strategy_id=entry.strategy_id,
+                sleeve_id=entry.sleeve_id,
+                notional_usd=entry.notional_usd,
+                reserved_at_ms=entry.reserved_at_ms,
+                direction=entry.direction,
+            )
+            self._entries[new_order_id] = moved
+            return moved
+
+    def partial_update(
+        self, order_id: str, remaining_notional_usd: float
+    ) -> PendingReservation | None:
+        with self._lock:
+            entry = self._entries.get(order_id)
+            if entry is None:
+                return None
+            if not math.isfinite(remaining_notional_usd) or remaining_notional_usd <= 0.0:
+                return self._entries.pop(order_id, None)
+            updated = PendingReservation(
+                order_id=entry.order_id,
+                symbol=entry.symbol,
+                strategy_id=entry.strategy_id,
+                sleeve_id=entry.sleeve_id,
+                notional_usd=float(remaining_notional_usd),
+                reserved_at_ms=entry.reserved_at_ms,
+                direction=entry.direction,
+            )
+            self._entries[order_id] = updated
+            return updated
+
+    def clear(self) -> int:
+        with self._lock:
+            count = len(self._entries)
+            self._entries.clear()
+            return count
+
+    def entries(self) -> tuple[PendingReservation, ...]:
+        with self._lock:
+            return tuple(self._entries.values())
+
+    def order_ids(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._entries.keys())
 
     def sleeve_notional(self, sleeve_id: str) -> float:
         with self._lock:
@@ -101,6 +163,24 @@ class PendingReservationLedger:
     def total_notional(self) -> float:
         with self._lock:
             return sum(e.notional_usd for e in self._entries.values())
+
+    def signed_sleeve_notional(self, sleeve_id: str) -> float:
+        with self._lock:
+            return sum(
+                e.direction * e.notional_usd
+                for e in self._entries.values()
+                if e.sleeve_id == sleeve_id
+            )
+
+    def signed_symbol_notional(self, symbol: str) -> float:
+        with self._lock:
+            return sum(
+                e.direction * e.notional_usd for e in self._entries.values() if e.symbol == symbol
+            )
+
+    def signed_total_notional(self) -> float:
+        with self._lock:
+            return sum(e.direction * e.notional_usd for e in self._entries.values())
 
 
 @runtime_checkable

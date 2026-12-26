@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import os
 import weakref
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -442,9 +443,8 @@ class AppConfig(_StrictModel):
             if not self.state.audit_log_path.strip():
                 raise ValueError("Live mode requires a non-empty state.audit_log_path")
 
-    @model_validator(mode="after")
-    def _validate_live_safety(self) -> AppConfig:
-        """W1-PR4 / QI-W0: enforce mandatory safety controls when execution.mode is live."""
+    def _bind_parent_refs(self) -> None:
+        """Bind weak parent references on safety-critical nested configs."""
         parent_ref = _WeakParentRef(self)
         for child in (
             self.execution,
@@ -455,8 +455,29 @@ class AppConfig(_StrictModel):
             self.state,
         ):
             child._parent_app_ref = parent_ref
+
+    @model_validator(mode="after")
+    def _validate_live_safety(self) -> AppConfig:
+        """W1-PR4 / QI-W0: enforce mandatory safety controls when execution.mode is live."""
+        self._bind_parent_refs()
         self._check_live_safety()
         return self
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> AppConfig:
+        copied = super().__deepcopy__(memo)
+        copied._bind_parent_refs()
+        return copied
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> AppConfig:
+        copied = super().model_copy(update=update, deep=deep)
+        if deep:
+            copied._bind_parent_refs()
+        return copied
 
 
 _PACKAGE_ROOT = Path(__file__).resolve().parent.parent
