@@ -6,6 +6,15 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+## [1.0.0] — 2026-12-26
+
+> **首个正式版（GA）发布**（后端 `quantflow` `0.13.2 → 1.0.0`，前端 `quantflow-station` `0.5.0 → 1.0.0` 同步对齐 1.0.0）：建立在 `v0.13.2` 全量双 100% 覆盖率（25,597 stmts / 7,238 branches，3,761 tests）、零审查硬缺陷（独立双轴复核 `0 critical / 0 high`）与 Linux/Python 3.11 洁净环境双绿 CI 基线之上的软件工程正式里程碑。本版本坚持**非破坏性兼容**（保留 `DataConfig.redis_url` 兼容占位字段）并**完整保留 P3 实盘安全门禁与诚实状态声明**（实盘切流仍强制要求 28 天 `STAGE_2_SHADOW` 浸泡、OKX 沙箱联调、季度 KillSwitch 演练回执、蓝绿对账交接与密码学双人 HMAC 审批）。
+
+### Changed
+- **前后端正式版号同步至 `1.0.0`**：同步更新 `pyproject.toml`、`quantflow/__init__.py`、`frontend/package.json`、`frontend/package-lock.json`、`frontend/src/lib/generated/station-openapi.json`（73 schemas）及内置 Station 前端静态包 `quantflow/web/static/dist/`。
+- **非破坏性配置兼容承诺**：继续保留 `DataConfig.redis_url` 向后兼容占位字段（无运行时 Redis 连接），确保既有 `0.12.x` / `0.13.x` YAML 配置在 `ConfigDict(extra="forbid")` 下平滑升级至 `v1.0.0` 零破坏。
+- **正式版文档与发布标准定稿**：补齐 `docs/release/v1.0.0/` 完整 7 份发布文档（发布说明、升级指南、回滚计划、已知问题、测试报告、安全报告、发布标准）并更新 `README.md` 正式版入口链接。
+
 ## [0.13.2] — 2026-12-26
 
 > **双轴审查硬缺陷清零与治理不变量加固补丁版本**（后端 `0.13.1 → 0.13.2`，前端 Station 维持 `0.5.0` 独立 SemVer）：全面关闭 `v0.13.1` 独立双轴审查（Spec + Standards）发现的全部 11 项可执行硬缺陷（`STD-001..STD-008`、`SPEC-001`、`SPEC-004`、`SPEC-005`）及关联项 `STD-009` / `STD-010` 共享演练回执工厂；全仓保持双 100% 覆盖率（25,597 stmts / 7,238 branches，3,761 tests passed，0 新增 `# pragma:`）与 73 schemas OpenAPI→TS 契约同步。
