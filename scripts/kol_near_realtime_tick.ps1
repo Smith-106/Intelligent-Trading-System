@@ -3,7 +3,7 @@
 # Prerequisites: DiscordChatExporter (or other) already writing JSON under ExportDir.
 
 param(
-  [string]$RepoRoot = "C:\Users\niko\Desktop\智能交易系统",
+  [string]$RepoRoot = "C:\Users\niko\Desktop\dev\Intelligent-Trading-System",
   [string]$ExportDir = "data\kol_exports",
   [string]$SystemSide = "BTC/USDT=long",
   [switch]$SkipImages

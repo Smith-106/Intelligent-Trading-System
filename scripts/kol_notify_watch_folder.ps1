@@ -14,7 +14,7 @@
 #   any.other.name           →  pulls all channels in kol_channels.txt
 
 param(
-  [string]$RepoRoot = "C:\Users\niko\Desktop\智能交易系统",
+  [string]$RepoRoot = "C:\Users\niko\Desktop\dev\Intelligent-Trading-System",
   [string]$Inbox = "data\kol_notify_inbox",
   [string]$SystemSide = "BTC/USDT=long",
   [int]$PollMs = 1500,

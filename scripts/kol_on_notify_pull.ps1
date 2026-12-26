@@ -25,7 +25,7 @@
 # runs this script with -Once semantics (this script always one-shot).
 
 param(
-  [string]$RepoRoot = "C:\Users\niko\Desktop\智能交易系统",
+  [string]$RepoRoot = "C:\Users\niko\Desktop\dev\Intelligent-Trading-System",
   [string]$DceCli = "DiscordChatExporter.Cli",
   [string]$ChannelList = "scripts\kol_channels.txt",
   [string]$ExportDir = "data\kol_exports",

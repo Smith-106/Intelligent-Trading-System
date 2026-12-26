@@ -161,9 +161,9 @@ pip install -e ".[dev]"
 - Qoder 运行时统一使用 Claude 主模型，不切换/降级到其他后端。
 - 本机 NVIDIA NIM POST 端点经代理 `127.0.0.1:8756` 不可达；Agent/Ask 模式不要降级重试到 NIM，避免无效等待。
 
-### maestro hooks 补偿
-- Qoder 运行时不触发 maestro hooks（spec/delegate 等工作流钩子）。
-- 需手动执行补偿命令以保持工作流状态一致，例如 `spec load`、`delegate status` 等；具体命令约定见 `CLAUDE.md`。
+### evolve 工作流与记忆 Hook 补偿
+- 工作流与知识库已迁移至 `self-evolving-workflow`（`evolve` CLI，正式 Wiki 位于 `wiki/entries/`，`.workflow/` 保留只读归档）。
+- Qoder 等非三端宿主不触发 `evolve` 全局记忆 Hook，需手动执行检索与会话状态检查，例如 `evolve search "<query>" --mode context`、`evolve session list`、`evolve code search "<symbol>"`。
 
 ### 网络代理
 - 本机代理地址：`127.0.0.1:8756`。

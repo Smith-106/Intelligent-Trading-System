@@ -24,7 +24,7 @@
 # Task Scheduler: run with -Once every 2–5 minutes.
 
 param(
-  [string]$RepoRoot = "C:\Users\niko\Desktop\智能交易系统",
+  [string]$RepoRoot = "C:\Users\niko\Desktop\dev\Intelligent-Trading-System",
   [string]$DceCli = "DiscordChatExporter.Cli",  # or full path to .exe
   [string]$ChannelList = "scripts\kol_channels.txt",
   [string]$ExportDir = "data\kol_exports",
