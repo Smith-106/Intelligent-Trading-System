@@ -427,16 +427,19 @@ def test_schema_split_layout_validation_rounding_and_empty() -> None:
 
 
 def test_config_path_safe_rejects_absolute_and_parent_paths(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert resolve_config_path_safe(None).exists()
     assert resolve_config_path_safe("config/default.yaml").exists()
+    abs_secret = (tmp_path / "secret.yaml").resolve()
     with pytest.raises(ValueError, match="Absolute"):
-        resolve_config_path_safe(Path("C:/secret.yaml"))
+        resolve_config_path_safe(abs_secret)
     with pytest.raises(ValueError, match="Parent"):
         resolve_config_path_safe("../secret.yaml")
+    outside_path = (tmp_path / "outside.yaml").resolve()
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "resolve", lambda self, strict=False: Path("C:/outside.yaml"))
+        patch.setattr(Path, "resolve", lambda self, strict=False: outside_path)
         with pytest.raises(ValueError, match="escapes"):
             resolve_config_path_safe("safe.yaml")
     assert resolve_config_path_safe("nested/new.yaml").as_posix().endswith("nested/new.yaml")
@@ -470,6 +473,9 @@ def test_config_load_and_save_sanitized_nested_list(
     assert "***REDACTED***" not in out.read_text(encoding="utf-8")
     assert AppConfig.model_validate(load_config(out).model_dump())
     assert resolve_config_path(tmp_path / "missing.yaml") == tmp_path / "missing.yaml"
+    assert resolve_config_path("nonexistent_relative_config.yaml") == Path(
+        "nonexistent_relative_config.yaml"
+    )
 
 
 # ---------------------------------------------------------------------------

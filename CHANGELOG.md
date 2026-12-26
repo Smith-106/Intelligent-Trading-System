@@ -6,6 +6,19 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+## [0.13.1] — 2026-12-26
+
+> **Linux / Python 3.11 洁净环境 CI/Release 绿灯补丁版本**（后端 `0.13.0 → 0.13.1`，前端 Station 维持 `0.5.0` 独立 SemVer）：在不改写或删除历史标签 `v0.12.0` / `v0.13.0` 的前提下，清偿 `v0.13.0` 解除 Mypy 阻塞后首次在 Linux / Python 3.11 洁净环境暴露的 3 处跨平台测试失败、6 文件分支覆盖差异以及 `StationHistoryStore._read_tail_lines` 多块拼接边界缺陷；全仓维持双 100% 覆盖率（25,558 stmts / 7,214 branches，3,757 tests passed）并发布完整 GitHub Release 资产。
+
+### Fixed
+- **修复 `StationHistoryStore._read_tail_lines` 多块尾部拼接错位与首行丢失**：`quantflow/web/history.py` 将多块回读拼接修正为 `parts[-1] = parts[-1] + lines[0]` 与 `lines = parts + lines[1:]`（原实现误拼 `parts[0]` 并丢弃首个 64 KB 块之外的首行），同时移除循环内冗余 `if pos == 0: break`，消除 Python 3.11 下 `570->585` 分支覆盖缺口。
+- **消除 Python 3.11 `async with` 尾随 `if` 分支弧差异**：`quantflow/web/session_manager.py` 的 `events()` 与 `session_history()` 在 `async with self._lock:` 块末尾改用等价条件表达式，兼容 Python 3.11 与 3.14 的 `coverage.py` 字节码分支统计（0 `# pragma:` 新增）。
+- **修复 Linux / Python 3.11 无 Pillow 洁净环境的 3 处跨平台测试失败**：
+  - `tests/unit/test_common_coverage.py`：`test_config_path_safe_rejects_absolute_and_parent_paths` 改用跨平台 `(tmp_path / ...).resolve()` 绝对路径，并补充 `resolve_config_path` 不存在相对路径分支断言（补齐 `config.py:507->510, 526, 528, 540-541`）。
+  - `tests/unit/test_coverage_kol_discord_ocr.py`：`test_tesseract_success_mocked` 改为在 `sys.modules` 中同时 mock `pytesseract` 与 `PIL`/`PIL.Image`，不再依赖未安装的可选包 Pillow（补齐 `chart_ocr.py:123`）。
+  - `tests/unit/test_coverage_web_tail.py`：`test_append_rotate_oserror` 将 `Path.stat` monkeypatch 限定在 `monkeypatch.context()` 内，避免 Python 3.11 下 `Path.is_file()` 触发未恢复的补丁抛出 `OSError`。
+- **消除对本地 gitignored `data/` 目录的隐式覆盖率依赖**：在 `tests/unit/test_w1_pr4_branch_coverage_closure.py` 与 `tests/unit/test_coverage_web_tail.py` 中补充 `tmp_path` 自包含用例，覆盖 `DataStore.resolve_symbol` 共存分区告警（`store.py:478`）、`DataStore.symbol_summary` 旧分区非零回退（`store.py:532`）、`multi_tf` `include_candles=False`（`multi_tf.py:148->152`）及 `_read_tail_lines` 空文件与 >96 KB 跨块读（`history.py:570->585`）。
+
 ## [0.13.0] — 2026-12-26
 
 > **准机构北极星（QI-W0..QI-W3）生产接线收口与 CI/Release 绿灯大版本**（后端 `0.12.0 → 0.13.0`，前端 Station 维持 `0.5.0` 独立 SemVer）：修复 Linux/Python 3.11 洁净环境 Mypy 3 处报错，关闭 6 组 P1 架构与安全审计遗留项并全部接线至生产主路径；全仓维持 `branch = true` + `fail_under = 100` 双 100% 覆盖率（25,564 stmts / 7,220 branches，3,757 tests passed）与 73 schemas OpenAPI→TS 单源契约同步。

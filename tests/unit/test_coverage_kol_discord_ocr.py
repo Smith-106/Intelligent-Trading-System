@@ -155,27 +155,34 @@ class TestOcrImage:
         # warning (line-97 False branch) and return ("", "none")
         p = tmp_path / "img.png"
         p.write_bytes(b"x")
-        assert ocr_image(p, backend="auto") == ("", "none")
+        with patch.dict(sys.modules, {"pytesseract": None}):
+            assert ocr_image(p, backend="auto") == ("", "none")
 
     def test_tesseract_import_error(self, tmp_path: Path) -> None:
         # pytesseract not installed -> ImportError branch returns ("", "none")
         p = tmp_path / "img.png"
         p.write_bytes(b"x")
-        _text, used = ocr_image(p, backend="tesseract")
+        with patch.dict(sys.modules, {"pytesseract": None}):
+            _text, used = ocr_image(p, backend="tesseract")
         assert used == "none"
 
     def test_tesseract_success_mocked(self, tmp_path: Path) -> None:
-        from PIL import Image
-
-        img = Image.new("RGB", (4, 4), color="red")
         p = tmp_path / "img.png"
-        img.save(p)
+        p.write_bytes(b"\x89PNG\r\n\x1a\n")
+        fake_image_mod = MagicMock()
+        fake_image_mod.open.return_value = MagicMock()
+        fake_pil = MagicMock()
+        fake_pil.Image = fake_image_mod
         fake_pt = MagicMock()
         fake_pt.image_to_string.return_value = "  BTC/USDT 64000 long  "
-        with patch.dict(sys.modules, {"pytesseract": fake_pt}):
+        with patch.dict(
+            sys.modules,
+            {"pytesseract": fake_pt, "PIL": fake_pil, "PIL.Image": fake_image_mod},
+        ):
             text, used = ocr_image(p, backend="auto")
         assert text == "BTC/USDT 64000 long"
         assert used == "tesseract"
+        fake_image_mod.open.assert_called_once_with(p)
 
 
 # ---------------------------------------------------------------------------

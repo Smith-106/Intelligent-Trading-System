@@ -275,6 +275,22 @@ async def test_multi_tf_helpers_and_fanout() -> None:
     assert any(item.get("candles") for item in out["timeframes"])
     assert any(item.get("insufficient_data") for item in out["timeframes"])
 
+    # 1b) include_candles=False branch on non-empty derived frames (clean CI checkout)
+    with (
+        patch("quantflow.web.multi_tf.base_timeframe_for", return_value="1h"),
+        patch("quantflow.web.multi_tf.resample_ohlcv", return_value=base_df),
+    ):
+        out_no_candles = _analyze_symbol_frames(
+            fake_store,
+            "BTC/USDT",
+            ["1h"],
+            None,
+            None,
+            include_candles=False,
+        )
+    assert out_no_candles["partial"] is False
+    assert "candles" not in out_no_candles["timeframes"][0]
+
     # 2) multi_tf_analysis success + exception branches
     req = MultiTfRequest({"symbols": ["BTC/USDT", "ETH/USDT"], "timeframes": ["1h"]})
     fake_service = MagicMock()
@@ -396,11 +412,16 @@ def test_data_store_uncovered_branches(tmp_path: Path) -> None:
         assert store.get_last_meta_timestamp(long_sym, "funding_rate") is None
         assert store.resolve_symbol(long_sym) == long_sym
 
+        # 4b) resolve_symbol with coexisting partitions triggers priority warning (L478)
+        (tmp_path / "pq" / "COEXIST_USDT-OKX").mkdir(parents=True)
+        (tmp_path / "pq" / "COEXIST_USDT").mkdir(parents=True)
+        assert store.resolve_symbol("COEXIST/USDT") == "COEXIST_USDT-OKX"
+
         # 5) symbol_summary empty dir (exists, 0 parquet files)
         (tmp_path / "pq" / "EMPTY_SYM").mkdir(parents=True)
         assert store.symbol_summary("EMPTY_SYM") == {"rows": 0, "date_range": None, "breakdown": {}}
 
-        # 6) symbol_summary fallback query error AND fallback row[0]==0
+        # 6) symbol_summary fallback query error, row[0]==0, AND row[0]>0 (L532)
         store.save(
             pd.DataFrame({"timestamp": [1704067200000], "close": [100.0]}),
             "FALLBACK_SYM",
@@ -425,6 +446,18 @@ def test_data_store_uncovered_branches(tmp_path: Path) -> None:
             "rows": 0,
             "date_range": None,
             "breakdown": {},
+        }
+
+        fake_db_nonzero = MagicMock()
+        fake_db_nonzero.execute.side_effect = [
+            duckdb.InvalidInputException("no data_source"),
+            MagicMock(fetchone=MagicMock(return_value=(3, 1704067200000, 1704074400000))),
+        ]
+        store._db = fake_db_nonzero
+        assert store.symbol_summary("FALLBACK_SYM") == {
+            "rows": 3,
+            "date_range": (1704067200000, 1704074400000),
+            "breakdown": {"unknown": 3},
         }
         store._db = orig_db
 

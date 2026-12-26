@@ -574,13 +574,11 @@ class StationHistoryStore:
                 data = handle.read(read_size).decode("utf-8", errors="replace")
                 parts = data.split("\n")
                 if lines:
-                    # The leading partial of this chunk joins the trailing partial of the previous.
-                    parts[0] = parts[0] + lines[0]
-                    lines = parts[1:] + lines[1:]
+                    # The trailing partial of this earlier chunk joins the leading partial of the next.
+                    parts[-1] = parts[-1] + lines[0]
+                    lines = parts + lines[1:]
                 else:
                     lines = parts
-                if pos == 0:
-                    break
         # Drop a possible leading empty string from the split.
         if lines and lines[0] == "":
             lines = lines[1:]

@@ -380,9 +380,11 @@ class StationSessionManager:
             # immediately query see up-to-date results.
             if self._runtime is not None:
                 self._flush_pending_events(self._runtime)
-            active_session_id = session_id
-            if active_session_id is None and self._runtime is not None:
-                active_session_id = self._runtime.session_id
+            active_session_id = (
+                self._runtime.session_id
+                if session_id is None and self._runtime is not None
+                else session_id
+            )
         return {
             "items": self._history_store.list_session_events(
                 limit=limit,
@@ -392,9 +394,11 @@ class StationSessionManager:
 
     async def session_history(self, limit: int = 12) -> dict[str, Any]:
         async with self._lock:
-            live_session_id = None
-            if self._runtime is not None and not self._runtime.loop_task.done():
-                live_session_id = self._runtime.session_id
+            live_session_id = (
+                self._runtime.session_id
+                if self._runtime is not None and not self._runtime.loop_task.done()
+                else None
+            )
         items = [
             self._present_session_snapshot(item, live_session_id=live_session_id)
             for item in self._history_store.list_session_snapshots(limit=limit)

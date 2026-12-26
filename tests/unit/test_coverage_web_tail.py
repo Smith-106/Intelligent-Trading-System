@@ -53,11 +53,12 @@ class TestHistoryTail:
     def test_append_rotate_oserror(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """L170-171: path.stat() OSError → pass."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
-        monkeypatch.setattr(
-            "quantflow.web.history.Path.stat",
-            lambda self: (_ for _ in ()).throw(OSError("boom")),
-        )
-        store.append_session_event({"session_id": "s1", "event_type": "signal"})
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "quantflow.web.history.Path.stat",
+                lambda self: (_ for _ in ()).throw(OSError("boom")),
+            )
+            store.append_session_event({"session_id": "s1", "event_type": "signal"})
         assert (tmp_path / "h" / "session_events.jsonl").is_file()
 
     def test_list_missing_category(self, tmp_path: Path) -> None:
@@ -74,16 +75,24 @@ class TestHistoryTail:
         assert store.list_session_events(limit=5) == []
 
     def test_read_tail_multiple_chunks(self, tmp_path: Path) -> None:
-        """L269-291: multi-chunk tail read."""
+        """L269-291: multi-chunk tail read, empty file, and early-stop branch."""
         store = StationHistoryStore(base_dir=tmp_path / "h")
+        empty_path = tmp_path / "h" / "empty.jsonl"
+        empty_path.parent.mkdir(parents=True, exist_ok=True)
+        empty_path.write_bytes(b"")
+        assert store._read_tail_lines(empty_path, max_lines=10) == []
+
         path = tmp_path / "h" / "session_events.jsonl"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        lines = [json.dumps({"i": i}) for i in range(2000)]
+        # > 96 KB so 64 KB chunks exercise both multi-chunk join and early exit.
+        pad = "x" * 900
+        lines = [json.dumps({"i": i, "pad": pad}) for i in range(120)]
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        tail = store._read_tail_lines(path, max_lines=50)
-        assert len(tail) == 50
-        non_blank = [line for line in tail if line.strip()]
-        assert json.loads(non_blank[-1])["i"] == 1999
+        tail_small = store._read_tail_lines(path, max_lines=10)
+        assert len(tail_small) == 10
+        tail_all = store._read_tail_lines(path, max_lines=200)
+        non_blank = [line for line in tail_all if line.strip()]
+        assert len(non_blank) == 120
+        assert [json.loads(line)["i"] for line in non_blank] == list(range(120))
 
 
 # ------------------------------------------------------------------- security
