@@ -1895,20 +1895,13 @@ def status() -> None:
     from quantflow.common.sre_governance import (
         ErrorBudgetPolicy,
         ErrorBudgetSnapshot,
-        RehearsalDrillReceipt,
+        pending_quarterly_drill_receipt,
     )
     from quantflow.strategy.catalog import get_strategy_definitions
 
     inventory = load_algorithm_inventory()
-    eb_decision = ErrorBudgetPolicy().evaluate(ErrorBudgetSnapshot())
-    drill_receipt = RehearsalDrillReceipt(
-        drill_type="kill_switch_quarterly",
-        executed_at_utc="",
-        operator_id="unassigned",
-        passed=False,
-        recovery_seconds=0.0,
-        notes="pending_quarterly_drill",
-    )
+    eb_decision = ErrorBudgetPolicy().evaluate(ErrorBudgetSnapshot(downtime_minutes=0.0))
+    drill_receipt = pending_quarterly_drill_receipt()
 
     table.add_row("Strategies", ", ".join(sorted(get_strategy_definitions())))
     table.add_row("Algo Inventory", f"{len(inventory)} registered (RTS 6)")
@@ -1916,7 +1909,7 @@ def status() -> None:
     table.add_row("Risk Engine", "Kelly + VaR/CVaR + Drawdown")
     table.add_row(
         "Error Budget",
-        f"{eb_decision.tier.value} ({eb_decision.remaining_pct:.1f}% remaining)",
+        f"{eb_decision.tier.value} ({eb_decision.remaining_pct:.1f}% remaining; unmeasured downtime)",
     )
     table.add_row(
         "DR Drill",

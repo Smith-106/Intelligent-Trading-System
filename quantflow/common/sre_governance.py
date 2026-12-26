@@ -84,3 +84,15 @@ class RehearsalDrillReceipt:
     passed: bool
     recovery_seconds: float
     notes: str = ""
+
+
+def pending_quarterly_drill_receipt() -> RehearsalDrillReceipt:
+    """Return an honest pending receipt until a real quarterly KillSwitch drill runs."""
+    return RehearsalDrillReceipt(
+        drill_type="kill_switch_quarterly",
+        executed_at_utc="",
+        operator_id="unassigned",
+        passed=False,
+        recovery_seconds=0.0,
+        notes="pending_quarterly_drill",
+    )

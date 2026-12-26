@@ -6,6 +6,22 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+## [0.13.2] — 2026-12-26
+
+> **双轴审查硬缺陷清零与治理不变量加固补丁版本**（后端 `0.13.1 → 0.13.2`，前端 Station 维持 `0.5.0` 独立 SemVer）：全面关闭 `v0.13.1` 独立双轴审查（Spec + Standards）发现的全部 11 项可执行硬缺陷（`STD-001..STD-008`、`SPEC-001`、`SPEC-004`、`SPEC-005`）及关联项 `STD-009` / `STD-010` 共享演练回执工厂；全仓保持双 100% 覆盖率（25,597 stmts / 7,238 branches，3,761 tests passed，0 新增 `# pragma:`）与 73 schemas OpenAPI→TS 契约同步。
+
+### Fixed
+- **诚实 SRE Error Budget 遥测与共享待演练回执工厂（`STD-001` / `SPEC-004` / `STD-010`）**：`quantflow/web/service.py` 不再将离散告警计数 `error_events` 误传为 `ErrorBudgetSnapshot(downtime_minutes=...)`（防止 4 条日志误触 99.99% 30 天 SLO 的 4.32 分钟冻结线）；Station 与 `quantflow status` 统一使用 `ErrorBudgetSnapshot(downtime_minutes=0.0)` 并在 `reason` / 输出行显式标注 `telemetry=unmeasured_downtime`（`discrete_error_events` 单独展示），同时复用 `quantflow/common/sre_governance.py` 新增的 `pending_quarterly_drill_receipt()` 工厂（维持 `passed=False`）。
+- **预留账本碰撞防护、原子更新与组合策略敞口对齐（`STD-002` / `STD-003` / `STD-007`）**：
+  - `PendingReservationLedger` 新增单锁原子 `upsert()`，且 `rekey()` 在弹出旧键前先检查目标 `new_order_id` 碰撞并抛出 `ValueError`，杜绝静默覆盖活跃预留。
+  - `PortfolioManager.reserve()` 改为调用单锁 `upsert()`，在非正/非有限 `notional` 重试时主动 `release()` 清理陈旧账本记录；`rekey_pending()` 先执行账本重键再变更内存字典；`_resolve_sleeve_id()` 遍历全部复合策略子段与 `RiskEngine` 对齐。
+  - `RiskEngine._check_book_risk_budget()` 对仅存在于 `reservation_ledger` 的未去重条目补齐 `strategy_abs` 与复合策略 `sleeve_abs` 累计。
+- **密码学审批空白密钥拦截与签名前参数校验（`STD-008`）**：`DualHumanApproval.verify()` 与 `sign_human_approval()` 统一拒绝空字符串及纯空白 `hmac_key`；`sign_human_approval()` 签名前强制校验正有限 `notional_cap_usd`、非空字段与禁止 `|` 分隔符。
+- **熔断器通用 void 探针语义、时钟漂移强校验、灰度回滚无盘读与实盘交接门禁（`STD-004` / `STD-005` / `STD-006` / `STD-009` / `SPEC-001` / `SPEC-005`）**：
+  - `ExchangeHealthMonitor.probe_half_open()` 恢复通用 void `Awaitable[Any]` 探针语义（无异常返回 `None` 视为健康，返回 `False` 或抛异常则重锚冷却）；`TradingSession` 侧通过 `_coerce_server_timestamp()` 封装 `fetch_time` 探针，对 `None`/`bool`/非数值/非有限/`<= 0` 严格 fail-closed 并同步防护 `check_clock_drift()`。
+  - `TradingSession.check_canary_rollback()` 在健康周期直接快速返回而不触发 `ModelRegistry.retire_on_rollback` 同步读盘，且仅在 `retire_on_rollback` 成功返回后才记录 24h 回滚配额时间戳。
+  - `TradingSession.start(mode="live" | "okx")` 在建立实盘连接前新增 fail-closed 门禁：若已配置 `BlueGreenHandoverPlan` 且 `reconciled_before_cutover=False` 则直接拒绝启动。
+
 ## [0.13.1] — 2026-12-26
 
 > **Linux / Python 3.11 洁净环境 CI/Release 绿灯补丁版本**（后端 `0.13.0 → 0.13.1`，前端 Station 维持 `0.5.0` 独立 SemVer）：在不改写或删除历史标签 `v0.12.0` / `v0.13.0` 的前提下，清偿 `v0.13.0` 解除 Mypy 阻塞后首次在 Linux / Python 3.11 洁净环境暴露的 3 处跨平台测试失败、6 文件分支覆盖差异以及 `StationHistoryStore._read_tail_lines` 多块拼接边界缺陷；全仓维持双 100% 覆盖率（25,558 stmts / 7,214 branches，3,757 tests passed）并发布完整 GitHub Release 资产。

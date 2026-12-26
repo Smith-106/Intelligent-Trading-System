@@ -374,7 +374,7 @@ class TestTradingSessionExtra:
         async def fake_submit_order(request: OrderRequest) -> Order:
             submitted.append((request.strategy_id, request.side.value, request.quantity))
             return Order(
-                order_id="submitted",
+                order_id=f"submitted-{len(submitted)}",
                 symbol=request.symbol,
                 side=request.side,
                 order_type=request.order_type,

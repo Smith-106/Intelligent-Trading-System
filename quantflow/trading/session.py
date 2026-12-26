@@ -85,6 +85,16 @@ EVENT_OI = "open_interest"
 _META_FEED_SLEEP_S = 5.0
 
 
+def _coerce_server_timestamp(raw_server_ts: Any) -> float | None:
+    """Validate and coerce an exchange server timestamp to a finite positive float."""
+    if isinstance(raw_server_ts, bool) or not isinstance(raw_server_ts, (int, float)):
+        return None
+    server_float = float(raw_server_ts)
+    if not math.isfinite(server_float) or server_float <= 0.0:
+        return None
+    return server_float
+
+
 def _weekly_base_equity(
     history: list[tuple[int, float]],
     base_idx: int,
@@ -460,6 +470,16 @@ class TradingSession:
                 via on_bar). When provided, per-(strategy, symbol) instances are
                 created via the strategy factory (M4-2.1/2.2).
         """
+        if (
+            mode in ("live", "okx")
+            and self._handover_plan is not None
+            and not self._handover_plan.reconciled_before_cutover
+        ):
+            raise RuntimeError(
+                "Blue-green handover plan requires reconciliation before live cutover "
+                "(reconciled_before_cutover=True); refusing to start."
+            )
+
         effective_gw_config = gateway_config
         if mode == "paper" and (gateway_config is None or "initial_capital" not in gateway_config):
             effective_gw_config = {
@@ -690,10 +710,10 @@ class TradingSession:
         before_ms = self._clock.now_ms()
         raw_server_ts = await fetch_time()
         after_ms = self._clock.now_ms()
-        if raw_server_ts is None:
+        server_float = _coerce_server_timestamp(raw_server_ts)
+        if server_float is None:
             return None
         local_mid_ms = (before_ms + after_ms) // 2
-        server_float = float(raw_server_ts)
         server_ms = round(server_float * 1000.0) if server_float < 1e11 else round(server_float)
         result = evaluate_clock_drift(
             local_ms=local_mid_ms,
@@ -795,7 +815,14 @@ class TradingSession:
         if self._exchange_health is not None and self._exchange_health.is_half_open:
             gateway = self._execution.gateway
             probe_fn = getattr(gateway, "fetch_time", None) if gateway is not None else None
-            await self._exchange_health.probe_half_open(probe_fn if callable(probe_fn) else None)
+            if callable(probe_fn):
+
+                async def _probe_gateway_time() -> bool:
+                    return _coerce_server_timestamp(await probe_fn()) is not None
+
+                await self._exchange_health.probe_half_open(_probe_gateway_time)
+            else:
+                await self._exchange_health.probe_half_open(None)
 
         # Feed the realized per-bar return to the risk engine and position
         # sizer so vol-targeting (F3) and the CVaR gate (risk_engine._check_var)
@@ -2420,14 +2447,12 @@ class TradingSession:
         )
         if not triggered:
             self._canary_breach_streak = 0
-            return dict(
-                self._model_registry.retire_on_rollback(
-                    self._active_model_id,
-                    error_budget_exhausted=False,
-                    drift_action=drift_action,
-                    override_governance_state=override_governance_state,
-                )
-            )
+            return {
+                "model_id": self._active_model_id,
+                "rolled_back": False,
+                "drift_action": drift_action,
+                "override_governance_state": override_governance_state,
+            }
         self._canary_breach_streak += 1
         if self._canary_breach_streak < self._rollback_policy.consecutive_breaches_required:
             return None
@@ -2446,9 +2471,7 @@ class TradingSession:
             < self._rollback_policy.cooldown_seconds
         ):
             return None
-        self._canary_breach_streak = 0
-        self._canary_rollback_timestamps_s.append(now_s)
-        return dict(
+        result = dict(
             self._model_registry.retire_on_rollback(
                 self._active_model_id,
                 error_budget_exhausted=error_budget_exhausted,
@@ -2456,3 +2479,6 @@ class TradingSession:
                 override_governance_state=override_governance_state,
             )
         )
+        self._canary_breach_streak = 0
+        self._canary_rollback_timestamps_s.append(now_s)
+        return result

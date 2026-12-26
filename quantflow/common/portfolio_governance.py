@@ -84,14 +84,23 @@ class PendingReservationLedger:
         self._lock = threading.RLock()
         self._entries: dict[str, PendingReservation] = {}
 
-    def reserve(self, entry: PendingReservation) -> None:
+    @staticmethod
+    def _validate_entry(entry: PendingReservation) -> None:
         if not math.isfinite(entry.notional_usd) or entry.notional_usd <= 0.0:
             raise ValueError("notional_usd must be finite and > 0")
         if entry.direction not in (-1, 1):
             raise ValueError("direction must be -1 or 1")
+
+    def reserve(self, entry: PendingReservation) -> None:
+        self._validate_entry(entry)
         with self._lock:
             if entry.order_id in self._entries:
                 raise ValueError(f"Duplicate pending reservation order_id: {entry.order_id!r}")
+            self._entries[entry.order_id] = entry
+
+    def upsert(self, entry: PendingReservation) -> None:
+        self._validate_entry(entry)
+        with self._lock:
             self._entries[entry.order_id] = entry
 
     def release(self, order_id: str) -> PendingReservation | None:
@@ -102,9 +111,12 @@ class PendingReservationLedger:
         if not new_order_id or old_order_id == new_order_id:
             return None
         with self._lock:
-            entry = self._entries.pop(old_order_id, None)
+            entry = self._entries.get(old_order_id)
             if entry is None:
                 return None
+            if new_order_id in self._entries:
+                raise ValueError(f"Duplicate pending reservation order_id: {new_order_id!r}")
+            del self._entries[old_order_id]
             moved = PendingReservation(
                 order_id=new_order_id,
                 symbol=entry.symbol,

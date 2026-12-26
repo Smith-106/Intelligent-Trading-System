@@ -36,7 +36,7 @@ from quantflow.common.promotion_governance import load_algorithm_inventory
 from quantflow.common.sre_governance import (
     ErrorBudgetPolicy,
     ErrorBudgetSnapshot,
-    RehearsalDrillReceipt,
+    pending_quarterly_drill_receipt,
 )
 from quantflow.common.validators import validate_symbol
 from quantflow.data.store import DataStore, partition_lock
@@ -2137,17 +2137,8 @@ class StationService:
         alerts = [*actionable_alerts, *journal_events]
 
         algo_inventory = load_algorithm_inventory()
-        eb_decision = ErrorBudgetPolicy().evaluate(
-            ErrorBudgetSnapshot(downtime_minutes=float(error_events))
-        )
-        drill_receipt = RehearsalDrillReceipt(
-            drill_type="kill_switch_quarterly",
-            executed_at_utc="",
-            operator_id="unassigned",
-            passed=False,
-            recovery_seconds=0.0,
-            notes="pending_quarterly_drill",
-        )
+        eb_decision = ErrorBudgetPolicy().evaluate(ErrorBudgetSnapshot(downtime_minutes=0.0))
+        drill_receipt = pending_quarterly_drill_receipt()
         now_iso = datetime.now(UTC).isoformat()
         return {
             "captured_at": now_iso,
@@ -2212,7 +2203,10 @@ class StationService:
                     "remaining_pct": round(eb_decision.remaining_pct, 2),
                     "postmortem_required": eb_decision.postmortem_required,
                     "feature_releases_allowed": eb_decision.feature_releases_allowed,
-                    "reason": eb_decision.reason,
+                    "reason": (
+                        f"{eb_decision.reason}; telemetry=unmeasured_downtime "
+                        f"(discrete_error_events={error_events} tracked separately)"
+                    ),
                 },
                 "latest_drill": {
                     "drill_type": drill_receipt.drill_type,

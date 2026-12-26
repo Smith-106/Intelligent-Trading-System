@@ -1,10 +1,10 @@
 # QuantFlow
 
-> 当前版本 **v0.13.1**（前端 Station v0.5.0，独立演进）— 详见 [docs/release/v0.13.1/release-notes.md](docs/release/v0.13.1/release-notes.md)
+> 当前版本 **v0.13.2**（前端 Station v0.5.0，独立演进）— 详见 [docs/release/v0.13.2/release-notes.md](docs/release/v0.13.2/release-notes.md)
 
 个人 Crypto 量化交易系统 — 从策略研究到实盘交易的完整闭环。
 
-> 🏆 **覆盖率 100/100**：`quantflow/**` 行覆盖 100% + 分支覆盖 100%（25,558 stmts / 7,214 branches 全 0 缺失），3,757 tests passed，`branch = true` + `fail_under = 100` 双门禁生效
+> 🏆 **覆盖率 100/100**：`quantflow/**` 行覆盖 100% + 分支覆盖 100%（25,597 stmts / 7,238 branches 全 0 缺失），3,761 tests passed，`branch = true` + `fail_under = 100` 双门禁生效
 
 ## 产品定位（先读）
 
@@ -47,7 +47,7 @@
 - **智能告警**：ISA-18.2 理性化告警路由（15 类别 × 4 优先级 + 滑动窗口去重 + 24×7 99.99% 多窗烧蚀率 SLO + 本地环回 Alertmanager）
 - **配置驱动**：策略参数、风控规则、交易对全部 YAML 管理，`ConfigDict(extra="forbid")` 严格配置校验
 - **多 Symbol 组合**：共享账本 multi-symbol 回放 + **symbol-level 周期再平衡 Risk Parity**（WFO OOS 验证）
-- **覆盖率 100/100（v0.13.1）**：`quantflow/**` 行+分支双 100%（25,558 stmts / 7,214 branches），`branch = true` + `fail_under = 100` 门禁，3,757 tests，`mypy quantflow tests` 496 文件零报错
+- **覆盖率 100/100（v0.13.2）**：`quantflow/**` 行+分支双 100%（25,597 stmts / 7,238 branches），`branch = true` + `fail_under = 100` 门禁，3,761 tests，`mypy quantflow tests` 496 文件零报错
 
 ## 架构
 

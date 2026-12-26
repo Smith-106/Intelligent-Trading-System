@@ -459,7 +459,15 @@ class RiskEngine:
                     continue
                 gross += entry.notional_usd
                 net += entry.direction * entry.notional_usd
-                if sleeve is not None and entry.sleeve_id == sleeve:
+                e_constituents = strategy_id_constituents(entry.strategy_id) or (
+                    [entry.strategy_id] if entry.strategy_id else []
+                )
+                if sid_constituents and any(c in sid_constituents for c in e_constituents):
+                    strategy_abs += entry.notional_usd
+                if sleeve is not None and (
+                    entry.sleeve_id == sleeve
+                    or any(self.resolve_sleeve(c) == sleeve for c in e_constituents)
+                ):
                     sleeve_abs += entry.notional_usd
 
         # Proposed add: use strength as fraction of equity when size unknown.

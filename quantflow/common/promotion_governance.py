@@ -55,10 +55,18 @@ def sign_human_approval(
     hmac_key: str,
 ) -> HumanApprovalSignature:
     """Create an HMAC-SHA256 signed HumanApprovalSignature bound to role and notional cap."""
+    if not hmac_key.strip():
+        raise ValueError("hmac_key must be non-empty")
+    if not math.isfinite(notional_cap_usd) or notional_cap_usd <= 0.0:
+        raise ValueError("notional_cap_usd must be finite > 0")
     clean_model = model_id.strip()
     clean_approver = approver_id.strip()
     clean_role = role.strip()
     clean_ts = signed_at_utc.strip()
+    if not clean_model or not clean_approver or not clean_role or not clean_ts:
+        raise ValueError("model_id, approver_id, role, and signed_at_utc must be non-empty")
+    if any("|" in val for val in (clean_model, clean_approver, clean_role, clean_ts)):
+        raise ValueError("approval fields must not contain '|'")
     msg = f"{clean_model}|{notional_cap_usd:.2f}|{clean_approver}|{clean_role}|{clean_ts}".encode()
     sig_hex = hmac.new(hmac_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return HumanApprovalSignature(
@@ -83,7 +91,7 @@ class DualHumanApproval:
 
     def verify(self, hmac_key: str) -> list[str]:
         errors: list[str] = []
-        if not hmac_key:
+        if not hmac_key.strip():
             errors.append("missing hmac_key for dual-human approval verification")
             return errors
         clean_model = self.model_id.strip()

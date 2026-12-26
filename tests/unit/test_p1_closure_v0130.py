@@ -27,7 +27,7 @@ from quantflow.common.ml_governance import (
     RecalibrationRecord,
     RecalibrationVerdict,
 )
-from quantflow.common.models import Direction, Position, Signal
+from quantflow.common.models import Bar, Direction, Position, Signal
 from quantflow.common.portfolio_governance import (
     CVaRRepairResult,
     LinearCVaRConstraintRepairer,
@@ -43,6 +43,7 @@ from quantflow.common.promotion_governance import (
     load_algorithm_inventory,
     sign_human_approval,
 )
+from quantflow.common.sre_governance import pending_quarterly_drill_receipt
 from quantflow.execution.exchange_health import ExchangeHealthMonitor
 from quantflow.execution.gateway_base import GatewayBase, GatewayError, OpenOrder
 from quantflow.execution.okx_gateway import OKXGateway
@@ -65,6 +66,7 @@ from quantflow.trading.session import TradingSession
 from quantflow.web.app import create_app
 from quantflow.web.history import StationHistoryStore
 from quantflow.web.schemas import HumanOverrideRequest
+from quantflow.web.service import StationService
 from quantflow.web.session_manager import SessionStartRequest, StationSessionManager
 
 
@@ -258,7 +260,7 @@ async def test_gateway_fetch_time_and_exchange_health_none_probe() -> None:
     paper = PaperGateway(clock=clock)
     assert await paper.fetch_time() == 1_700_000_000_000
 
-    # ExchangeHealthMonitor returns False when probe_fn returns None
+    # ExchangeHealthMonitor treats void probe returning None as healthy and False as failure
     now = [100.0]
     health = ExchangeHealthMonitor(
         window_seconds=60.0,
@@ -276,8 +278,15 @@ async def test_gateway_fetch_time_and_exchange_health_none_probe() -> None:
     async def _none_probe() -> None:
         return None
 
-    assert await health.probe_half_open(_none_probe) is False
+    assert await health.probe_half_open(_none_probe) is True
+    assert health.snapshot()["recovery_streak"] == 1
+
+    async def _false_probe() -> bool:
+        return False
+
+    assert await health.probe_half_open(_false_probe) is False
     assert health.circuit_open() is True
+    assert health.is_half_open is False
 
     # OKXGateway fetch_time branches without touching health_monitor
     gw = OKXGateway(health_monitor=health)
@@ -655,9 +664,10 @@ async def test_trading_session_cvar_repair_and_canary_rollback_governance() -> N
     assert session.rollback_policy == policy
     assert session.handover_plan == plan
 
-    # 1) check_canary_rollback: non-triggered -> breach 1 -> breach 2 (rollback 1) -> cooldown -> rollback 2 -> 24h cap -> >24h eviction
+    # 1) check_canary_rollback: non-triggered skips ModelRegistry -> breach 1 -> breach 2 (rollback 1) -> cooldown -> rollback 2 -> 24h cap -> >24h eviction
     non_trig = session.check_canary_rollback(error_budget_exhausted=False)
     assert non_trig is not None and non_trig["rolled_back"] is False
+    assert len(reg.calls) == 0
 
     # Breach 1 of 2 -> returns None
     assert session.check_canary_rollback(error_budget_exhausted=True) is None
@@ -876,3 +886,285 @@ def test_open_interest_features_missing_usd_and_zero_division_inf() -> None:
     assert not np.isinf(out["oi_change_3"].to_numpy(dtype=float)).any()
     assert pd.isna(out["oi_change_1"].iloc[1])
     assert pd.isna(out["oi_usd_ratio"].iloc[0])
+
+
+def test_v0132_ledger_rekey_collision_atomic_upsert_and_risk_engine_strategy_abs() -> None:
+    # 1) PendingReservationLedger.upsert & collision-safe rekey
+    ledger = PendingReservationLedger()
+    e1 = PendingReservation("o1", "BTC/USDT", "trend_following", "beta", 500.0, 1000, direction=1)
+    e2 = PendingReservation(
+        "o2", "ETH/USDT", "mean_reversion", "overlay", 300.0, 1001, direction=-1
+    )
+    ledger.upsert(e1)
+    ledger.upsert(
+        PendingReservation("o1", "BTC/USDT", "trend_following", "beta", 750.0, 1002, direction=1)
+    )
+    assert ledger.total_notional() == pytest.approx(750.0)
+    with pytest.raises(ValueError, match="finite and > 0"):
+        ledger.upsert(
+            PendingReservation("o1", "BTC/USDT", "trend_following", "beta", 0.0, 1003, direction=1)
+        )
+    ledger.reserve(e2)
+    with pytest.raises(ValueError, match="Duplicate pending reservation order_id"):
+        ledger.rekey("o1", "o2")
+    # Neither entry is lost or overwritten on collision
+    assert ledger.order_ids() == frozenset({"o1", "o2"})
+    assert ledger.symbol_notional("BTC/USDT") == pytest.approx(750.0)
+    assert ledger.symbol_notional("ETH/USDT") == pytest.approx(300.0)
+
+    # 2) PortfolioManager multi-constituent sleeve, atomic upsert, stale-entry release, collision-safe rekey_pending
+    clock = FrozenClock(now_ms=10_000)
+    pm_ledger = PendingReservationLedger()
+    registry = build_sleeve_registry_from_inventory()
+    pm = PortfolioManager(
+        initial_capital=10_000.0,
+        clock=clock,
+        reservation_ledger=pm_ledger,
+        sleeve_registry=registry,
+    )
+    assert pm._resolve_sleeve_id("unmapped,trend_following") == "beta"
+    assert pm._resolve_sleeve_id("completely_unmapped") == "default"
+
+    pm.reserve("p1", "BTC/USDT", 1000.0, "unmapped,trend_following", direction=1)
+    assert pm_ledger.sleeve_notional("beta") == pytest.approx(1000.0)
+    # Overwrite with 0.0 / NaN releases stale ledger entry
+    pm.reserve("p1", "BTC/USDT", 0.0, "unmapped,trend_following", direction=1)
+    assert "p1" not in pm_ledger.order_ids()
+    pm.reserve("p1", "BTC/USDT", 600.0, "trend_following", direction=1)
+    pm.reserve("p1", "BTC/USDT", float("nan"), "trend_following", direction=1)
+    assert "p1" not in pm_ledger.order_ids()
+
+    pm.reserve("p1", "BTC/USDT", 600.0, "trend_following", direction=1)
+    pm.reserve("p2", "ETH/USDT", 400.0, "mean_reversion", direction=1)
+    with pytest.raises(ValueError, match="Duplicate"):
+        pm.rekey_pending("p1", "p2")
+    assert "p1" in pm._pending and "p2" in pm._pending
+
+    # 3) RiskEngine ledger-only entries accumulate strategy_abs + constituent sleeve_abs
+    re_ledger = PendingReservationLedger()
+    re_ledger.reserve(
+        PendingReservation(
+            "ext-match", "BTC/USDT", "unmapped,trend_following", "custom", 2500.0, 10_000, 1
+        )
+    )
+    re_ledger.reserve(
+        PendingReservation("ext-empty-sid", "ETH/USDT", "", "other", 100.0, 10_001, 1)
+    )
+    re_ledger.reserve(
+        PendingReservation("ext-other", "SOL/USDT", "mean_reversion", "overlay", 100.0, 10_002, 1)
+    )
+    budget = BookRiskBudget(
+        book_gross_limit=2.0,
+        book_net_limit=2.0,
+        kill_drawdown=0.50,
+        strategy_limits={"trend_following": 0.30},
+        factor_sleeve_limits={"beta": 0.30, "overlay": 0.50},
+    )
+    re = RiskEngine(
+        RiskConfig(),
+        book_risk_budget=budget,
+        sleeve_registry=registry,
+        reservation_ledger=re_ledger,
+    )
+    sig = Signal(
+        symbol="BTC/USDT",
+        direction=Direction.LONG,
+        strength=0.10,
+        price=50_000.0,
+        strategy_id="trend_following",
+    )
+    # Ledger-only ext-match adds 2500 + proposed 1000 = 3500 > 3000 strategy & beta sleeve limit
+    decision = re._check_book_risk_budget(sig, pm.portfolio, None)
+    assert decision.passed is False
+    assert "book_risk_budget:" in decision.reason
+
+
+def test_v0132_promotion_governance_hmac_and_field_validation() -> None:
+    with pytest.raises(ValueError, match="hmac_key"):
+        sign_human_approval(
+            model_id="m1",
+            notional_cap_usd=1000.0,
+            approver_id="alice",
+            role="risk",
+            signed_at_utc="2026-12-26T00:00:00Z",
+            hmac_key="   ",
+        )
+    with pytest.raises(ValueError, match="notional_cap_usd"):
+        sign_human_approval(
+            model_id="m1",
+            notional_cap_usd=0.0,
+            approver_id="alice",
+            role="risk",
+            signed_at_utc="2026-12-26T00:00:00Z",
+            hmac_key="secret",
+        )
+    with pytest.raises(ValueError, match="notional_cap_usd"):
+        sign_human_approval(
+            model_id="m1",
+            notional_cap_usd=float("nan"),
+            approver_id="alice",
+            role="risk",
+            signed_at_utc="2026-12-26T00:00:00Z",
+            hmac_key="secret",
+        )
+    with pytest.raises(ValueError, match="must be non-empty"):
+        sign_human_approval(
+            model_id=" ",
+            notional_cap_usd=1000.0,
+            approver_id="alice",
+            role="risk",
+            signed_at_utc="2026-12-26T00:00:00Z",
+            hmac_key="secret",
+        )
+    with pytest.raises(ValueError, match="must not contain"):
+        sign_human_approval(
+            model_id="m1",
+            notional_cap_usd=1000.0,
+            approver_id="alice",
+            role="risk|lead",
+            signed_at_utc="2026-12-26T00:00:00Z",
+            hmac_key="secret",
+        )
+
+    valid = _signed_dual_approval(hmac_key="secret")
+    assert any("missing hmac_key" in e for e in valid.verify("   "))
+
+
+@pytest.mark.asyncio
+async def test_v0132_session_clock_drift_half_open_handover_and_rollback_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = FrozenClock(now_ms=1_700_000_000_000)
+    cfg = load_config("quantflow/config/default.yaml")
+
+    class _FailingRegistry:
+        def retire_on_rollback(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("registry disk I/O error")
+
+    session = TradingSession(
+        cfg,
+        [_DummyStrategy("trend_following")],
+        initial_capital=10_000.0,
+        clock=clock,
+        model_registry=_FailingRegistry(),
+        active_model_id="canary-fail",
+    )
+
+    # 1) Live handover gate fails closed BEFORE _execution.start when reconciled_before_cutover=False
+    exec_started = False
+
+    async def _spy_exec_start(*args: Any, **kwargs: Any) -> None:
+        nonlocal exec_started
+        exec_started = True
+
+    with monkeypatch.context() as m:
+        m.setattr(session._execution, "start", _spy_exec_start)
+        unreconciled = BlueGreenHandoverPlan(
+            blue_session_id="b1",
+            green_session_id="g1",
+            symbol_scope=("BTC/USDT",),
+            notional_cap_usd=10_000.0,
+            reconciled_before_cutover=False,
+        )
+        session.configure_canary_governance(handover_plan=unreconciled)
+        with pytest.raises(RuntimeError, match="reconciled_before_cutover"):
+            await session.start(mode="live")
+        assert exec_started is False
+        with pytest.raises(RuntimeError, match="reconciled_before_cutover"):
+            await session.start(mode="okx")
+        assert exec_started is False
+
+        # Reconciled plan passes handover gate (kill_switch_enabled=True in default config)
+        reconciled = BlueGreenHandoverPlan(
+            blue_session_id="b1",
+            green_session_id="g1",
+            symbol_scope=("BTC/USDT",),
+            notional_cap_usd=10_000.0,
+            reconciled_before_cutover=True,
+        )
+        session.configure_canary_governance(handover_plan=reconciled)
+        await session.start(mode="live")
+        assert exec_started is True
+        await session.stop()
+
+    # 2) check_clock_drift rejects bool, str, NaN, 0, and negative values safely
+    await session.start(mode="paper")
+    try:
+        gw = session._execution._gateway
+        assert gw is not None
+        for bad_ts in (True, False, "1700000000000", float("nan"), float("inf"), 0.0, -5.0):
+
+            async def _bad_fetch(val: Any = bad_ts) -> Any:
+                return val
+
+            gw.fetch_time = _bad_fetch  # type: ignore[method-assign]
+            assert await session.check_clock_drift() is None
+
+        # 3) Half-open on_bar probe wrapper rejects None/invalid fetch_time & handles non-callable probe_fn
+        eh = ExchangeHealthMonitor(cooldown_seconds=10.0, clock=clock)
+        session._exchange_health = eh
+        for _ in range(5):
+            eh.record_api_error("500")
+        clock.advance(20.0)
+        assert eh.is_half_open is True
+
+        async def _none_fetch() -> None:
+            return None
+
+        gw.fetch_time = _none_fetch  # type: ignore[method-assign]
+        await session.on_bar(Bar("BTC/USDT", clock.now_ms(), 100.0, 101.0, 99.0, 100.0, 10.0))
+        assert eh.circuit_open() is True
+        assert eh.is_half_open is False
+
+        clock.advance(20.0)
+        assert eh.is_half_open is True
+        gw.fetch_time = None  # type: ignore[assignment]
+        await session.on_bar(Bar("BTC/USDT", clock.now_ms(), 100.0, 101.0, 99.0, 100.0, 10.0))
+        assert eh.circuit_open() is True
+    finally:
+        await session.stop()
+
+    # 4) Failed retire_on_rollback does NOT consume 24h rollback quota
+    with pytest.raises(RuntimeError, match="registry disk I/O error"):
+        session.check_canary_rollback(error_budget_exhausted=True)
+    assert len(session._canary_rollback_timestamps_s) == 0
+
+
+def test_v0132_honest_sre_error_budget_and_shared_drill_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt = pending_quarterly_drill_receipt()
+    assert receipt.drill_type == "kill_switch_quarterly"
+    assert receipt.passed is False
+    assert receipt.notes == "pending_quarterly_drill"
+
+    store = StationHistoryStore(base_dir=tmp_path / "sre_hist")
+    events = [
+        {
+            "event_type": "risk",
+            "level": "error",
+            "title": f"Risk alert {idx}",
+            "message": f"synthetic error event {idx}",
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+        for idx in range(10)
+    ]
+    monkeypatch.setattr("quantflow.web.service._docker_available", lambda: False)
+    svc = StationService(history_store=store)
+    snap = svc.monitoring_snapshot(
+        session_snapshot={"session_id": "s1", "running": True},
+        session_history=[],
+        session_events=events,
+    )
+    assert snap["metrics"]["error_events"] >= 10
+    eb = snap["governance"]["error_budget"]
+    assert eb["tier"] == "NORMAL"
+    assert eb["remaining_pct"] == pytest.approx(100.0)
+    assert "unmeasured_downtime" in eb["reason"]
+    assert f"discrete_error_events={snap['metrics']['error_events']}" in eb["reason"]
+    assert snap["governance"]["latest_drill"]["passed"] is False
+
+    cli_res = CliRunner().invoke(cli_app, ["status"])
+    assert cli_res.exit_code == 0
+    assert "unmeasured downtime" in cli_res.output
+    assert "PENDING" in cli_res.output

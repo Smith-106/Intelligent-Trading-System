@@ -171,9 +171,10 @@ class ExchangeHealthMonitor:
         """Actively probe exchange liveness (e.g. ``fetch_time``) when half-open (W0-PR3).
 
         Returns True when already healthy or when the half-open probe succeeds
-        (advancing recovery toward closing the breaker); returns False when
-        still in cooldown, no probe callable is configured, or the probe fails
-        (which re-anchors the cooldown).
+        (advancing recovery toward closing the breaker; void probes returning
+        ``None`` without raising count as healthy); returns False when still in
+        cooldown, no probe callable is configured, or the probe returns
+        ``False`` / raises (which re-anchors the cooldown).
         """
         if not self._open:
             return True
@@ -188,7 +189,8 @@ class ExchangeHealthMonitor:
             logger.warning("Exchange health half-open probe failed: %s", redact_secrets(str(e)))
             self.record_api_error(code="half_open_probe_failed")
             return False
-        if result is None:
+        if result is False:
+            self.record_api_error(code="half_open_probe_failed")
             return False
         self.record_success()
         return True

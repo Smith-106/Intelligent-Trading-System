@@ -451,10 +451,10 @@ class PortfolioManager:
 
     def _resolve_sleeve_id(self, strategy_id: str) -> str:
         if self._sleeve_registry is not None and strategy_id:
-            first_sid = (strategy_id_constituents(strategy_id) or [strategy_id])[0]
-            pol = self._sleeve_registry.resolve(first_sid)
-            if pol is not None:
-                return pol.sleeve_id
+            for constituent in strategy_id_constituents(strategy_id) or [strategy_id]:
+                pol = self._sleeve_registry.resolve(constituent)
+                if pol is not None:
+                    return pol.sleeve_id
         return "default"
 
     def reserve(
@@ -481,19 +481,21 @@ class PortfolioManager:
             original_notional=notional,
             direction=norm_dir,
         )
-        if self._reservation_ledger is not None and math.isfinite(notional) and notional > 0.0:
-            self._reservation_ledger.release(order_id)
-            self._reservation_ledger.reserve(
-                PendingReservation(
-                    order_id=order_id,
-                    symbol=symbol,
-                    strategy_id=strategy_id,
-                    sleeve_id=self._resolve_sleeve_id(strategy_id),
-                    notional_usd=float(notional),
-                    reserved_at_ms=now_ms,
-                    direction=norm_dir,
+        if self._reservation_ledger is not None:
+            if math.isfinite(notional) and notional > 0.0:
+                self._reservation_ledger.upsert(
+                    PendingReservation(
+                        order_id=order_id,
+                        symbol=symbol,
+                        strategy_id=strategy_id,
+                        sleeve_id=self._resolve_sleeve_id(strategy_id),
+                        notional_usd=float(notional),
+                        reserved_at_ms=now_ms,
+                        direction=norm_dir,
+                    )
                 )
-            )
+            else:
+                self._reservation_ledger.release(order_id)
 
     def rekey_pending(self, old_order_id: str, new_order_id: str) -> None:
         """Move a pending reservation from local_order_id to exchange order_id (W0-PR3).
@@ -503,11 +505,11 @@ class PortfolioManager:
         """
         if not new_order_id or old_order_id == new_order_id:
             return
+        if self._reservation_ledger is not None:
+            self._reservation_ledger.rekey(old_order_id, new_order_id)
         entry = self._pending.pop(old_order_id, None)
         if entry is not None:
             self._pending[new_order_id] = entry
-        if self._reservation_ledger is not None:
-            self._reservation_ledger.rekey(old_order_id, new_order_id)
 
     def confirm(self, order_id: str) -> None:
         """Release reservation after full fill confirmed.
