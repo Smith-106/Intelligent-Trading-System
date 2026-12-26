@@ -217,6 +217,8 @@ class HashChainedAuditSink:
 
     def _resume_from_disk(self) -> None:
         assert self._path is not None
+        if not self.verify_chain():
+            raise ValueError(f"Audit log chain verification failed on resume: {self._path}")
         raw_text = self._path.read_text(encoding="utf-8")
         for line in raw_text.splitlines():
             stripped = line.strip()

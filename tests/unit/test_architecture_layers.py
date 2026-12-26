@@ -53,6 +53,12 @@ RETIRED_SHIM_PATHS: tuple[str, ...] = (
     "quantflow/signal/wave_signal_generator.py",
 )
 
+ALLOWED_DYNAMIC_IMPORTS: frozenset[tuple[str, int]] = frozenset(
+    {
+        ("quantflow/common/jsonable.py", 85),
+    }
+)
+
 
 def _iter_runtime_imports(py_file: Path) -> list[tuple[int, str]]:
     """Return ``(lineno, module_name)`` for all non-TYPE_CHECKING imports."""
@@ -155,3 +161,21 @@ def test_zero_legacy_upward_import_shims_exist() -> None:
     """Retired files moved in W1-PR4 must remain deleted (zero temporary shims)."""
     existing = [rel for rel in RETIRED_SHIM_PATHS if (REPO_ROOT / rel).exists()]
     assert existing == [], f"Legacy shim files must not exist: {existing}"
+
+
+def test_no_unallowlisted_dynamic_imports() -> None:
+    """QI-W0: block importlib.import_module and __import__ except jsonable.py:85."""
+    violations: list[str] = []
+    for py_file in sorted(QUANTFLOW_ROOT.rglob("*.py")):
+        rel = py_file.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            is_dyn = (isinstance(fn, ast.Attribute) and fn.attr == "import_module") or (
+                isinstance(fn, ast.Name) and fn.id in ("import_module", "__import__")
+            )
+            if is_dyn and (rel, node.lineno) not in ALLOWED_DYNAMIC_IMPORTS:
+                violations.append(f"{rel}:{node.lineno}")
+    assert violations == [], "Unallowlisted dynamic imports detected:\n" + "\n".join(violations)

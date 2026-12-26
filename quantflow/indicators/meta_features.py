@@ -85,15 +85,25 @@ class OpenInterestFeatures:
     def compute(self, oi: pd.DataFrame) -> pd.DataFrame:
         if oi.empty:
             return pd.DataFrame()
-        df = oi[["timestamp", "open_interest", "open_interest_usd"]].copy()
+        cols = [
+            c
+            for c in ("timestamp", "oi_usd", "open_interest_usd", "open_interest")
+            if c in oi.columns
+        ]
+        df = oi[cols].copy()
         df = df.sort_values("timestamp").reset_index(drop=True)
+        # Single physical unit (USD notional): never mix contract/coin/USD units.
+        usd_col = "oi_usd" if "oi_usd" in df.columns else "open_interest_usd"
+        canonical_usd = pd.to_numeric(df[usd_col], errors="coerce").astype("float64")
         # pct_change(1/3) are causal (current vs past) — no future data.
-        df["oi_change_1"] = df["open_interest"].pct_change(1)
-        df["oi_change_3"] = df["open_interest"].pct_change(3)
-        oi_num = pd.to_numeric(df["open_interest"], errors="coerce").astype("float64")
-        usd_num = pd.to_numeric(df["open_interest_usd"], errors="coerce").astype("float64")
-        valid_denom = oi_num.where(np.isfinite(oi_num) & (oi_num > 0.0))
-        df["oi_usd_ratio"] = usd_num / valid_denom
+        df["oi_change_1"] = canonical_usd.pct_change(1)
+        df["oi_change_3"] = canonical_usd.pct_change(3)
+        if "open_interest" in df.columns:
+            oi_num = pd.to_numeric(df["open_interest"], errors="coerce").astype("float64")
+            valid_denom = oi_num.where(np.isfinite(oi_num) & (oi_num > 0.0))
+            df["oi_usd_ratio"] = canonical_usd / valid_denom
+        else:
+            df["oi_usd_ratio"] = np.nan
         return df
 
 

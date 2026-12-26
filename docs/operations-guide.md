@@ -61,7 +61,7 @@ reconciliation:
   interval_minutes: 5
   drift_threshold_bps: 100  # 1% = 100 basis points
   order_staleness_seconds: 300  # 5 minutes
-  audit_secret_key: "${RECONCILIATION_SECRET_KEY}"
+  audit_secret_key: "${QUANTFLOW_AUDIT_HMAC_KEY}"
   audit_log_dir: "logs/audit"
 ```
 
@@ -72,7 +72,7 @@ from quantflow.reconciliation import ReconciliationEngine, AuditLogger
 
 # 初始化
 audit = AuditLogger(
-    secret_key=os.environ["RECONCILIATION_SECRET_KEY"],
+    secret_key=os.environ["QUANTFLOW_AUDIT_HMAC_KEY"],
     log_dir="logs/audit",
 )
 engine = ReconciliationEngine(
@@ -116,7 +116,7 @@ await engine.stop_background_loop()
 #### 环境变量
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| `RECONCILIATION_SECRET_KEY` | HMAC 签名密钥 | 无（必须设置） |
+| `QUANTFLOW_AUDIT_HMAC_KEY` | HMAC 签名密钥 | 无（必须设置） |
 
 ---
 
@@ -208,7 +208,7 @@ dq_monitor:
 ```python
 from quantflow.data.dq_monitor import DataQualityMonitor
 
-monitor = DataQualityMonitor(redis_cache=redis)
+monitor = DataQualityMonitor()
 
 async def on_bar(bar):
     result = await monitor.validate_bar(bar)
@@ -238,7 +238,7 @@ groups:
   - name: data_quality
     rules:
       - alert: DataStaleness
-        expr: dq_data_staleness_seconds > 60
+        expr: quantflow_dq_data_staleness_seconds > 60
         for: 2m
         labels:
           severity: warning
@@ -246,7 +246,7 @@ groups:
           summary: "Data feed stale for {{ $labels.symbol }}"
       
       - alert: DataQualityLow
-        expr: dq_quality_score < 0.5
+        expr: quantflow_dq_quality_score < 0.5
         for: 5m
         labels:
           severity: critical
@@ -295,8 +295,7 @@ priority = AlertPriority.P0_EMERGENCY
 
 ### 前置条件
 - [ ] Python 3.11+ 已安装
-- [ ] Redis 服务可用（DQ Monitor 需要）
-- [ ] 环境变量 `RECONCILIATION_SECRET_KEY` 已设置
+- [ ] 环境变量 `QUANTFLOW_AUDIT_HMAC_KEY` 已设置
 - [ ] `pip install -e ".[dev]"` 已执行
 
 ### 配置验证
@@ -313,8 +312,8 @@ priority = AlertPriority.P0_EMERGENCY
 ### 生产启用顺序
 1. **Week 1**: 启用 G1 (线程安全) — 零配置，自动生效
 2. **Week 2**: 启用 G3 (追踪) — 设置 `tracing.enabled: true`
-3. **Week 3**: 启用 G4 (DQ Monitor) — 需要 Redis
-4. **Week 4**: 启用 G2 (对账) — 需要 `RECONCILIATION_SECRET_KEY`
+3. **Week 3**: 启用 G4 (DQ Monitor) — 纯进程内校验（不依赖外部 Redis）
+4. **Week 4**: 启用 G2 (对账) — 需要 `QUANTFLOW_AUDIT_HMAC_KEY`
 5. **Week 5**: 启用 G5 (告警分类) — 配合路由矩阵
 
 ---
@@ -364,3 +363,107 @@ python scripts/wfo_shared_rp.py
 - 默认关闭 → 不影响既有单策略回测基线
 - silo risk_parity（分仓独立资金）与共享账本 RP **不可直接比较收益**
 - 生产启用前须完成 WFO/OOS 与 fee/slip 敏感度报告
+
+---
+
+## 11. 告警 Runbook 索引（Alert Runbook Index）
+
+以下章节与 `docker/alert_rules.yml` 和 `docker/alert_rules_ops.yml` 中全部 14 个 `runbook_url` 锚点一一对应，供值班人员快速处置。
+
+### data-quality
+
+- **触发告警**: `DataQualityCritical`、`DQViolationsSpike`
+- **立即止血**: 暂停受影响交易对的新开仓（允许 `reduce_only` 平仓），保留最近原始 K 线样本。
+- **排查步骤**: 检查 `quantflow_dq_violations_total` 标签 `violation_type` 与 Station 事件流中的异常 K 线/资金费率字段。
+- **恢复条件**: 连续 5 个 bar 的综合质量评分恢复至 `>= 0.7`，且无缺失/跳变告警后恢复交易。
+
+### data-staleness
+
+- **触发告警**: `DataFeedStale`
+- **立即止血**: 确认受影响交易对进入软暂停（symbol 作用域暂停，不误伤其他正常交易对）。
+- **排查步骤**: 核查 OKX REST/WS 连通性、`quantflow_dq_data_staleness_seconds` 与本地时钟偏移（`check_clock_drift`）。
+- **恢复条件**: 新鲜有效 bar 恢复到达且延迟 `< 30s` 持续 2 分钟。
+
+### degradation-tiers
+
+- **触发告警**: `DegradationTierElevated`
+- **立即止血**: 确认系统已处于 `TIER_2_CANCEL_ONLY` 或 `TIER_3_HARD_STOP`，禁止手工绕过风控降级。
+- **排查步骤**: 在 Station 监控面板检查当前激活的 `DegradationController` 条件列表（时钟漂移、交易所熔断、对账漂移、KillSwitch）。
+- **恢复条件**: 所有活跃故障条件清零、完成重连后对账（`reconcile_after_reconnect`）并经值班人复核。
+
+### drawdown-breach
+
+- **触发告警**: `HighDrawdown`
+- **立即止血**: 评估当前多策略组合净敞口与袖套风险预算，必要时触发降仓或暂停非核心袖套新开仓。
+- **排查步骤**: 查看 Station 执行面板各策略归因、回撤曲线与 `quantflow_portfolio_drawdown` 指标。
+- **恢复条件**: 回撤收窄至阈值以内并完成复盘记录；若逼近 10% 立即转入 `#kill-switch` 预案。
+
+### gateway-connectivity
+
+- **触发告警**: `GatewayDisconnected`、`GatewayAvailabilityFastBurn`、`GatewayAvailabilitySlowBurn`
+- **立即止血**: 验证交易所健康熔断器已切换至 `TIER_2_CANCEL_ONLY`，阻断新开仓请求。
+- **排查步骤**: 检查 OKX API 状态页、本机代理与 TLS 证书、API 限流（429）与半开探针（`probe_half_open`）日志。
+- **恢复条件**: 网关恢复连通、完成 `reconcile_after_reconnect()` 确认 WAL 与交易所状态一致后解除降级。
+
+### kill-switch
+
+- **触发告警**: `CriticalDrawdown`、`KillSwitchActivated`
+- **立即止血**: 确认全部挂单已撤、交易所端零残留风险敞口，切勿自动重启交易会话。
+- **排查步骤**: 导出 `HashChainedAuditSink` 审计链与 WAL 账本，核对 OKX 实盘持仓与成交明细。
+- **恢复条件**: 完成事故根因复盘与双人确认，手工重置 KillSwitch 后先以 `paper` 或小仓位恢复。
+
+### order-latency
+
+- **触发告警**: `OrderLatencyHigh`
+- **立即止血**: 若 P95 持续超过 5s，切换至 `CANCEL_ONLY` 避免滑点扩大与超时撤单堆积。
+- **排查步骤**: 核查 `quantflow_order_latency_seconds_bucket`、网络 RTT 及 OKX 撮合延迟公告。
+- **恢复条件**: P95 延迟回落至 `< 2s` 并稳定持续 10 分钟。
+
+### order-timeouts
+
+- **触发告警**: `OrderTimeoutRateHigh`
+- **立即止血**: 暂停高频挂单策略，检查未决订单状态防止重复下单。
+- **排查步骤**: 检查 `SqliteOrderWal` 中 `PENDING` 意图、tick/lot 精度校验与交易所网关错误日志。
+- **恢复条件**: 订单超时率回落至 `< 2%` 且无悬空 `unresolved_intents`。
+
+### orphan-orders
+
+- **触发告警**: `OrphanOrderDetected`
+- **立即止血**: 保持新开仓冻结，在 OKX 端与 Station 执行面板比对本地 `OrderManager` 与交易所活动挂单。
+- **排查步骤**: 核查 `quantflow_reconciliation_orphan_orders_total` 及最近一次重连/重启前的 WAL 意图记录。
+- **恢复条件**: 所有孤儿挂单已撤销或纳入追踪，且再次执行对账返回 0 差异。
+
+### pending-orders
+
+- **触发告警**: `PendingOrdersAccumulating`
+- **立即止血**: 检查 `quantflow_session_open_orders` 增长来源，取消陈旧超时挂单。
+- **排查步骤**: 排查对应策略的限价单挂单逻辑、撤单回调是否阻塞以及网关限流状态。
+- **恢复条件**: 未决订单数回落至正常水位（`< 20`）且无持续积压。
+
+### reconciliation-drift
+
+- **触发告警**: `ReconciliationDriftCritical`
+- **立即止血**: 维持 `TIER_2_CANCEL_ONLY`，禁止策略继续按漂移账本开仓。
+- **排查步骤**: 对比 `logs/audit/` 中签名对账报告（由 `QUANTFLOW_AUDIT_HMAC_KEY` 验签）与 OKX 实际持仓/成交。
+- **恢复条件**: 账本与交易所持仓对齐，重新运行对账确认 `drift_bps <= 100` 且 `unresolved_intents == 0`。
+
+### reconciliation-loop
+
+- **触发告警**: `ReconciliationLoopStopped`
+- **立即止血**: 在 Station 检查会话健康状态，避免在无对账守护的情况下长时间运行实盘。
+- **排查步骤**: 检查 `TradingSession` 后台对账协程异常日志与 `quantflow_reconciliation_last_run_timestamp_seconds`。
+- **恢复条件**: 后台对账循环恢复心跳并成功产出最新一次对账报告。
+
+### risk-events
+
+- **触发告警**: `HighRiskEvents`
+- **立即止血**: 查看高频拒单原因（VaR/CVaR 越界、价格领口、覆写率治理 `BLOCK` 或袖套预算耗尽）。
+- **排查步骤**: 检索 Station 事件流与 `quantflow_risk_events_total` 分项，确认是否存在策略参数异常或行情极端波动。
+- **恢复条件**: 风险事件速率回落至基线水平并确认无系统性风控误配。
+
+### session-health
+
+- **触发告警**: `SessionAvailabilityFastBurn`、`SessionAvailabilitySlowBurn`
+- **立即止血**: 核查 `quantflow_session_health_up` 与 24x7 99.99% 错误预算剩余比例（`< 25%` 触发 `ErrorBudgetPolicy.FREEZE` 特性发布冻结）。
+- **排查步骤**: 检查进程存活状态、容器健康探针、WAL 数据库一致性及主机 CPU/内存压力。
+- **恢复条件**: 会话进程稳定在线、完成 `reconcile_after_reconnect()`，单次消耗预算 `>= 20%` 时须在 48 小时内产出无指责复盘报告。

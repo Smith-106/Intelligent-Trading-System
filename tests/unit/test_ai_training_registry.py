@@ -144,7 +144,19 @@ class TestModelRegistry:
     def test_promote_paper_to_live(self, tmp_path):
         reg = ModelRegistry(tmp_path)
         reg.register("m5", "X", "h", _go_report_with_cost())
-        entry = reg.promote_to_live("m5", paper_evidence={"paper_days": 14, "fills": 40})
+        reg.advance_to_shadow(
+            "m5",
+            manifest_verified=True,
+            conformance_passed=True,
+            ml_test_score_min=4.0,
+            pretrade_guard_passed=True,
+            kill_switch_drill_passed=True,
+        )
+        entry = reg.promote_to_live(
+            "m5",
+            paper_evidence={"paper_days": 30, "fills": 40},
+            require_human_approval=False,
+        )
         assert entry["status"] == STATUS_LIVE
         assert reg.get("m5")["status"] == STATUS_LIVE
 
@@ -181,4 +193,5 @@ class TestModelRegistry:
         )
         entry = reg.register("m8", "X", "h", report)
         # Re-serializing the entry must not crash on numpy types.
-        json.dumps(entry)
+        dumped = json.dumps(entry)
+        assert '"m8"' in dumped

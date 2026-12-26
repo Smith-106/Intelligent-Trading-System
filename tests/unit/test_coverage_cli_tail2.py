@@ -162,8 +162,9 @@ class TestDisplayHelpersTail2:
         fake.negative_shifts = [{"where": "m", "line": 1, "snippet": "s"}]
         fake.notes = ["note1"]
         cli_main._display_causal_preflight(fake)
+        fake.summary.assert_called_once()
 
-    def test_display_lookahead_findings(self) -> None:
+    def test_display_lookahead_findings(self, capsys: pytest.CaptureFixture[str]) -> None:
         fake = MagicMock()
         fake.passed = False
         fake.strategy = "s"
@@ -171,8 +172,9 @@ class TestDisplayHelpersTail2:
         fake.source_path = "src.py"
         fake.findings = [SimpleNamespace(severity="high", line=1, pattern="p", snippet="sn")]
         cli_main._display_lookahead(fake)
+        assert "LOOK-AHEAD SCAN" in capsys.readouterr().out
 
-    def test_display_recursive_cycles(self) -> None:
+    def test_display_recursive_cycles(self, capsys: pytest.CaptureFixture[str]) -> None:
         fake = MagicMock()
         fake.passed = False
         fake.strategy = "s"
@@ -180,6 +182,7 @@ class TestDisplayHelpersTail2:
         fake.indicator_deps = {"m": ["a"]}
         fake.cycles = [["a", "b"]]
         cli_main._display_recursive(fake)
+        assert "RECURSIVE ANALYSIS" in capsys.readouterr().out
 
 
 # ------------------------------------------------------------------ ai actions
@@ -376,7 +379,7 @@ class TestAiActionsTail:
                 ],
             )
         assert result.exit_code == 0
-        assert "falling back to IndicatorEngine" in result.output
+        assert "falling back to DefaultCanonicalFeaturePipeline" in result.output
 
     def test_ai_register_no_model_id(self) -> None:
         result = runner.invoke(app, ["ai", "register"])

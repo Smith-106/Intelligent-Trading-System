@@ -18,6 +18,8 @@ export interface StreamFreshnessState {
 }
 
 const SYNC_CHANNEL_NAME = "quantflow-station-sync";
+const BASE_RECONNECT_MS = 1_000;
+const MAX_RECONNECT_MS = 30_000;
 
 export function classifyFreshness(
   ageSeconds: number | null,
@@ -85,10 +87,13 @@ export function useSessionStream(): StreamFreshnessState {
     return () => channel?.close();
   }, [queryClient]);
 
-  // Single-process SSE stream using fetch() so Authorization: Bearer header is supported.
+  // Single-process SSE stream using fetch() so Authorization: Bearer header is supported,
+  // with bounded exponential-backoff reconnect on disconnect/transient failure (W3-02).
   useEffect(() => {
     let active = true;
-    const controller = new AbortController();
+    let retryCount = 0;
+    let reconnectTimer: number | null = null;
+    let controller: AbortController | null = null;
 
     const recordServerTimestamp = (iso: string | undefined) => {
       if (!iso) return;
@@ -100,7 +105,22 @@ export function useSessionStream(): StreamFreshnessState {
       setNowMs(localNow);
     };
 
+    const scheduleReconnect = () => {
+      if (!active) return;
+      const jitterMs = Math.floor(Math.random() * 250);
+      const backoffMs =
+        Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * 2 ** retryCount) + jitterMs;
+      retryCount += 1;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        void connect();
+      }, backoffMs);
+    };
+
     const connect = async () => {
+      if (!active) return;
+      controller = new AbortController();
+      let shouldReconnect = true;
       try {
         const headers = new Headers({ Accept: "text/event-stream" });
         const token = getStationToken();
@@ -110,6 +130,11 @@ export function useSessionStream(): StreamFreshnessState {
           headers,
           signal: controller.signal,
         });
+        if (resp.status === 401 || resp.status === 403) {
+          shouldReconnect = false;
+          if (active) setConnected(false);
+          return;
+        }
         if (!resp.ok || !resp.body) {
           if (active) setConnected(false);
           return;
@@ -127,6 +152,7 @@ export function useSessionStream(): StreamFreshnessState {
           buffer = frames.pop() ?? "";
           for (const frame of frames) {
             if (!frame.trim()) continue;
+            retryCount = 0;
             if (frame.startsWith(": heartbeat ")) {
               recordServerTimestamp(frame.slice(": heartbeat ".length).trim());
               continue;
@@ -154,14 +180,23 @@ export function useSessionStream(): StreamFreshnessState {
       } catch {
         // Fallback polling handled by React Query; mark disconnected cleanly.
       } finally {
-        if (active) setConnected(false);
+        if (active) {
+          setConnected(false);
+          if (shouldReconnect) {
+            scheduleReconnect();
+          }
+        }
       }
     };
 
     void connect();
     return () => {
       active = false;
-      controller.abort();
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      controller?.abort();
     };
   }, [queryClient]);
 

@@ -1085,8 +1085,7 @@ def run(
     from quantflow.monitoring.sink import create_default_sink
     from quantflow.trading.session import TradingSession
 
-    cfg = load_config(config)
-    cfg.execution.mode = mode
+    cfg = load_config(config, cli_overrides={"execution": {"mode": mode}})
 
     strategy_factories = _get_strategy_factories()
 
@@ -1399,14 +1398,14 @@ def _ai_train(
     )
 
     cfg = _load(config)
+    pipeline_dag_hash = ""
     if features_csv and close_csv:
         features = pd.read_csv(features_csv)
         close = pd.read_csv(close_csv)["close"]
         console.print(f"[bold blue]Training from CSVs ({len(features)} rows)[/]")
     else:
-        from quantflow.data.feature_store import FeatureStore
         from quantflow.data.store import store_scope
-        from quantflow.indicators.engine import IndicatorEngine
+        from quantflow.indicators.canonical_pipeline import DefaultCanonicalFeaturePipeline
 
         with store_scope(cfg.data.parquet_dir, cfg.data.duckdb_path) as store:
             resolved = _resolve_stored_symbol(store, symbol)
@@ -1443,20 +1442,19 @@ def _ai_train(
                     else:
                         console.print(
                             "[yellow]Discovered factors not materializable — "
-                            "falling back to IndicatorEngine FeatureStore[/]"
+                            "falling back to DefaultCanonicalFeaturePipeline[/]"
                         )
                         features = None
 
             if features is None:
-                engine = IndicatorEngine()
-                fs = FeatureStore(cfg.data.parquet_dir, indicator_computer=engine)
-                resolved_ml = store.resolve_symbol(symbol)
-                raw = store.query(resolved_ml)
-                features = fs.compute_features(resolved_ml, int(raw["timestamp"].max()), [], store)
-                close = raw["close"]
+                canon = DefaultCanonicalFeaturePipeline()
+                frame = canon.compute_preset(df, "ai_factor")
+                features = frame.df.fillna(0.0)
+                close = df["close"].reindex(features.index)
+                pipeline_dag_hash = frame.pipeline_dag_hash
                 console.print(
-                    f"[bold blue]Training on IndicatorEngine features for {symbol} "
-                    f"({len(features)} rows) — explicit fallback path[/]"
+                    f"[bold blue]Training on DefaultCanonicalFeaturePipeline (ai_factor) "
+                    f"for {symbol} ({len(features)} rows, dag={pipeline_dag_hash[:12]})[/]"
                 )
 
     features = features.drop(columns=["timestamp", "symbol", "computed_at"], errors="ignore")
@@ -1465,12 +1463,21 @@ def _ai_train(
     pipe = AITrainingPipeline(
         validation_kwargs={"cpcv_groups": 4, "cpcv_test_groups": 1, "wfo_windows": 3}
     )
-    report = pipe.train(features, close, None, n_estimators=50, max_depth=3)
+    artifact_dir = Path(cfg.ai.registry_dir) / "artifacts"
+    report = pipe.train(
+        features,
+        close,
+        None,
+        artifact_dir=artifact_dir,
+        pipeline_dag_hash=pipeline_dag_hash,
+        n_estimators=50,
+        max_depth=3,
+    )
 
     # Persist the training report so 'ai register --model-id <id>' can consume it.
     import json
 
-    model_id = f"model-{report.features_hash}"
+    model_id = getattr(report, "model_id", "") or f"model-{report.features_hash}"
     report_dir = Path("data/ai_reports")
     report_dir.mkdir(parents=True, exist_ok=True)
     report_path = report_dir / f"{model_id}.json"
@@ -1561,6 +1568,7 @@ def _ai_register(model_id: str, config: str, registry_dir: str = "") -> None:
         model_cls=str(report.get("model_cls", "unknown")),
         features_hash=str(report.get("features_hash", "")),
         validation_report=validation_report,
+        artifact_manifest=report.get("artifact_manifest"),
     )
     color = "green" if entry["status"] == "paper" else "red"
     console.print(f"[{color}]model {model_id} status={entry['status']}[/]")

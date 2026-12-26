@@ -101,7 +101,7 @@ class TestPromotionGateFSM:
     def test_stage_2_to_3_all_guards_and_mid_soak_retryable(self) -> None:
         valid_approval = HumanLiveApproval(
             approved_by="ops-lead",
-            approval_signature="sig-2026-canary",
+            approval_signature="hmac-sha256:" + "a" * 64,
             notional_cap_usd=25_000.0,
             approved_at="2026-12-26T00:00:00Z",
         )
@@ -214,6 +214,15 @@ class TestModelRegistryPromotionAndRollback:
         reg = ModelRegistry(tmp_path, require_human_approval=True)
         entry = reg.register("m-soak", "LGBM", "dag-h1", _go_report())
         assert entry["status"] == STATUS_PAPER
+        assert entry["promotion_stage"] == PromotionStage.STAGE_1_CONFORMANCE.value
+        entry = reg.advance_to_shadow(
+            "m-soak",
+            manifest_verified=True,
+            conformance_passed=True,
+            ml_test_score_min=4.0,
+            pretrade_guard_passed=True,
+            kill_switch_drill_passed=True,
+        )
         assert entry["promotion_stage"] == PromotionStage.STAGE_2_SHADOW.value
 
         # Mid-soak attempt fails closed WITHOUT killing the candidate
@@ -225,7 +234,7 @@ class TestModelRegistryPromotionAndRollback:
         assert mid["promotion_stage"] == PromotionStage.STAGE_2_SHADOW.value
 
         # Missing human approval keeps candidate in STAGE_2_SHADOW
-        reg.attach_paper_evidence("m-soak", {"paper_days": 14, "fills": 40})
+        reg.attach_paper_evidence("m-soak", {"paper_days": 30, "fills": 40})
         with pytest.raises(ModelRegistryError, match="human_approval"):
             reg.promote_to_live("m-soak")
         still_shadow = reg.get("m-soak")
@@ -235,7 +244,7 @@ class TestModelRegistryPromotionAndRollback:
         # Override rate > 8% blocks promotion while keeping STAGE_2_SHADOW
         approval = HumanLiveApproval(
             approved_by="risk-officer",
-            approval_signature="ed25519:ok",
+            approval_signature="ed25519:" + "b" * 64,
             notional_cap_usd=10_000.0,
         )
         with pytest.raises(ModelRegistryError, match="Override Rate"):
@@ -283,9 +292,17 @@ class TestModelRegistryPromotionAndRollback:
         # Explicit require_human_approval=False override on strict registry works
         strict_reg = ModelRegistry(tmp_path / "strict", require_human_approval=True)
         strict_reg.register("m-ov", "RF", "h", _go_report())
+        strict_reg.advance_to_shadow(
+            "m-ov",
+            manifest_verified=True,
+            conformance_passed=True,
+            ml_test_score_min=4.0,
+            pretrade_guard_passed=True,
+            kill_switch_drill_passed=True,
+        )
         promoted = strict_reg.promote_to_live(
             "m-ov",
-            paper_evidence={"paper_days": 14, "fills": 30},
+            paper_evidence={"paper_days": 30, "fills": 30},
             require_human_approval=False,
         )
         assert promoted["status"] == STATUS_LIVE

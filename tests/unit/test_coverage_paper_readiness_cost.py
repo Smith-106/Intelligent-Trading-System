@@ -88,7 +88,7 @@ class TestPaperReadinessConfig:
 
     def test_to_dict_roundtrip(self) -> None:
         d = PaperReadinessConfig().to_dict()
-        assert d["min_paper_days"] == 7.0
+        assert d["min_paper_days"] == 28.0
         assert d["enabled"] is True
 
 
@@ -206,14 +206,14 @@ class TestPaperReadinessChecks:
         assert any("orders unmeasurable" in r for r in out["reasons"])
 
     def test_pass_happy_path(self) -> None:
-        out = check_paper_readiness({"paper_days": 8.0, "fills": 25, "orders": 5})
+        out = check_paper_readiness({"paper_days": 30.0, "fills": 25, "orders": 5})
         assert out["passed"] is True
-        assert out["measured"]["paper_days"] == 8.0
+        assert out["measured"]["paper_days"] == 30.0
 
     def test_assert_raises_on_fail_and_returns_on_pass(self) -> None:
         with pytest.raises(PaperReadinessError):
             assert_paper_readiness(None)
-        out = assert_paper_readiness({"paper_days": 9.0, "fills": 30})
+        out = assert_paper_readiness({"paper_days": 30.0, "fills": 30})
         assert out["passed"] is True
 
     def test_assert_report_ready_when_missing_override(self) -> None:
@@ -229,7 +229,7 @@ class TestPaperReadinessChecks:
 
     def test_assert_report_picks_evidence(self) -> None:
         out = assert_report_paper_ready(
-            {"paper_evidence": {"paper_days": 10.0, "fills": 50}},
+            {"paper_evidence": {"paper_days": 30.0, "fills": 50}},
             require_when_missing=True,
         )
         assert out["passed"] is True
@@ -337,7 +337,9 @@ class TestRejectZeroCostOnlyGo:
             )
 
     def test_passes_when_prod_positive(self) -> None:
-        reject_zero_cost_only_go({"fee_slip_grid": _default_grid()})
+        grid = _default_grid()
+        reject_zero_cost_only_go({"fee_slip_grid": grid})
+        assert len(grid) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -428,7 +430,8 @@ class TestFundingTca:
             require_funding_tca({"funding_tca": {"mode": "assumption", "notes": "x"}})
 
     def test_require_funding_tca_ok(self) -> None:
-        require_funding_tca({"funding_tca": build_funding_tca()})
+        out = require_funding_tca({"funding_tca": build_funding_tca()})
+        assert out["mode"] == "assumption"
 
     def test_summarize_empty_raises(self) -> None:
         with pytest.raises(CostFidelityError, match="empty"):
@@ -466,6 +469,7 @@ class TestAttachAndGate:
             funding_tca=build_funding_tca(),
         )
         assert_promotion_cost_ready(report, require_funding=True, require_execution_path=True)
+        assert report["decision"] == "GO"
 
     def test_assert_promotion_cost_ready_missing_funding(self) -> None:
         report = attach_cost_fidelity(

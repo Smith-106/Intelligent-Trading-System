@@ -157,7 +157,26 @@ class TestCLIBasics:
         assert ("loop", "ETH/USDT", "5m", 3) in events
         assert ("stop", None) in events
 
-    def test_run_command_requires_okx_credentials_for_live_mode(self) -> None:
+    def test_run_command_requires_okx_credentials_for_live_mode(self, tmp_path) -> None:
+        live_cfg = tmp_path / "live.yaml"
+        live_cfg.write_text(
+            "\n".join(
+                [
+                    "risk:",
+                    "  kill_switch_enabled: true",
+                    "  hard_limits:",
+                    "    enabled: true",
+                    "  exchange_health:",
+                    "    enabled: true",
+                    "reconciliation:",
+                    "  enabled: true",
+                    "state:",
+                    "  enabled: true",
+                    "  audit_log_path: ./data/state/audit.jsonl",
+                ]
+            ),
+            encoding="utf-8",
+        )
         result = runner.invoke(
             app,
             [
@@ -166,6 +185,8 @@ class TestCLIBasics:
                 "live",
                 "--strategy",
                 "trend_following",
+                "--config",
+                str(live_cfg),
             ],
         )
 

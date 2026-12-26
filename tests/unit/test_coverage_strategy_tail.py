@@ -108,7 +108,7 @@ class TestModelRegistryTail:
 
     def test_promote_to_live_with_evidence(self, tmp_path: Path) -> None:
         """L225: evidence not None branch on promote_to_live."""
-        reg = ModelRegistry(tmp_path / "registry")
+        reg = ModelRegistry(tmp_path / "registry", require_human_approval=False)
         reg.register("m1", "ModelCls", "hash123", {"passed": True, "decision": "GO"})
         # promote_to_live requires status == paper; use attach_paper_evidence path first
         entry = reg.get("m1")

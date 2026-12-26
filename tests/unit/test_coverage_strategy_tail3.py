@@ -169,7 +169,11 @@ class TestCpcvTail3:
 class TestModelRegistryTail3:
     def test_promote_to_live_without_evidence(self, tmp_path: Path) -> None:
         """L213-215: evidence None → no paper_evidence write."""
-        reg = ModelRegistry(tmp_path / "r", paper_readiness=PaperReadinessConfig(enabled=False))
+        reg = ModelRegistry(
+            tmp_path / "r",
+            paper_readiness=PaperReadinessConfig(enabled=False),
+            require_human_approval=False,
+        )
         reg.register("m1", "Cls", "h", {"passed": True, "decision": "GO"})
         e = reg.get("m1")
         e["status"] = "paper"

@@ -34,10 +34,20 @@ from quantflow.common.drift_protocol import (
     FallbackAction,
     ModelArtifactManifest,
 )
+from quantflow.common.ml_governance import (
+    EsmaRecalibrationBudget,
+    EsmaRecalibrationGuard,
+    RecalibrationRecord,
+    RecalibrationVerdict,
+)
 from quantflow.common.monitoring_sink import MonitoringSink
 
 __all__ = [
     "DefaultDriftMonitor",
+    "EsmaRecalibrationBudget",
+    "EsmaRecalibrationGuard",
+    "RecalibrationRecord",
+    "RecalibrationVerdict",
     "compute_feature_psi",
     "page_hinkley_detect",
 ]

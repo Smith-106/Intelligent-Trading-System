@@ -21,6 +21,7 @@ from quantflow.common.models import (
     Position,
     Signal,
 )
+from quantflow.common.portfolio_governance import SleevePolicy, SleeveRegistry
 from quantflow.execution.exchange_health import (
     DEFAULT_MIN_SAMPLES,
     RECOVERY_SUCCESS_STREAK,
@@ -32,7 +33,7 @@ from quantflow.signal.funding_risk_gate import REASON, evaluate_funding_risk
 from quantflow.signal.optimizer import MeanVarianceOptimizer, RiskParityOptimizer
 from quantflow.signal.portfolio import PendingEntry, PendingView, PortfolioManager
 from quantflow.signal.position_sizer import PositionSizer
-from quantflow.signal.risk_engine import RiskEngine, _infer_sleeve
+from quantflow.signal.risk_engine import RiskEngine
 from quantflow.signal.risk_metrics import (
     bootstrap_cvar,
     conditional_var,
@@ -116,12 +117,22 @@ class TestW0PR3BookAndFundingFailClosed:
 
 
 class TestW0PR3RiskEngine:
-    def test_infer_sleeve_mapping(self) -> None:
-        assert _infer_sleeve("") is None
-        assert _infer_sleeve("btc_overlay_alpha") == "overlay"
-        assert _infer_sleeve("btc_beta_core") == "beta"
-        assert _infer_sleeve("spot_hodl") == "beta"
-        assert _infer_sleeve("trend_following") is None
+    def test_typed_sleeve_registry_mapping(self) -> None:
+        registry = SleeveRegistry(
+            {
+                "overlay": SleevePolicy("overlay", 0.35, 0.35, 0.05),
+                "beta": SleevePolicy("beta", 0.80, 0.80, 0.08),
+            }
+        )
+        registry.bind("btc_overlay_alpha", "overlay")
+        registry.bind("btc_beta_core", "beta")
+        registry.bind("spot_hodl", "beta")
+        engine = RiskEngine(RiskConfig(), sleeve_registry=registry)
+        assert engine.resolve_sleeve("") is None
+        assert engine.resolve_sleeve("btc_overlay_alpha") == "overlay"
+        assert engine.resolve_sleeve("btc_beta_core") == "beta"
+        assert engine.resolve_sleeve("spot_hodl") == "beta"
+        assert engine.resolve_sleeve("trend_following") is None
 
     def test_non_finite_signal_rejected(self) -> None:
         engine = RiskEngine(RiskConfig())
@@ -179,7 +190,15 @@ class TestW0PR3RiskEngine:
             factor_sleeve_limits={"overlay": 0.35, "beta": 0.80},
             kill_drawdown=0.20,
         )
-        engine = RiskEngine(RiskConfig(), book_risk_budget=budget)
+        registry = SleeveRegistry(
+            {
+                "overlay": SleevePolicy("overlay", 0.35, 0.35, 0.05),
+                "beta": SleevePolicy("beta", 0.80, 0.80, 0.08),
+            }
+        )
+        registry.bind("btc_overlay", "overlay")
+        registry.bind("btc_beta", "beta")
+        engine = RiskEngine(RiskConfig(), book_risk_budget=budget, sleeve_registry=registry)
 
         # Held position + pending for same strategy/sleeve -> blocks SHORT entry on strategy share.
         pf = Portfolio(cash=100_000.0)

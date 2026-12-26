@@ -164,7 +164,7 @@ def deflated_sharpe_ratio(
         "sample_length": int(sample_length),
         "annualize_factor": ann_factor,
         "is_psr": effective_n == 1,
-        "passed": dsr > 0.95,
+        "passed": dsr >= 0.95,
     }
 
     logger.info(

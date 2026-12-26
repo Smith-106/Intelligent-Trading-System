@@ -20,7 +20,7 @@ import pandas as pd
 
 from quantflow.common.drift_protocol import ModelArtifactManifest
 from quantflow.common.trial_ledger import TrialLedger, TrialStatus
-from quantflow.strategy.model_artifact import save_signed_artifact
+from quantflow.strategy.model_artifact import compute_dataset_sha256, save_signed_artifact
 
 logger = logging.getLogger(__name__)
 
@@ -209,6 +209,10 @@ class AITrainingPipeline:
             axis=1,
             join="inner",
         ).dropna()
+        fwd_ret = aligned["close"].pct_change(self.forecast_horizon).shift(-self.forecast_horizon)
+        valid_label_mask = fwd_ret.notna()
+        aligned = aligned.loc[valid_label_mask]
+        fwd_ret = fwd_ret.loc[valid_label_mask]
         if len(aligned) < 60:
             logger.warning("AITrainingPipeline: insufficient rows (%d)", len(aligned))
             f_hash = _features_hash(features)
@@ -258,15 +262,7 @@ class AITrainingPipeline:
 
         feature_cols = [c for c in aligned.columns if c != "close"]
         X = aligned[feature_cols].values
-        y = (
-            aligned["close"]
-            .pct_change(self.forecast_horizon)
-            .shift(-self.forecast_horizon)
-            .gt(0)
-            .astype(int)
-            .values
-        )
-        y = np.where(np.isnan(y), 0, y).astype(int)
+        y = fwd_ret.gt(0.0).to_numpy(dtype=int)
         model.fit(X[:train_end], y[:train_end])
 
         # Strictly out-of-sample probability + signals on [split:] only (zero IS leakage).
@@ -345,7 +341,9 @@ class AITrainingPipeline:
             reason=reason_str,
         )
 
-        dag_hash = pipeline_dag_hash or f_hash
+        resolved_dag_hash = pipeline_dag_hash.strip()
+        if not resolved_dag_hash:
+            resolved_dag_hash = f"dataset:{compute_dataset_sha256(aligned[feature_cols])}"
         manifest_path_str = ""
         weights_sha = ""
         signed_manifest: ModelArtifactManifest | None = None
@@ -357,7 +355,7 @@ class AITrainingPipeline:
                 model=model,
                 model_id=resolved_id,
                 weights_path=weights_file,
-                pipeline_dag_hash=dag_hash,
+                pipeline_dag_hash=resolved_dag_hash,
                 features=aligned[feature_cols].iloc[:train_end],
                 baseline_positive_rate=float(np.mean(y[:train_end] > 0.5)),
                 baseline_brier_score=brier_score,
@@ -379,7 +377,7 @@ class AITrainingPipeline:
             reason=reason_str,
             manifest_path=manifest_path_str,
             weights_sha256=weights_sha,
-            pipeline_dag_hash=dag_hash,
+            pipeline_dag_hash=resolved_dag_hash,
             brier_score=brier_score,
             calibration_half_width=cal_half_width,
             artifact_manifest=signed_manifest,

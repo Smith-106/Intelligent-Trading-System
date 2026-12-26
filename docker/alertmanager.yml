@@ -28,4 +28,10 @@ inhibit_rules:
 
 receivers:
   - name: local-journal
+    webhook_configs:
+      - url: "http://host.docker.internal:8088/api/monitoring/alerts"
+        send_resolved: true
   - name: local-critical
+    webhook_configs:
+      - url: "http://host.docker.internal:8088/api/monitoring/alerts"
+        send_resolved: true

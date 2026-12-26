@@ -21,6 +21,7 @@ from quantflow.common.event_bus import Event, EventBus
 from quantflow.common.models import EVENT_FILL, EVENT_ORDER, EVENT_RISK, EVENT_SIGNAL
 from quantflow.common.numeric import safe_number
 from quantflow.common.redaction import redact_secrets
+from quantflow.common.signal_trust_bridge import translate_signal_event_for_station
 from quantflow.common.validators import validate_symbol
 from quantflow.monitoring.metrics import update_portfolio_metrics
 from quantflow.monitoring.sink import create_default_sink
@@ -201,8 +202,10 @@ class StationSessionManager:
             if self._runtime and not self._runtime.loop_task.done():
                 raise RuntimeError("A trading session is already running.")
 
-            config = load_config(resolve_config_path_safe(request.config_path or self._config_path))
-            config.execution.mode = request.mode
+            config = load_config(
+                resolve_config_path_safe(request.config_path or self._config_path),
+                cli_overrides={"execution": {"mode": request.mode}},
+            )
             # CLAUDE.md mandates live/sandbox mode must have the kill switch
             # enabled. Enforce it at session start rather than only checking
             # for a kill switch object at trigger time.
@@ -216,7 +219,12 @@ class StationSessionManager:
                     raise ValueError(f"Unknown strategy: {strategy_name}")
                 strategies.append(factory(None))
 
-            session = TradingSession(config, strategies, monitoring_sink=create_default_sink())
+            session = TradingSession(
+                config,
+                strategies,
+                monitoring_sink=create_default_sink(),
+                override_rate_provider=self._override_rate_snapshot,
+            )
             session.adjust_capital(request.capital)
             gateway_config = _gateway_config_from_env(
                 request.mode,
@@ -530,6 +538,18 @@ class StationSessionManager:
         stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
         return f"station-{stamp}-{secrets.token_urlsafe(16)}"
 
+    def current_operator_id(self) -> str | None:
+        """Return the authenticated non-secret operator identifier for audit records."""
+        return self._operator_id()
+
+    def _override_rate_snapshot(self) -> tuple[float, int]:
+        """Supply live rolling 30d human-override governance stats to RiskEngine (W3-04)."""
+        summary = self._history_store.human_override_summary()
+        if not summary["chain_valid"]:
+            # Fail-closed into BLOCK (>15%, n>=20) if the audit chain is tampered.
+            return 1.0, 20
+        return float(summary["override_rate"]), int(summary["sample_count"])
+
     @staticmethod
     def _operator_id() -> str | None:
         """A non-secret identifier for the operator who started the session.
@@ -605,6 +625,10 @@ class StationSessionManager:
     ) -> Callable[[Event], None]:
         def handler(event: Event) -> None:
             payload = _jsonable(event.data or {})
+            if event_type == EVENT_SIGNAL:
+                # SEAM-QI-06: normalize confidence_lower/confidence_upper and
+                # factor_attributions for Station DecisionTrustDrawer.
+                payload = translate_signal_event_for_station(payload)
             title, level, message = self._describe_event(event_type, payload)
             # Buffer instead of writing synchronously on the bar loop.
             runtime.pending_events.append(

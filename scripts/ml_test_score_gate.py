@@ -17,12 +17,13 @@ Scoring per item:
 
 The overall score is the **weakest-link** pillar score ``min(data, model,
 infra, monitor)`` (out of ``7.0``). Exits ``0`` iff ``weakest_link > min_score``
-(default ``3.0``), otherwise ``1``.
+(default ``3.5``), otherwise ``1``.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import sys
 from collections.abc import Sequence
@@ -69,10 +70,12 @@ RUBRIC_ITEMS: tuple[RubricItem, ...] = (
         title="All features are beneficial (drift sensitivity & pruning)",
         code_evidence=(
             EvidenceSpec("quantflow/strategy/drift_monitor.py", ("feature_psi",)),
-            EvidenceSpec("quantflow/strategy/research/iaf_prune_cpcv.py", ("def ",)),
+            EvidenceSpec("quantflow/strategy/research/iaf_prune_cpcv.py", ("run_iaf_prune_cpcv",)),
         ),
         test_evidence=(
-            EvidenceSpec("tests/unit/test_w3_pr1_drift_artifacts_trust.py", ("DriftMonitor",)),
+            EvidenceSpec(
+                "tests/unit/test_w3_pr1_drift_artifacts_trust.py", ("DefaultDriftMonitor",)
+            ),
         ),
     ),
     RubricItem(
@@ -98,10 +101,8 @@ RUBRIC_ITEMS: tuple[RubricItem, ...] = (
         item_id="D5",
         pillar="data",
         title="New features can be added quickly via factor registry",
-        code_evidence=(EvidenceSpec("quantflow/indicators/base.py", ("class FactorRegistry",)),),
-        test_evidence=(
-            EvidenceSpec("tests/unit/test_w0_pr4_strategy_validation_hardening.py", ("def test_",)),
-        ),
+        code_evidence=(EvidenceSpec("quantflow/indicators/base.py", ("FactorRegistry",)),),
+        test_evidence=(EvidenceSpec("tests/unit/test_indicators.py", ("FactorRegistry",)),),
     ),
     RubricItem(
         item_id="D6",
@@ -109,7 +110,7 @@ RUBRIC_ITEMS: tuple[RubricItem, ...] = (
         title="Data pipeline tested for quality, gaps, and causal cleaning",
         code_evidence=(
             EvidenceSpec("quantflow/data/dq_monitor.py", ("validate_bar",)),
-            EvidenceSpec("quantflow/data/cleaner.py", ("def ",)),
+            EvidenceSpec("quantflow/data/cleaner.py", ("clean_ohlcv",)),
         ),
         test_evidence=(
             EvidenceSpec("tests/unit/test_w1_pr2_canonical_pit_data.py", ("DataQualityMonitor",)),
@@ -134,9 +135,7 @@ RUBRIC_ITEMS: tuple[RubricItem, ...] = (
         item_id="M1",
         pillar="model",
         title="Model specs reviewed and registered fail-closed",
-        code_evidence=(
-            EvidenceSpec("quantflow/strategy/model_registry.py", ("class ModelRegistry",)),
-        ),
+        code_evidence=(EvidenceSpec("quantflow/strategy/model_registry.py", ("ModelRegistry",)),),
         test_evidence=(
             EvidenceSpec("tests/unit/test_ai_training_registry.py", ("ModelRegistry",)),
         ),
@@ -154,7 +153,10 @@ RUBRIC_ITEMS: tuple[RubricItem, ...] = (
             ),
         ),
         test_evidence=(
-            EvidenceSpec("tests/unit/test_w2_pr1_fidelity_and_is.py", ("ImplementationShortfall",)),
+            EvidenceSpec(
+                "tests/unit/test_w2_pr1_fidelity_and_is.py",
+                ("compute_implementation_shortfall",),
+            ),
         ),
     ),
     RubricItem(
@@ -191,10 +193,12 @@ RUBRIC_ITEMS: tuple[RubricItem, ...] = (
             EvidenceSpec(
                 "quantflow/strategy/research/benchmark_excess.py", ("gate_beats_benchmark",)
             ),
-            EvidenceSpec("quantflow/strategy/templates/trend_following.py", ("class ",)),
+            EvidenceSpec(
+                "quantflow/strategy/templates/trend_following.py", ("TrendFollowingStrategy",)
+            ),
         ),
         test_evidence=(
-            EvidenceSpec("tests/unit/test_w2_pr3_stat_gates_golden.py", ("def test_",)),
+            EvidenceSpec("tests/unit/test_w2_pr3_stat_gates_golden.py", ("benchmark_close",)),
         ),
     ),
     RubricItem(
@@ -243,17 +247,22 @@ RUBRIC_ITEMS: tuple[RubricItem, ...] = (
         title="Model specification code is unit tested with strict branch coverage",
         code_evidence=(EvidenceSpec("pyproject.toml", ("branch = true", "fail_under = 100")),),
         test_evidence=(
-            EvidenceSpec("tests/unit/test_w3_pr1_drift_artifacts_trust.py", ("def test_",)),
+            EvidenceSpec(
+                "tests/unit/test_w3_pr1_drift_artifacts_trust.py",
+                ("ModelArtifactLoader", "DefaultDriftMonitor"),
+            ),
         ),
     ),
     RubricItem(
         item_id="I3",
         pillar="infra",
         title="Full ML/trading pipeline has end-to-end integration tests",
-        code_evidence=(EvidenceSpec("quantflow/trading/session.py", ("class TradingSession",)),),
+        code_evidence=(EvidenceSpec("quantflow/trading/session.py", ("TradingSession",)),),
         test_evidence=(
-            EvidenceSpec("tests/integration/test_paper_session_lifecycle.py", ("def test_",)),
-            EvidenceSpec("tests/integration/test_paper_reconcile_killswitch.py", ("def test_",)),
+            EvidenceSpec("tests/integration/test_paper_session_lifecycle.py", ("TradingSession",)),
+            EvidenceSpec(
+                "tests/integration/test_paper_reconcile_killswitch.py", ("TradingSession",)
+            ),
         ),
     ),
     RubricItem(
@@ -313,11 +322,13 @@ RUBRIC_ITEMS: tuple[RubricItem, ...] = (
                 ".github/workflows/ci.yml",
                 ("export_station_openapi.py --check", "wcag_audit.py", "ml_test_score_gate.py"),
             ),
-            EvidenceSpec("scripts/export_station_openapi.py", ("def main",)),
+            EvidenceSpec("scripts/export_station_openapi.py", ("main",)),
         ),
         test_evidence=(
-            EvidenceSpec("tests/unit/test_architecture_layers.py", ("def test_",)),
-            EvidenceSpec("tests/unit/test_web_contracts.py", ("def test_",)),
+            EvidenceSpec("tests/unit/test_architecture_layers.py", ("ALLOWED_DYNAMIC_IMPORTS",)),
+            EvidenceSpec(
+                "tests/unit/test_web_contracts.py", ("test_openapi_schema_and_exporter_check",)
+            ),
         ),
     ),
     # ---------------- Pillar 4: Monitoring (7 items) ----------------
@@ -357,10 +368,10 @@ RUBRIC_ITEMS: tuple[RubricItem, ...] = (
         title="Numerical stability, NaN/Inf fail-closed invariants & hard pre-trade guards",
         code_evidence=(
             EvidenceSpec("quantflow/signal/risk_engine.py", ("dry_run_check",)),
-            EvidenceSpec("quantflow/execution/pretrade_guard.py", ("PreTradeHardGuard",)),
+            EvidenceSpec("quantflow/execution/pretrade_guard.py", ("GatewayPreTradeGuard",)),
         ),
         test_evidence=(
-            EvidenceSpec("tests/unit/test_w0_pr3_risk_engine_hardening.py", ("def test_",)),
+            EvidenceSpec("tests/unit/test_w0_pr3_risk_engine_hardening.py", ("RiskEngine",)),
         ),
     ),
     RubricItem(
@@ -374,7 +385,10 @@ RUBRIC_ITEMS: tuple[RubricItem, ...] = (
             ),
         ),
         test_evidence=(
-            EvidenceSpec("tests/unit/test_web_killswitch_auth_parity.py", ("def test_",)),
+            EvidenceSpec(
+                "tests/unit/test_web_killswitch_auth_parity.py",
+                ("test_kill_switch_http_status_semantics",),
+            ),
         ),
     ),
     RubricItem(
@@ -386,7 +400,9 @@ RUBRIC_ITEMS: tuple[RubricItem, ...] = (
             EvidenceSpec("quantflow/monitoring/metrics.py", ("ML_CONCEPT_BRIER_DELTA",)),
         ),
         test_evidence=(
-            EvidenceSpec("tests/unit/test_w3_pr1_drift_artifacts_trust.py", ("page_hinkley",)),
+            EvidenceSpec(
+                "tests/unit/test_w3_pr1_drift_artifacts_trust.py", ("page_hinkley_detect",)
+            ),
         ),
     ),
     RubricItem(
@@ -424,7 +440,46 @@ RUBRIC_ITEMS: tuple[RubricItem, ...] = (
 PILLARS: tuple[str, ...] = ("data", "model", "infra", "monitor")
 
 
-def _check_evidence(repo_root: Path, specs: Sequence[EvidenceSpec]) -> tuple[bool, list[str]]:
+def _extract_python_ast_info(tree: ast.AST) -> tuple[set[str], int]:
+    """Collect AST-verified symbol names and count of asserting behavioral tests."""
+    symbols: set[str] = set()
+    asserting_tests = 0
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            symbols.add(node.name)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
+                "test_"
+            ):
+                has_assert = any(
+                    isinstance(sub, ast.Assert)
+                    or (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr in {"raises", "warns"}
+                    )
+                    for sub in ast.walk(node)
+                )
+                if has_assert:
+                    asserting_tests += 1
+        elif isinstance(node, ast.Name):
+            symbols.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            symbols.add(node.attr)
+        elif isinstance(node, ast.alias):
+            symbols.add(node.name.split(".")[-1])
+            if node.asname:
+                symbols.add(node.asname)
+        elif isinstance(node, ast.keyword) and node.arg:
+            symbols.add(node.arg)
+    return symbols, asserting_tests
+
+
+def _check_evidence(
+    repo_root: Path,
+    specs: Sequence[EvidenceSpec],
+    *,
+    is_test: bool = False,
+) -> tuple[bool, list[str]]:
     missing: list[str] = []
     for spec in specs:
         target = repo_root / spec.relpath
@@ -432,24 +487,37 @@ def _check_evidence(repo_root: Path, specs: Sequence[EvidenceSpec]) -> tuple[boo
             missing.append(f"missing file: {spec.relpath}")
             continue
         text = target.read_text(encoding="utf-8", errors="replace")
-        for token in spec.required_tokens:
-            if token not in text:
-                missing.append(f"missing token {token!r} in {spec.relpath}")
+        if target.suffix == ".py":
+            try:
+                tree = ast.parse(text, filename=spec.relpath)
+            except SyntaxError as exc:
+                missing.append(f"syntax error in {spec.relpath}: {exc}")
+                continue
+            symbols, asserting_tests = _extract_python_ast_info(tree)
+            for token in spec.required_tokens:
+                if token not in symbols:
+                    missing.append(f"missing AST symbol {token!r} in {spec.relpath}")
+            if is_test and asserting_tests == 0:
+                missing.append(f"no behavioral asserting test functions in {spec.relpath}")
+        else:
+            for token in spec.required_tokens:
+                if token not in text:
+                    missing.append(f"missing token {token!r} in {spec.relpath}")
     return len(missing) == 0, missing
 
 
 def evaluate_ml_test_score(
     repo_root: Path,
     *,
-    min_score: float = 3.0,
+    min_score: float = 3.5,
 ) -> dict[str, Any]:
     """Evaluate all 28 Google ML Test Score items against ``repo_root``."""
     pillar_scores: dict[str, float] = {pillar: 0.0 for pillar in PILLARS}
     items_report: list[dict[str, Any]] = []
 
     for item in RUBRIC_ITEMS:
-        code_ok, code_missing = _check_evidence(repo_root, item.code_evidence)
-        test_ok, test_missing = _check_evidence(repo_root, item.test_evidence)
+        code_ok, code_missing = _check_evidence(repo_root, item.code_evidence, is_test=False)
+        test_ok, test_missing = _check_evidence(repo_root, item.test_evidence, is_test=True)
         if code_ok and test_ok:
             score = 1.0
         elif code_ok:
@@ -490,8 +558,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--min-score",
         type=float,
-        default=3.0,
-        help="Strict lower bound required for weakest pillar score (default: 3.0).",
+        default=3.5,
+        help="Strict lower bound required for weakest pillar score (default: 3.5).",
     )
     parser.add_argument(
         "--repo-root",

@@ -465,6 +465,7 @@ class TestPurgedWFOInFoldIAFAndModel5Gate:
             flat_close,
             entries,
             exits,
+            require_min_trl=False,
             triple_barrier_config={"profit_take_pct": 0.5, "stop_loss_pct": 0.5, "max_holding": 5},
         )
         assert g_tb["decision"] == "NO-GO"
@@ -473,7 +474,12 @@ class TestPurgedWFOInFoldIAFAndModel5Gate:
         # 4) Model-5 benchmark excess reject (strategy flat vs booming benchmark)
         bench_boom = pd.Series(np.linspace(100.0, 300.0, 100), index=idx)
         g_m5_fail = validation_gate(
-            close, entries, exits, benchmark_close=bench_boom, is_drag_pct=5.0
+            close,
+            entries,
+            exits,
+            require_min_trl=False,
+            benchmark_close=bench_boom,
+            is_drag_pct=5.0,
         )
         assert g_m5_fail["decision"] == "NO-GO"
         assert "Model-5" in g_m5_fail["reason"]
@@ -594,6 +600,7 @@ class TestPurgedWFOInFoldIAFAndModel5Gate:
                 trial_ledger=ledger,
                 strategy_id="solo",
                 symbol="BTC/USDT",
+                require_min_trl=False,
             )
             assert gate_res["decision"] == "GO"
             assert "sr_variance_trials" not in gate_res["checks"]["dsr"]

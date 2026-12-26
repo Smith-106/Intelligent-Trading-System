@@ -307,8 +307,11 @@ class TestMLEnsemble:
         assert (tmp_path / "model.manifest.json").is_file()
         assert not (tmp_path / "model_meta.joblib").exists()
 
-    def test_load_model_primary_only_meta_missing(self, tmp_path: Path) -> None:
+    def test_load_model_primary_only_meta_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Signed primary artifact loads cleanly; absent meta artifact leaves _meta_model None."""
+        monkeypatch.setenv("QUANTFLOW_ARTIFACT_HMAC_KEY", "test-ml-hmac-key")
         from sklearn.ensemble import GradientBoostingClassifier
 
         from quantflow.indicators.canonical_pipeline import DefaultCanonicalFeaturePipeline
@@ -332,7 +335,10 @@ class TestMLEnsemble:
         assert isinstance(strategy._model, GradientBoostingClassifier)
         assert strategy._meta_model is None
 
-    def test_load_model_primary_and_meta(self, tmp_path: Path) -> None:
+    def test_load_model_primary_and_meta(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("QUANTFLOW_ARTIFACT_HMAC_KEY", "test-ml-hmac-key")
         from sklearn.ensemble import GradientBoostingClassifier
 
         from quantflow.indicators.canonical_pipeline import DefaultCanonicalFeaturePipeline

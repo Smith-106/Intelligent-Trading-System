@@ -371,10 +371,36 @@ async def _session_history(request: web.Request) -> web.Response:
 
 
 async def _session_start(request: web.Request) -> web.Response:
+    service = request.app[STATION_SERVICE_KEY]
     manager = request.app[SESSION_MANAGER_KEY]
     payload = await _json_payload(request)
     try:
-        result = await manager.start(SessionStartRequest.model_validate(payload))
+        start_req = SessionStartRequest.model_validate(payload)
+        session_snapshot = await manager.snapshot()
+        what_if_req = SessionWhatIfRequest(
+            mode=start_req.mode,
+            strategies=list(start_req.strategies),
+            symbol=start_req.symbol,
+            timeframe=start_req.timeframe,
+            capital=start_req.capital,
+        )
+
+        def _run_what_if() -> dict[str, Any]:
+            return service.what_if_session(
+                what_if_req,
+                session_snapshot=session_snapshot,
+            )
+
+        precheck = await asyncio.to_thread(_run_what_if)
+        if not precheck.get("can_proceed", False):
+            blocked = [
+                str(item.get("message", ""))
+                for item in precheck.get("checks", [])
+                if item.get("severity") == "block"
+            ]
+            reason = "; ".join(m for m in blocked if m) or "pre-start what-if check blocked"
+            return web.json_response({"error": reason, "what_if": precheck}, status=409)
+        result = await manager.start(start_req)
     except (RuntimeError, ValueError) as exc:
         return _error_response(exc)
     return web.json_response(result)
@@ -433,6 +459,7 @@ async def _session_what_if(request: web.Request) -> web.Response:
 async def _session_override(request: web.Request) -> web.Response:
     """W3-PR5: GET status or POST hash-chained human override governance record."""
     service = request.app[STATION_SERVICE_KEY]
+    manager = request.app[SESSION_MANAGER_KEY]
     if request.method == "GET":
         summary = await asyncio.to_thread(service.human_override_status)
         return web.json_response(summary)
@@ -441,8 +468,51 @@ async def _session_override(request: web.Request) -> web.Response:
         req = HumanOverrideRequest.model_validate(payload)
     except ValueError as exc:
         return _error_response(exc)
-    result, status = await asyncio.to_thread(service.record_human_override, req)
+    operator_id = manager.current_operator_id()
+    result, status = await asyncio.to_thread(
+        service.record_human_override,
+        req,
+        operator_id=operator_id,
+    )
     return web.json_response(result, status=status)
+
+
+async def _monitoring_alerts_webhook(request: web.Request) -> web.Response:
+    """Receive Alertmanager webhook POST alerts into Station event history & SSE stream."""
+    service = request.app[STATION_SERVICE_KEY]
+    manager = request.app[SESSION_MANAGER_KEY]
+    try:
+        payload = await _json_payload(request)
+    except ValueError as exc:
+        return _error_response(exc)
+    alerts = payload.get("alerts")
+    if not isinstance(alerts, list):
+        return web.json_response({"error": "alerts field must be a list"}, status=400)
+    accepted = 0
+    for item in alerts:
+        if not isinstance(item, dict):
+            continue
+        labels_raw = item.get("labels")
+        labels: dict[str, Any] = labels_raw if isinstance(labels_raw, dict) else {}
+        annotations_raw = item.get("annotations")
+        annotations: dict[str, Any] = annotations_raw if isinstance(annotations_raw, dict) else {}
+        alert_name = str(labels.get("alertname", "alertmanager"))
+        severity = str(labels.get("severity", "warning")).lower()
+        level = "critical" if severity == "critical" else "warning"
+        summary = str(annotations.get("summary") or alert_name)[:256]
+        record = service.history_store.append_session_event(
+            {
+                "session_id": "alertmanager",
+                "event_type": "alertmanager",
+                "title": alert_name[:128],
+                "level": level,
+                "message": summary,
+                "data": {"status": str(item.get("status", "firing")), "labels": labels},
+            }
+        )
+        manager.publish_stream_event("alertmanager", record)
+        accepted += 1
+    return web.json_response({"status": "accepted", "accepted": accepted}, status=202)
 
 
 async def _session_stream(request: web.Request) -> web.StreamResponse:
@@ -562,6 +632,7 @@ def create_app(
     app.router.add_get("/api/workbench/state", _workbench_state)
     app.router.add_post("/api/workbench/state", _workbench_state)
     app.router.add_get("/api/monitoring", _monitoring)
+    app.router.add_post("/api/monitoring/alerts", _monitoring_alerts_webhook)
     app.router.add_get("/api/execution", _execution)
     app.router.add_get("/api/session", _session_snapshot)
     app.router.add_get("/api/session/events", _session_events)

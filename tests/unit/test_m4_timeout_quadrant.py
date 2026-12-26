@@ -46,9 +46,14 @@ class _StubStrategy(StrategyBase):
 # I/O replaced by deterministic fakes.  Returns (session, controls_dict).
 # ---------------------------------------------------------------------------
 def _make_session(monkeypatch: pytest.MonkeyPatch) -> tuple[TradingSession, dict[str, Any]]:
-    session = TradingSession(AppConfig(), [_StubStrategy()])
+    cfg = AppConfig()
+    cfg.risk.hard_limits.enabled = True
+    cfg.risk.exchange_health.enabled = True
+    cfg.reconciliation.enabled = True
+    cfg.state.enabled = True
+    cfg.execution.mode = "live"
+    session = TradingSession(cfg, [_StubStrategy()])
     session._running = True
-    session._config.execution.mode = "live"
 
     # ---- Fake DataFetcher (always returns empty DataFrame) ----
     class FakeFetcher:

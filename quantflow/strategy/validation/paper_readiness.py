@@ -39,7 +39,7 @@ class PaperReadinessConfig:
     """Configurable paper promotion floors (T016)."""
 
     enabled: bool = True
-    min_paper_days: float = 7.0
+    min_paper_days: float = 28.0
     min_fills: int = 20
     min_orders: int = 0  # 0 = do not enforce orders separately
     # If True, missing paper_evidence fails when enabled (strict promote path).
@@ -51,7 +51,7 @@ class PaperReadinessConfig:
             return cls()
         return cls(
             enabled=bool(raw.get("enabled", True)),
-            min_paper_days=float(raw.get("min_paper_days", 7.0)),
+            min_paper_days=float(raw.get("min_paper_days", 28.0)),
             min_fills=int(raw.get("min_fills", 20)),
             min_orders=int(raw.get("min_orders", 0)),
             require_evidence=bool(raw.get("require_evidence", True)),

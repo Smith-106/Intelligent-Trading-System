@@ -22,6 +22,7 @@ import { OverrideRateMeter } from "@/components/OverrideRateMeter";
 import {
   classifyFreshness,
   computeServerAgeSeconds,
+  useSessionStream,
 } from "@/hooks/use-session-stream";
 import { api } from "@/lib/api-client";
 import { useUIStore } from "@/stores/ui-store";
@@ -259,5 +260,35 @@ describe("W3-PR5 Freshness, WhatIf, Trust Drawer, Override Governance & Persiste
     expect(useUIStore.getState().density).toBe("compact");
     expect(useWorkbenchStore.getState().sessionForm.symbol).toBe("ETH/USDT");
     expect(useWorkbenchStore.getState().sessionForm.mode).toBe("sandbox");
+  });
+
+  it("useSessionStream schedules bounded exponential-backoff reconnect after disconnect (W3-02)", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi
+        .spyOn(globalThis, "fetch")
+        .mockRejectedValueOnce(new Error("transient disconnect"))
+        .mockResolvedValueOnce(new Response(null, { status: 503 }));
+
+      function StreamProbe() {
+        const s = useSessionStream();
+        return <div data-testid="stream-state">{s.level}</div>;
+      }
+
+      const { unmount } = render(<StreamProbe />, { wrapper: Wrapper });
+      await vi.advanceTimersByTimeAsync(1_400);
+      expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+      unmount();
+
+      // HTTP 401 stops reconnect loop instead of spinning forever
+      fetchMock.mockReset();
+      fetchMock.mockResolvedValue(new Response(null, { status: 401 }));
+      const second = render(<StreamProbe />, { wrapper: Wrapper });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      second.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

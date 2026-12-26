@@ -122,6 +122,34 @@ def compute_baseline_bins(
     return edges_map, probs_map
 
 
+def _extract_estimator_weights(estimator: Any, n_features: int) -> np.ndarray | None:
+    """Extract 1D feature weights from linear, tree, or calibrated sklearn estimators."""
+    if hasattr(estimator, "calibrated_classifiers_"):
+        fold_weights: list[np.ndarray] = []
+        for cal_clf in estimator.calibrated_classifiers_:
+            inner = getattr(cal_clf, "estimator", None)
+            w = _extract_estimator_weights(inner, n_features)
+            if w is not None:
+                fold_weights.append(w)
+        if fold_weights:
+            return np.mean(np.vstack(fold_weights), axis=0)
+        return None
+
+    coef = getattr(estimator, "coef_", None)
+    if coef is not None:
+        coef_arr = np.asarray(coef, dtype=float)
+        flat = coef_arr[-1] if coef_arr.ndim > 1 else coef_arr
+        if flat.shape[0] == n_features:
+            return flat
+
+    imp = getattr(estimator, "feature_importances_", None)
+    if imp is not None:
+        imp_arr = np.asarray(imp, dtype=float).ravel()
+        if imp_arr.shape[0] == n_features:
+            return imp_arr
+    return None
+
+
 def compute_local_attributions(
     model: Any,
     feature_row: Mapping[str, float] | pd.Series,
@@ -129,7 +157,7 @@ def compute_local_attributions(
     *,
     top_k: int = 3,
 ) -> tuple[FactorAttribution, ...]:
-    """Compute top-k deterministic local factor attributions (zero external SHAP dep)."""
+    """Compute top-k deterministic local factor attributions (unwrapping Pipeline/CalibratedCV)."""
     names = [str(n) for n in feature_names]
     if not names or top_k <= 0:
         return ()
@@ -144,21 +172,21 @@ def compute_local_attributions(
         dtype=float,
     )
 
-    weights: np.ndarray | None = None
-    coef = getattr(model, "coef_", None)
-    if coef is not None:
-        coef_arr = np.asarray(coef, dtype=float)
-        flat = coef_arr[-1] if coef_arr.ndim > 1 else coef_arr
-        if flat.shape[0] == len(names):
-            weights = flat
-    if weights is None:
-        imp = getattr(model, "feature_importances_", None)
-        if imp is not None:
-            imp_arr = np.asarray(imp, dtype=float).ravel()
-            if imp_arr.shape[0] == len(names):
-                weights = imp_arr
+    eval_model = model
+    eval_values = values
+    if hasattr(eval_model, "steps"):
+        steps = eval_model.steps
+        row_2d = eval_values.reshape(1, -1)
+        for _, transformer in steps[:-1]:
+            if hasattr(transformer, "transform"):
+                row_2d = np.asarray(transformer.transform(row_2d), dtype=float)
+        transformed = row_2d.ravel()
+        if transformed.shape[0] == len(names):
+            eval_values = transformed
+        eval_model = steps[-1][1]
 
-    raw_contribs = values if weights is None else weights * values
+    weights = _extract_estimator_weights(eval_model, len(names))
+    raw_contribs = eval_values if weights is None else weights * eval_values
 
     scored: list[FactorAttribution] = []
     for name, val, contrib in zip(names, values, raw_contribs, strict=True):
@@ -266,7 +294,7 @@ class ModelArtifactLoader:
         self,
         *,
         allowed_classes: frozenset[str] = ALLOWED_MODEL_CLASSES,
-        require_hmac: bool = False,
+        require_hmac: bool = True,
     ) -> None:
         self._allowed_classes = allowed_classes
         self._require_hmac = require_hmac

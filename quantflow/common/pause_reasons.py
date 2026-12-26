@@ -30,18 +30,34 @@ class PauseReasonSet:
     """
 
     _reasons: set[str] = field(default_factory=set)
+    _scoped_reasons: dict[str, set[str]] = field(default_factory=dict)
     _manual: bool = False
 
-    def add(self, reason: str) -> None:
+    def add(self, reason: str, *, scope: str | None = None) -> None:
         text = str(reason or "").strip()
-        if text:
+        if not text:
+            return
+        norm_scope = str(scope or "").strip()
+        if norm_scope:
+            self._scoped_reasons.setdefault(norm_scope, set()).add(text)
+        else:
             self._reasons.add(text)
 
-    def remove(self, reason: str) -> None:
-        self._reasons.discard(str(reason or "").strip())
+    def remove(self, reason: str, *, scope: str | None = None) -> None:
+        text = str(reason or "").strip()
+        norm_scope = str(scope or "").strip()
+        if norm_scope:
+            bucket = self._scoped_reasons.get(norm_scope)
+            if bucket is not None:
+                bucket.discard(text)
+                if not bucket:
+                    self._scoped_reasons.pop(norm_scope, None)
+        else:
+            self._reasons.discard(text)
 
     def clear(self) -> None:
         self._reasons.clear()
+        self._scoped_reasons.clear()
         self._manual = False
 
     def set_manual_stop(self, active: bool = True) -> None:
@@ -50,21 +66,52 @@ class PauseReasonSet:
 
     @property
     def is_paused(self) -> bool:
-        return self._manual or bool(self._reasons)
+        return self._manual or bool(self._reasons) or bool(self._scoped_reasons)
 
     @property
     def reasons(self) -> frozenset[str]:
         out = set(self._reasons)
+        for bucket in self._scoped_reasons.values():
+            out.update(bucket)
         if self._manual:
             out.add("manual_stop")
         return frozenset(out)
 
+    def reasons_for(
+        self,
+        *,
+        symbol: str | None = None,
+        sleeve: str | None = None,
+    ) -> frozenset[str]:
+        """Return active pause reasons scoped to a given symbol/sleeve plus global pauses."""
+        out = set(self._reasons)
+        if self._manual:
+            out.add("manual_stop")
+        if symbol:
+            out.update(self._scoped_reasons.get(f"symbol:{symbol}", set()))
+        if sleeve:
+            out.update(self._scoped_reasons.get(f"sleeve:{sleeve}", set()))
+        return frozenset(out)
+
+    def is_paused_for(
+        self,
+        *,
+        symbol: str | None = None,
+        sleeve: str | None = None,
+    ) -> bool:
+        """Return True iff global pauses or pauses targeting ``symbol``/``sleeve`` are active."""
+        return bool(self.reasons_for(symbol=symbol, sleeve=sleeve))
+
     def snapshot(self) -> dict[str, Any]:
-        return {
+        snap: dict[str, Any] = {
             "paused": self.is_paused,
             "reasons": sorted(self.reasons),
             "manual_stop": self._manual,
         }
+        if self._scoped_reasons:
+            snap["scoped"] = {k: sorted(v) for k, v in sorted(self._scoped_reasons.items())}
+        return snap
 
     def replace(self, reasons: Iterable[str]) -> None:
         self._reasons = {str(r).strip() for r in reasons if str(r).strip()}
+        self._scoped_reasons.clear()

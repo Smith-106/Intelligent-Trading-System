@@ -184,8 +184,9 @@ class TestNoDatetimeTail:
 
 # ------------------------------------------------------------ display helpers
 class TestDisplayHelpersTail4:
-    def test_display_gate_no_reason(self) -> None:
+    def test_display_gate_no_reason(self, capsys: pytest.CaptureFixture[str]) -> None:
         cli_main._display_gate({"decision": "GO", "checks": {}})
+        assert "VALIDATION GATE: GO" in capsys.readouterr().out
 
     def test_display_causal_preflight_no_lookahead(self) -> None:
         fake = MagicMock()
@@ -196,6 +197,7 @@ class TestDisplayHelpersTail4:
         fake.negative_shifts = []
         fake.notes = []
         cli_main._display_causal_preflight(fake)
+        fake.summary.assert_called_once()
 
     def test_display_causal_preflight_fail_no_shifts(self) -> None:
         fake = MagicMock()
@@ -206,6 +208,7 @@ class TestDisplayHelpersTail4:
         fake.negative_shifts = []
         fake.notes = []
         cli_main._display_causal_preflight(fake)
+        fake.summary.assert_called_once()
 
 
 # ------------------------------------------------------------------ ai train
@@ -242,7 +245,7 @@ class TestAiTrainTail4:
         ):
             result = runner.invoke(app, ["ai", "train", "--symbol", "BTC/USDT"])
         assert result.exit_code == 0
-        assert "IndicatorEngine features" in result.output
+        assert "DefaultCanonicalFeaturePipeline" in result.output
 
     def test_ai_train_go_with_fee_slip_grid(self, tmp_path: Path) -> None:
         """L1369: GO + fee_slip_grid present → skip warning branch."""

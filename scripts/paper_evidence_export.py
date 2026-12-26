@@ -109,12 +109,12 @@ def evidence_from_streak(
     if notes:
         evidence["notes"] = notes
     evidence["meets_default_floors"] = (
-        float(evidence["paper_days"]) >= 7.0 and int(evidence.get("fills") or 0) >= 20
+        float(evidence["paper_days"]) >= 28.0 and int(evidence.get("fills") or 0) >= 20
     )
     return evidence
 
 
-def synthetic_full_evidence(*, days: float = 14.0, fills: int = 40) -> dict[str, Any]:
+def synthetic_full_evidence(*, days: float = 30.0, fills: int = 40) -> dict[str, Any]:
     """Demo-only evidence that passes default T016 floors (not real ops days)."""
     end = datetime.now(UTC)
     start = end - timedelta(days=float(days))
@@ -168,8 +168,16 @@ def dry_run_promote(
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     mid = f"{model_id}-{stamp}"
 
-    reg = ModelRegistry(registry_dir)
+    reg = ModelRegistry(registry_dir, require_human_approval=False)
     reg.register(mid, "DryRunStub", "t024", _go_report())
+    reg.advance_to_shadow(
+        mid,
+        manifest_verified=True,
+        conformance_passed=True,
+        ml_test_score_min=4.0,
+        pretrade_guard_passed=True,
+        kill_switch_drill_passed=True,
+    )
     reg.attach_paper_evidence(mid, evidence)
 
     result: dict[str, Any] = {

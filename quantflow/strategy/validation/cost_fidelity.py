@@ -10,6 +10,7 @@ narratives (fail-closed when ``require_funding_tca`` is on — default for
 
 from __future__ import annotations
 
+import math
 from typing import Any, cast
 
 # Default production cost pair (Baseline-0 contract).
@@ -388,12 +389,27 @@ def require_implementation_shortfall(
         raise CostFidelityError(
             "implementation_shortfall missing: attach Perold 4-component IS attribution"
         )
+    n_orders = block.get("n_orders")
+    filled_notional = block.get("total_filled_notional")
+    if (
+        block.get("diagnostic_band") == "insufficient_sample"
+        or (n_orders is not None and int(n_orders) <= 0)
+        or (
+            filled_notional is not None
+            and (not math.isfinite(float(filled_notional)) or float(filled_notional) <= 0.0)
+        )
+    ):
+        raise CostFidelityError(
+            "implementation_shortfall insufficient sample: 0-fill IS blocks live promotion"
+        )
     if block.get("blocks_live_promotion") is True:
         raise CostFidelityError(
             "implementation_shortfall blocks promotion: IS exceeds 50% of gross paper alpha"
         )
     share = block.get("is_share_of_alpha")
-    if share is not None and float(share) > max_is_share_of_alpha:
+    if share is not None and (
+        not math.isfinite(float(share)) or float(share) > max_is_share_of_alpha
+    ):
         raise CostFidelityError(
             f"implementation_shortfall share {float(share):.2%} exceeds "
             f"limit {max_is_share_of_alpha:.2%}"
@@ -440,12 +456,15 @@ def assert_promotion_cost_ready(
     require_funding: bool = True,
     require_execution_path: bool = True,
     require_fingerprint: bool = True,
+    require_is: bool = False,
 ) -> None:
     """Full cost-fidelity + path gate for paper registration (fail-closed).
 
     T014: ``require_funding`` defaults True — GO without funding_tca is refused.
     W14: ``require_execution_path`` defaults True — GO must cite paper_replay
     (or equivalent event path), not vectorized-only BacktestEngine/VectorBT.
+    QI-W1: When ``implementation_shortfall`` is attached (or ``require_is=True``),
+    enforces Perold 4-component IS and rejects 0-fill / STOP_SIGNAL_RESEARCH reports.
     Pass ``require_funding=False`` / ``require_execution_path=False`` only for
     legacy research diagnostics.
     """
@@ -453,6 +472,8 @@ def assert_promotion_cost_ready(
     reject_zero_cost_only_go(validation_report)
     if require_funding:
         require_funding_tca(validation_report)
+    if require_is or extract_implementation_shortfall(validation_report) is not None:
+        require_implementation_shortfall(validation_report)
     if require_execution_path:
         from quantflow.strategy.validation.promotion_path import (
             PromotionPathError,

@@ -369,7 +369,7 @@ class TestValidationGate:
             gate_module, "walk_forward_optimization", lambda *args, **kwargs: next(results)
         )
 
-        result = validation_gate(close, entries, exits, wfo_windows=2)
+        result = validation_gate(close, entries, exits, wfo_windows=2, require_min_trl=False)
 
         assert result["decision"] == "NO-GO"
         assert result["reason"] == "WFO rolling eff=0.400, anchored eff=0.700"
@@ -398,7 +398,7 @@ class TestValidationGate:
             lambda *args, **kwargs: {"passed": True, "oos_efficiency": 0.8},
         )
 
-        result = validation_gate(close, entries, exits)
+        result = validation_gate(close, entries, exits, require_min_trl=False)
 
         assert result["decision"] == "GO"
         assert result["reason"] == "All validation checks passed"
@@ -446,6 +446,7 @@ class TestValidationGate:
             optimize_trials=7,
             optimize_method="random",
             optimize_objective="total_return",
+            require_min_trl=False,
         )
 
         assert result["decision"] == "GO"

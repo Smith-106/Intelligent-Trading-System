@@ -1663,15 +1663,25 @@ class StationService:
                 },
                 409,
             )
-        result = self.history_store.append_human_override(
-            decision=request.decision,
-            signal_id=request.signal_id,
-            strategy_id=request.strategy_id,
-            symbol=request.symbol,
-            reason=request.reason,
-            emergency=request.emergency,
-            operator_id=operator_id,
-        )
+        try:
+            result = self.history_store.append_human_override(
+                decision=request.decision,
+                signal_id=request.signal_id,
+                strategy_id=request.strategy_id,
+                symbol=request.symbol,
+                reason=request.reason,
+                emergency=request.emergency,
+                operator_id=operator_id,
+            )
+        except ValueError as exc:
+            return (
+                {
+                    **current,
+                    "chain_valid": False,
+                    "error": str(exc),
+                },
+                409,
+            )
         update_override_metrics(
             decision=request.decision,
             override_rate=float(result["override_rate"]),

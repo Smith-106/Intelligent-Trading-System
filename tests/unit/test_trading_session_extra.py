@@ -549,9 +549,14 @@ class TestTradingSessionExtra:
     async def test_run_data_loop_processes_new_bars_and_handles_fetch_errors(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        session = TradingSession(AppConfig(), [_Strategy()])
+        cfg = AppConfig()
+        cfg.risk.hard_limits.enabled = True
+        cfg.risk.exchange_health.enabled = True
+        cfg.reconciliation.enabled = True
+        cfg.state.enabled = True
+        cfg.execution.mode = "live"
+        session = TradingSession(cfg, [_Strategy()])
         session._running = True
-        session._config.execution.mode = "live"
         seen: list[int] = []
         timeout_checks: list[str] = []
         health_checks: list[str] = []
@@ -643,9 +648,14 @@ class TestTradingSessionExtra:
     async def test_run_data_loop_handles_cancellation_and_stop(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        session = TradingSession(AppConfig(), [_Strategy()])
+        cfg = AppConfig()
+        cfg.risk.hard_limits.enabled = True
+        cfg.risk.exchange_health.enabled = True
+        cfg.reconciliation.enabled = True
+        cfg.state.enabled = True
+        cfg.execution.mode = "live"
+        session = TradingSession(cfg, [_Strategy()])
         session._running = True
-        session._config.execution.mode = "live"
         stopped: list[str] = []
 
         class FakeFetcher:
@@ -685,9 +695,14 @@ class TestTradingSessionExtra:
     async def test_run_data_loop_retries_connect_until_data_feed_recovers(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        session = TradingSession(AppConfig(), [_Strategy()])
+        cfg = AppConfig()
+        cfg.risk.hard_limits.enabled = True
+        cfg.risk.exchange_health.enabled = True
+        cfg.reconciliation.enabled = True
+        cfg.state.enabled = True
+        cfg.execution.mode = "live"
+        session = TradingSession(cfg, [_Strategy()])
         session._running = True
-        session._config.execution.mode = "live"
         seen: list[int] = []
         health_checks: list[str] = []
         timeout_checks: list[str] = []

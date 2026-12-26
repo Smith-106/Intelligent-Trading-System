@@ -520,6 +520,7 @@ class TestVolatilityBreakoutBbWidthZero:
             bar = Bar("BTC/USDT", 1700000000 + i, 0, 0, 0, 0, 0)
             strategy.on_bar(ctx, bar)
         # No crash — _latest_signal handles zero bb_middle
+        ctx.emit_signal.assert_not_called()
 
 
 # ===================================================================
@@ -1257,12 +1258,14 @@ class TestEngineRegimeGatingTrending:
         from quantflow.strategy.base import StrategyBase
         from quantflow.trading.session import TradingSession
 
+        called: list[Bar] = []
+
         class TrendOnly(StrategyBase):
             def on_init(self, ctx):
                 pass
 
             def on_bar(self, ctx, bar):
-                pass
+                called.append(bar)
 
             def generate_signals(self, df):
                 return pd.Series(dtype=bool), pd.Series(dtype=bool)
@@ -1287,6 +1290,7 @@ class TestEngineRegimeGatingTrending:
             bar = Bar("BTC/USDT", 1700000000, 100.0, 101.0, 99.0, 100.5, 1000.0)
             await session.on_bar(bar)
 
+        assert len(called) == 1
         session._running = False
 
 
@@ -1338,6 +1342,7 @@ class TestEngineCancelledError:
             # Run the data loop — CancelledError should be caught gracefully
             await session.run_data_loop("BTC/USDT", "1h", 1)
 
+        assert bar_count == 3
         session._running = False
 
 
@@ -1506,7 +1511,7 @@ class TestMlEnsembleNoOosPredictions:
         from quantflow.strategy.templates.ml_ensemble import MLEnsembleStrategy
 
         strategy = MLEnsembleStrategy()
-        n = 30
+        n = 50
         close = pd.Series([100.0 + i * 0.5 for i in range(n)])
         volume = pd.Series([1000.0] * n)
         df = pd.DataFrame({"close": close, "volume": volume})

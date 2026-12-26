@@ -60,7 +60,7 @@ class TestModelRegistryTail2:
 
     def test_promote_to_live_no_evidence(self, tmp_path: Path) -> None:
         """L213-215: evidence None → no paper_evidence write."""
-        reg = ModelRegistry(tmp_path / "r")
+        reg = ModelRegistry(tmp_path / "r", require_human_approval=False)
         reg.register("m1", "Cls", "h", {"passed": True, "decision": "GO"})
         e = reg.get("m1")
         e["status"] = "paper"

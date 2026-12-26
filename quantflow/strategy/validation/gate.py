@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 from quantflow.common.trial_ledger import TrialLedger
 from quantflow.strategy.research.backtest import BacktestEngine
@@ -66,11 +67,15 @@ def validation_gate(
     max_warmup: int = 0,
     wfo_purge_bars: int = 0,
     wfo_embargo_bars: int = 0,
-    require_min_trl: bool = False,
+    require_min_trl: bool = True,
     strategy_returns_matrix: pd.DataFrame | np.ndarray | None = None,
     cscv_blocks: int = 8,
+    cscv_pbo_ceiling: float = 0.25,
     triple_barrier_config: dict[str, Any] | None = None,
     benchmark_close: pd.Series | None = None,
+    slippage: float = 0.001,
+    funding_rates: pd.Series | None = None,
+    assumed_abs_funding_per_8h: float = 0.0001,
     compute_cost_pct: float = 0.0,
     latency_cost_pct: float = 0.0,
     is_drag_pct: float = 0.0,
@@ -136,11 +141,12 @@ def validation_gate(
             strategy_returns_matrix,
             n_blocks=cscv_blocks,
             annualize_factor=float(annualize_factor),
+            pbo_ceiling=cscv_pbo_ceiling,
         )
         results["checks"]["cscv_pbo"] = cscv_res
         if not cscv_res["passed"]:
             results["decision"] = "NO-GO"
-            results["reason"] = f"CSCV-PBO={cscv_res['pbo']:.3f} >= 0.5"
+            results["reason"] = f"CSCV-PBO={cscv_res['pbo']:.3f} > {cscv_pbo_ceiling:.2f}"
             return results
 
     # Step 2: Per-bar DSR + MinTRL
@@ -155,10 +161,22 @@ def validation_gate(
         results["checks"]["dsr"] = {"passed": False, "reason": "no finite oos_sharpe"}
         return results
     best_oos_sharpe = float(np.nanmax(oos_sharpes))
+    close_rets = (
+        close.pct_change().replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
+    )
+    if close_rets.size >= 4 and float(np.std(close_rets, ddof=1)) > 0.0:
+        ret_skew = float(stats.skew(close_rets, bias=False))
+        ret_excess_kurtosis = float(stats.kurtosis(close_rets, fisher=True, bias=False))
+    else:
+        ret_skew = 0.0
+        ret_excess_kurtosis = 0.0
+
     dsr_kwargs: dict[str, Any] = {
         "observed_sharpe": best_oos_sharpe,
         "n_trials": effective_n_trials,
         "sample_length": len(close),
+        "skew": ret_skew,
+        "excess_kurtosis": ret_excess_kurtosis,
     }
     if annualize_factor != 252:
         dsr_kwargs["annualize_factor"] = annualize_factor
@@ -173,6 +191,8 @@ def validation_gate(
 
     min_trl_res = minimum_track_record_length(
         best_oos_sharpe,
+        skew=ret_skew,
+        excess_kurtosis=ret_excess_kurtosis,
         annualize_factor=annualize_factor,
         observed_length=len(close),
     )
@@ -273,14 +293,25 @@ def validation_gate(
         )
         return results
 
-    # Step 4 (Optional): Model-5 Benchmark Excess Gate (net of compute/latency/IS drag)
+    # Step 4 (Optional): Model-5 Benchmark Excess Gate (net of fee/slippage/funding/compute/latency/IS)
     if benchmark_close is not None:
+        eff_funding_rates = (
+            funding_rates
+            if funding_rates is not None
+            else (
+                pd.Series(float(assumed_abs_funding_per_8h), index=close.index, dtype=float)
+                if assumed_abs_funding_per_8h > 0.0
+                else None
+            )
+        )
         bt = BacktestEngine().run_backtest(
             close,
             entries,
             exits,
             initial_capital=initial_capital,
             fee=fee,
+            slippage=slippage,
+            funding_rates=eff_funding_rates,
         )
         bh_eq = buy_hold_equity_from_close(benchmark_close)
         excess_rep = excess_vs_benchmark(

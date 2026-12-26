@@ -25,6 +25,7 @@ Mid-soak ``PaperReadinessError`` keeps the model in ``STAGE_2_SHADOW`` with
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -45,6 +46,9 @@ _ROLLBACK_DRIFT_ACTIONS = frozenset(
         FallbackAction.HALT_ENTRIES.value,
     }
 )
+
+# QI-W2: require 64-128 hex cryptographic signature (HMAC-SHA256 / Ed25519 / SHA-256).
+_CRYPTO_SIG_RE = re.compile(r"^(?:(?:hmac-sha256|ed25519|sha256):)?[0-9a-fA-F]{64,128}$")
 
 
 class PromotionStage(StrEnum):
@@ -71,8 +75,13 @@ class HumanLiveApproval:
         errors: list[str] = []
         if not self.approved_by.strip():
             errors.append("human_approval.approved_by must be non-empty")
-        if not self.approval_signature.strip():
+        sig = self.approval_signature.strip()
+        if not sig:
             errors.append("human_approval.approval_signature must be non-empty")
+        elif not _CRYPTO_SIG_RE.fullmatch(sig):
+            errors.append(
+                "human_approval.approval_signature must be a 64-128 hex cryptographic signature"
+            )
         if not math.isfinite(self.notional_cap_usd) or self.notional_cap_usd <= 0.0:
             errors.append("human_approval.notional_cap_usd must be finite and > 0")
         return errors
@@ -165,7 +174,7 @@ class PromotionGateFSM:
         ml_test_score_min: float,
         pretrade_guard_passed: bool = True,
         kill_switch_drill_passed: bool = True,
-        min_score_floor: float = 3.0,
+        min_score_floor: float = 3.5,
     ) -> PromotionTransitionResult:
         """Evaluate Stage 1 (Conformance) -> Stage 2 (Shadow / Paper) gate."""
         reasons: list[str] = []

@@ -18,6 +18,12 @@ from quantflow.common.models import (
     strategy_id_constituents,
 )
 from quantflow.common.monitoring_sink import MonitoringSink, NullMonitoringSink
+from quantflow.common.portfolio_governance import (
+    CVaRConstraintRepairer,
+    CVaRRepairResult,
+    PendingReservationLedger,
+    SleeveRegistry,
+)
 from quantflow.signal.book_risk_budget import BookRiskBudget
 from quantflow.signal.portfolio import PendingView
 
@@ -52,16 +58,6 @@ def classify_override_governance(override_rate: float, sample_count: int) -> str
     return "NORMAL"
 
 
-def _infer_sleeve(strategy_id: str) -> str | None:
-    """Infer hierarchical book sleeve from strategy_id naming convention."""
-    low = strategy_id.lower()
-    if "overlay" in low:
-        return "overlay"
-    if "beta" in low or "hodl" in low:
-        return "beta"
-    return None
-
-
 class RiskEngine:
     """Multi-layer risk check pipeline.
 
@@ -78,6 +74,9 @@ class RiskEngine:
         dynamic_budget: DynamicBudgetConfig | None = None,
         book_risk_budget: BookRiskBudget | None = None,
         override_rate_provider: Callable[[], tuple[float, int]] | None = None,
+        sleeve_registry: SleeveRegistry | None = None,
+        reservation_ledger: PendingReservationLedger | None = None,
+        cvar_repairer: CVaRConstraintRepairer | None = None,
     ) -> None:
         self._config = config
         self._strategy_risk_budgets = strategy_risk_budgets or {}
@@ -96,6 +95,10 @@ class RiskEngine:
         # Optional highflyer-style hierarchical book budget (default None =
         # legacy behavior byte-for-byte). When set, runs after exchange checks.
         self._book_risk_budget = book_risk_budget
+        # QI-W2: typed SleeveRegistry, cross-sleeve reservation ledger, CVaR repairer.
+        self._sleeve_registry: SleeveRegistry = sleeve_registry or SleeveRegistry()
+        self._reservation_ledger: PendingReservationLedger | None = reservation_ledger
+        self._cvar_repairer: CVaRConstraintRepairer | None = cvar_repairer
         # W3-PR5: optional provider returning (override_rate, sample_count) for
         # 8% LIMIT / 15% BLOCK human-override governance.
         self._override_rate_provider = override_rate_provider
@@ -139,6 +142,33 @@ class RiskEngine:
             self._check_daily_loss,
             self._check_weekly_loss,
             self._check_drawdown,
+        )
+
+    def resolve_sleeve(self, strategy_id: str) -> str | None:
+        """Resolve typed sleeve_id for ``strategy_id`` via ``SleeveRegistry``."""
+        policy = self._sleeve_registry.resolve(strategy_id)
+        return policy.sleeve_id if policy is not None else None
+
+    def repair_notional_for_cvar(
+        self,
+        *,
+        proposed_notional_usd: float,
+        current_cvar_95: float,
+        cvar_limit_95: float,
+    ) -> CVaRRepairResult:
+        """Project a proposed notional onto the CVaR-feasible set when a repairer is bound."""
+        if self._cvar_repairer is None:
+            return CVaRRepairResult(
+                approved=True,
+                original_notional_usd=proposed_notional_usd,
+                repaired_notional_usd=proposed_notional_usd,
+                projected_cvar_95=current_cvar_95,
+                reason="no_repairer_configured",
+            )
+        return self._cvar_repairer.repair(
+            proposed_notional_usd=proposed_notional_usd,
+            current_cvar_95=current_cvar_95,
+            cvar_limit_95=cvar_limit_95,
         )
 
     def set_weekly_pnl(self, pnl_pct: float) -> None:
@@ -361,7 +391,7 @@ class RiskEngine:
 
         sid = str(getattr(signal, "strategy_id", "") or "")
         sid_constituents = set(strategy_id_constituents(sid) or ([sid] if sid else []))
-        sleeve = _infer_sleeve(sid)
+        sleeve = self.resolve_sleeve(sid)
         delta_sign = 1.0 if signal.direction == Direction.LONG else -1.0
 
         gross = 0.0
@@ -386,7 +416,9 @@ class RiskEngine:
             )
             if sid_constituents and any(c in sid_constituents for c in pos_constituents):
                 strategy_abs += abs_notion
-            if sleeve is not None and any(_infer_sleeve(c) == sleeve for c in pos_constituents):
+            if sleeve is not None and any(
+                self.resolve_sleeve(c) == sleeve for c in pos_constituents
+            ):
                 sleeve_abs += abs_notion
         if pending:
             if not all(math.isfinite(v) for v in pending.by_symbol.values()) or not all(
@@ -406,8 +438,16 @@ class RiskEngine:
                 p_constituents = strategy_id_constituents(p_sid) or [p_sid]
                 if sid_constituents and any(c in sid_constituents for c in p_constituents):
                     strategy_abs += float(p_val)
-                if sleeve is not None and any(_infer_sleeve(c) == sleeve for c in p_constituents):
+                if sleeve is not None and any(
+                    self.resolve_sleeve(c) == sleeve for c in p_constituents
+                ):
                     sleeve_abs += float(p_val)
+        if self._reservation_ledger is not None:
+            ledger_total = float(self._reservation_ledger.total_notional())
+            gross += ledger_total
+            net += delta_sign * ledger_total
+            if sleeve is not None:
+                sleeve_abs += float(self._reservation_ledger.sleeve_notional(sleeve))
 
         # Proposed add: use strength as fraction of equity when size unknown.
         strength = min(max(raw_strength, 0.0), 1.0)

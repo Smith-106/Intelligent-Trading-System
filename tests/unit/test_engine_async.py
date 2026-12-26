@@ -355,6 +355,10 @@ class TestTradingSessionRunDataLoop:
     async def test_run_data_loop_live_fetch_error(self):
         """Lines 366-373: run_data_loop live mode fetch error."""
         config = AppConfig()
+        config.risk.hard_limits.enabled = True
+        config.risk.exchange_health.enabled = True
+        config.reconciliation.enabled = True
+        config.state.enabled = True
         config.execution.mode = "live"
         session = TradingSession(config, [])
 
@@ -449,6 +453,7 @@ class TestTradingSessionOnRiskEvent:
 
         event = Event(type="risk", data={"severity": "warn"})
         session._on_risk_event(event)
+        mock_kill.activate.assert_not_called()
 
 
 class TestTradingSessionLiveKillSwitchEnforcement:

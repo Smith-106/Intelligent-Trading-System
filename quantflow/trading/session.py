@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from time import perf_counter
 from typing import Any
 
-from quantflow.common.audit import DecisionAuditSink, NullDecisionAuditSink
+from quantflow.common.audit import DecisionAuditSink, HashChainedAuditSink, NullDecisionAuditSink
 from quantflow.common.clock import (
     Clock,
     ClockDriftResult,
@@ -39,6 +40,11 @@ from quantflow.common.models import (
     strategy_id_constituents,
 )
 from quantflow.common.monitoring_sink import MonitoringSink, NullMonitoringSink
+from quantflow.common.portfolio_governance import (
+    CVaRConstraintRepairer,
+    PendingReservationLedger,
+    SleeveRegistry,
+)
 from quantflow.common.pretrade import DegradationTier, HardRiskLimits, PreTradeHardGuard
 from quantflow.common.redaction import redact_secrets
 from quantflow.common.tracing import TracingContext, get_correlation_id
@@ -125,6 +131,12 @@ class TradingSession:
         pretrade_guard: PreTradeHardGuard | None = None,
         audit_sink: DecisionAuditSink | None = None,
         degradation: DegradationController | None = None,
+        sleeve_registry: SleeveRegistry | None = None,
+        reservation_ledger: PendingReservationLedger | None = None,
+        cvar_repairer: CVaRConstraintRepairer | None = None,
+        override_rate_provider: Callable[[], tuple[float, int]] | None = None,
+        model_registry: Any | None = None,
+        active_model_id: str | None = None,
     ) -> None:
         self._config = config
         self._initial_capital = float(initial_capital)
@@ -148,11 +160,30 @@ class TradingSession:
         # constructing ExecutionEngine/RiskEngine so it can be threaded down
         # to the L4/L5 siblings (ISS-20260724-044).
         self._sink: MonitoringSink = monitoring_sink or NullMonitoringSink()
-        self._wal: SqliteOrderWal | None = wal
-        self._audit: DecisionAuditSink = audit_sink or NullDecisionAuditSink(
-            clock=self._clock,
-            id_provider=self._id_provider,
-        )
+        self._wal_owned: bool = False
+        if wal is not None:
+            self._wal: SqliteOrderWal | None = wal
+        elif config.state.enabled and config.state.wal_path.strip():
+            self._wal = SqliteOrderWal(config.state.wal_path, clock=self._clock)
+            self._wal_owned = True
+        else:
+            self._wal = None
+
+        if audit_sink is not None:
+            self._audit: DecisionAuditSink = audit_sink
+        elif config.state.enabled and config.state.audit_log_path.strip():
+            self._audit = HashChainedAuditSink(
+                config.state.audit_log_path,
+                clock=self._clock,
+                id_provider=self._id_provider,
+            )
+        else:
+            self._audit = NullDecisionAuditSink(
+                clock=self._clock,
+                id_provider=self._id_provider,
+            )
+        self._model_registry: Any | None = model_registry
+        self._active_model_id: str | None = active_model_id
         self._degradation: DegradationController = degradation or DegradationController(
             clock=self._clock,
             monitoring_sink=self._sink,
@@ -211,6 +242,10 @@ class TradingSession:
             exchange_health=self._exchange_health,
             exchange_exposure_limit_pct=config.risk.exchange_exposure_limit_pct,
             book_risk_budget=book_budget,
+            override_rate_provider=override_rate_provider,
+            sleeve_registry=sleeve_registry,
+            reservation_ledger=reservation_ledger,
+            cvar_repairer=cvar_repairer,
         )
         self._position_sizer = PositionSizer(
             method="kelly",
@@ -389,6 +424,7 @@ class TradingSession:
                 "initial_capital": self._initial_capital,
             }
         await self._execution.start(mode, effective_gw_config)
+        await self.check_clock_drift()
 
         # Safety: live/okx mode MUST run with the kill switch armed (CLAUDE.md
         # "实盘模式必须启用 Kill Switch"). "okx" is a legacy alias that also
@@ -606,7 +642,9 @@ class TradingSession:
         if fetch_time is None and gateway is not None:
             exchange = getattr(gateway, "_exchange", None)
             fetch_time = getattr(exchange, "fetch_time", None) if exchange is not None else None
-        if not callable(fetch_time):
+        if not callable(fetch_time) or not inspect.iscoroutinefunction(
+            getattr(fetch_time, "func", fetch_time)
+        ):
             return None
 
         result = await check_exchange_clock_drift(
@@ -706,6 +744,10 @@ class TradingSession:
         # quote was pushed via push_ticker_bbo, prefer that bid/ask.
         self._push_bbo_for_bar(bar)
         self._portfolio.update_position(bar.symbol, 0, bar.close)
+        if self._exchange_health is not None and self._exchange_health.is_half_open:
+            gateway = self._execution.gateway
+            probe_fn = getattr(gateway, "fetch_time", None) if gateway is not None else None
+            await self._exchange_health.probe_half_open(probe_fn if callable(probe_fn) else None)
 
         # Feed the realized per-bar return to the risk engine and position
         # sizer so vol-targeting (F3) and the CVaR gate (risk_engine._check_var)
@@ -981,9 +1023,12 @@ class TradingSession:
             self._record_signal_latency(signal.strategy_id, started_at)
             return
 
-        # W21a: soft risk pauses (funding_risk_gate, …) block new entries only.
-        if self._risk_pauses.is_paused:
-            reasons = ",".join(sorted(self._risk_pauses.reasons))
+        # W21a / QI-W2: scoped soft risk pauses isolate per-symbol/per-sleeve gates.
+        signal_sleeve = self._risk_engine.resolve_sleeve(signal.strategy_id)
+        if self._risk_pauses.is_paused_for(symbol=signal.symbol, sleeve=signal_sleeve):
+            reasons = ",".join(
+                sorted(self._risk_pauses.reasons_for(symbol=signal.symbol, sleeve=signal_sleeve))
+            )
             logger.warning(
                 "Signal blocked: risk_pause (%s) strategy=%s",
                 reasons,
@@ -1278,6 +1323,22 @@ class TradingSession:
         if engine is None:
             return False
         report = await engine.run_daily_reconciliation()
+        if self._wal is not None:
+            gateway = self._execution.gateway
+            open_ids: set[str] = set()
+            if gateway is not None:
+                symbols = {
+                    str(o.symbol) for o in self._execution.order_manager.get_open_orders()
+                } | {str(e.symbol) for e in self._wal.list_inflight()}
+                symbols.discard("")
+                for sym in sorted(symbols):
+                    for ex_order in await gateway.query_open_orders(sym):
+                        if ex_order.id:
+                            open_ids.add(str(ex_order.id))
+            wal_report = engine.reconcile_wal_inflight(open_ids)
+            if wal_report["unresolved_intents"] or wal_report["missing_on_exchange"]:
+                logger.warning("WAL inflight discrepancies on reconnect: %s", wal_report)
+                return False
         if report.status == "completed" and report.discrepancies.total_discrepancies == 0:
             self._execution.clear_reconnect_freeze()
             return True
@@ -1691,8 +1752,9 @@ class TradingSession:
         if not bool(getattr(risk, "funding_risk_gate_enabled", False)):
             return
         pause_key = f"{REASON}:{symbol}"
+        pause_scope = f"symbol:{symbol}"
         if decision.blocked:
-            self._risk_pauses.add(pause_key)
+            self._risk_pauses.add(pause_key, scope=pause_scope)
             logger.warning(
                 "Funding risk gate blocked new entries: %s (%s)",
                 decision.reason,
@@ -1718,7 +1780,7 @@ class TradingSession:
                     self._background_tasks.add(self._kill_switch_task)
                     self._kill_switch_task.add_done_callback(self._background_tasks.discard)
         else:
-            self._risk_pauses.remove(pause_key)
+            self._risk_pauses.remove(pause_key, scope=pause_scope)
 
     def note_funding_rate(self, symbol: str, funding_rate: float) -> None:
         """Public helper for tests / injectors to feed funding into the risk gate."""
@@ -2101,6 +2163,9 @@ class TradingSession:
             self._background_tasks.clear()
         await self._event_bus.drain()
         await self._execution.stop()
+        if self._wal_owned and self._wal is not None:
+            self._wal.close()
+            self._wal_owned = False
         logger.info("Trading session stopped")
 
     @property
@@ -2219,3 +2284,22 @@ class TradingSession:
         if abs(cash_delta) > POSITION_EPSILON:
             self._portfolio.update_cash(cash_delta)
         self._portfolio.set_capital_baseline(capital)
+
+    def check_canary_rollback(
+        self,
+        *,
+        error_budget_exhausted: bool = False,
+        drift_action: str | None = None,
+        override_governance_state: str = "NORMAL",
+    ) -> dict[str, Any] | None:
+        """Evaluate canary live rollback via the bound ModelRegistry (QI-W2 / W2-09)."""
+        if self._model_registry is None or not self._active_model_id:
+            return None
+        return dict(
+            self._model_registry.retire_on_rollback(
+                self._active_model_id,
+                error_budget_exhausted=error_budget_exhausted,
+                drift_action=drift_action,
+                override_governance_state=override_governance_state,
+            )
+        )

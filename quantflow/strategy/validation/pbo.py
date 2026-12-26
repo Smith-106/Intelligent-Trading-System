@@ -57,6 +57,7 @@ def compute_cscv_pbo(
     n_blocks: int = 8,
     annualize_factor: float = 252.0,
     max_combinations: int | None = None,
+    pbo_ceiling: float = 0.25,
 ) -> dict[str, Any]:
     """Compute Bailey et al. (2015) multi-strategy ``(T × M)`` CSCV-PBO.
 
@@ -148,7 +149,8 @@ def compute_cscv_pbo(
         "oos_selected_sharpe_mean": float(np.mean(oos_arr)),
         "logits": logits,
         "relative_ranks": rel_ranks,
-        "passed": pbo < 0.5,
+        "pbo_ceiling": float(pbo_ceiling),
+        "passed": pbo <= float(pbo_ceiling),
     }
 
 

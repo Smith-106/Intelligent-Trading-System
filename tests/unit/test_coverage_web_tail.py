@@ -58,6 +58,7 @@ class TestHistoryTail:
             lambda self: (_ for _ in ()).throw(OSError("boom")),
         )
         store.append_session_event({"session_id": "s1", "event_type": "signal"})
+        assert (tmp_path / "h" / "session_events.jsonl").is_file()
 
     def test_list_missing_category(self, tmp_path: Path) -> None:
         """L234: category file missing → []."""
@@ -242,10 +243,9 @@ class TestSessionManagerTail:
         store = StationHistoryStore(base_dir=tmp_path / "h")
         mgr = StationSessionManager(history_store=store)
         cfg = AppConfig()
-        cfg.execution.mode = "live"
         cfg.risk.kill_switch_enabled = False
         monkeypatch.setattr("quantflow.web.session_manager.load_config", lambda *a, **k: cfg)
-        req = SessionStartRequest(mode="live", symbol="BTC/USDT")
+        req = SessionStartRequest(mode="sandbox", symbol="BTC/USDT")
         with pytest.raises(ValueError, match="Kill switch"):
             await mgr.start(req)
 

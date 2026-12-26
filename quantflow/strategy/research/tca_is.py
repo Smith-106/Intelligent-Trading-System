@@ -98,8 +98,8 @@ def compute_implementation_shortfall(
             total_is_bps=0.0,
             paper_alpha_bps=0.0 if paper_alpha_bps is None else float(paper_alpha_bps),
             is_share_of_alpha=0.0,
-            diagnostic_band=ISDiagnosticBand.EXCELLENT,
-            blocks_live_promotion=False,
+            diagnostic_band=ISDiagnosticBand.INSUFFICIENT_SAMPLE,
+            blocks_live_promotion=True,
         )
         if monitoring_sink is not None:
             monitoring_sink.record_is_bps(
@@ -158,7 +158,12 @@ def compute_implementation_shortfall(
     else:
         is_share = 0.0
 
-    band = classify_is_band(is_share)
+    if total_filled_notional <= 0.0:
+        band = ISDiagnosticBand.INSUFFICIENT_SAMPLE
+        blocks_live = True
+    else:
+        band = classify_is_band(is_share)
+        blocks_live = band == ISDiagnosticBand.STOP_SIGNAL_RESEARCH
     report = ImplementationShortfallReport(
         symbol=symbol,
         n_orders=len(samples),
@@ -173,7 +178,7 @@ def compute_implementation_shortfall(
         paper_alpha_bps=resolved_alpha_bps,
         is_share_of_alpha=is_share,
         diagnostic_band=band,
-        blocks_live_promotion=band == ISDiagnosticBand.STOP_SIGNAL_RESEARCH,
+        blocks_live_promotion=blocks_live,
     )
     if monitoring_sink is not None:
         monitoring_sink.record_is_bps(

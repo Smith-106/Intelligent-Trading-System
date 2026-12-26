@@ -278,6 +278,14 @@ class FakeService:
         self._workbench_state = {**payload, "savedAt": "2026-06-09T06:30:00+00:00"}
         return self._workbench_state
 
+    def what_if_session(
+        self,
+        request,
+        *,
+        session_snapshot: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        return {"can_proceed": True, "checks": []}
+
     def monitoring_snapshot(
         self,
         *,
@@ -597,6 +605,9 @@ class FakeSessionManager:
                 "pending_orders": 1 if running else 0,
             },
         }
+
+    def current_operator_id(self) -> str | None:
+        return "fake-operator"
 
     async def snapshot(self) -> dict[str, object]:
         return self._snapshot(running=False)

@@ -102,3 +102,19 @@ groups:
           description: "Session health liveness burning >14.4x error budget across 5m and 1h windows."
           runbook_url: "docs/operations-guide.md#session-health"
           operator_action: "Check container health, WAL state, and run reconciliation before resuming."
+
+      - alert: SessionAvailabilitySlowBurn
+        expr: |
+          ((1 - avg_over_time(quantflow_session_health_up[30m])) > (6 * 0.0001))
+          and
+          ((1 - avg_over_time(quantflow_session_health_up[6h])) > (6 * 0.0001))
+        for: 5m
+        labels:
+          severity: warning
+          category: system_health
+          slo: "99.99_24x7"
+        annotations:
+          summary: "TradingSession 99.99% SLO slow error-budget burn (6x)"
+          description: "Session health liveness burning >6x error budget across 30m and 6h windows."
+          runbook_url: "docs/operations-guide.md#session-health"
+          operator_action: "Inspect session event loop restarts, WAL lag, and host resource pressure."

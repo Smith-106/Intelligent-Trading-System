@@ -8,7 +8,7 @@ import json
 import os
 import threading
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -190,10 +190,42 @@ class StationHistoryStore:
             expected_prev = stored_hash
         return True, records
 
-    def human_override_summary(self, *, window: int = 100) -> dict[str, Any]:
+    @staticmethod
+    def _filter_override_window(
+        records: list[dict[str, Any]],
+        *,
+        window: int,
+        window_days: int,
+    ) -> list[dict[str, Any]]:
+        """Filter override records to a rolling calendar window (default 30d) + sample cap."""
+        filtered = records
+        if window_days > 0:
+            cutoff = datetime.now(UTC) - timedelta(days=window_days)
+            in_window: list[dict[str, Any]] = []
+            for item in filtered:
+                raw_ts = item.get("created_at")
+                if isinstance(raw_ts, str):
+                    try:
+                        parsed = datetime.fromisoformat(raw_ts)
+                        if parsed.tzinfo is None:
+                            parsed = parsed.replace(tzinfo=UTC)
+                    except ValueError:
+                        parsed = None
+                    if parsed is not None and parsed < cutoff:
+                        continue
+                in_window.append(item)
+            filtered = in_window
+        return filtered[-window:] if window > 0 else filtered
+
+    def human_override_summary(
+        self,
+        *,
+        window: int = 100,
+        window_days: int = 30,
+    ) -> dict[str, Any]:
         """Return rolling override rate, governance state (NORMAL/LIMIT/BLOCK), and chain validity."""
         chain_valid, records = self.verify_human_override_chain()
-        recent = records[-window:] if window > 0 else records
+        recent = self._filter_override_window(records, window=window, window_days=window_days)
         sample_count = len(recent)
         override_count = sum(
             1
@@ -225,12 +257,15 @@ class StationHistoryStore:
         emergency: bool = False,
         operator_id: str | None = None,
         window: int = 100,
+        window_days: int = 30,
     ) -> dict[str, Any]:
         """Append a hash-chained human override audit record and return updated summary."""
         path = self.base_dir / "human_overrides.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._io_lock:
             chain_valid, existing = self.verify_human_override_chain()
+            if not chain_valid:
+                raise ValueError("human_overrides.jsonl hash chain is corrupted; refusing append")
             prev_hash = str(existing[-1]["entry_hash"]) if existing else GENESIS_OVERRIDE_HASH
             record: dict[str, Any] = {
                 "record_id": f"override-{uuid4().hex[:12]}",
@@ -248,9 +283,11 @@ class StationHistoryStore:
             line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(line)
+                handle.flush()
+                os.fsync(handle.fileno())
             records = [*existing, record]
 
-        recent = records[-window:] if window > 0 else records
+        recent = self._filter_override_window(records, window=window, window_days=window_days)
         sample_count = len(recent)
         override_count = sum(
             1

@@ -140,15 +140,7 @@ class GatewayPreTradeGuard:
                     ),
                 )
 
-            # 5. Reduce-only orders are exempt from entry risk caps & rate-limits
-            # so risk reduction can never be deadlocked by exposure/PnL breaches.
-            if request.reduce_only:
-                return self._finalize(
-                    request,
-                    PreTradeDecision(allowed=True, code="ok_reduce_only", tier=tier),
-                )
-
-            # 6. Resolve effective price & validate finiteness.
+            # 5. Resolve effective price & validate finiteness (enforced even for reduce_only).
             ref_px = request.reference_price
             eff_px = (
                 request.price if request.price > 0.0 else (ref_px if ref_px is not None else 0.0)
@@ -164,7 +156,7 @@ class GatewayPreTradeGuard:
                     ),
                 )
 
-            # 7. Price collar against reference mark price.
+            # 6. Price collar against reference mark price (enforced even for reduce_only).
             if (
                 ref_px is not None
                 and math.isfinite(ref_px)
@@ -186,6 +178,14 @@ class GatewayPreTradeGuard:
                             tier=tier,
                         ),
                     )
+
+            # 7. Reduce-only orders are exempt from entry risk caps & rate-limits
+            # so risk reduction can never be deadlocked by exposure/PnL breaches.
+            if request.reduce_only:
+                return self._finalize(
+                    request,
+                    PreTradeDecision(allowed=True, code="ok_reduce_only", tier=tier),
+                )
 
             # 8. Single-order notional cap.
             order_notional = request.quantity * eff_px

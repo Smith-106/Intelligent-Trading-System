@@ -85,7 +85,7 @@ FEE_GRID = [
 ]
 
 
-def _load_b3():
+def _load_b3() -> Any:
     path = REPO_ROOT / "scripts" / "research" / "run_baseline3_challenger.py"
     spec = importlib.util.spec_from_file_location("run_baseline3_challenger", path)
     if spec is None or spec.loader is None:
@@ -108,7 +108,7 @@ def _assert_path(out_dir: Path) -> None:
 def _sharpe(rep: dict[str, Any]) -> float:
     s = rep.get("sharpe_annualized", float("nan"))
     try:
-        v = float(s)  # type: ignore[arg-type]
+        v = float(s)
     except (TypeError, ValueError):
         return float("nan")
     return v if v == v else float("nan")

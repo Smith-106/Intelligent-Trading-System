@@ -219,9 +219,16 @@ class _FakeKillSwitch:
 
 
 class _FakeTradingSession:
-    def __init__(self, config, strategies, monitoring_sink=None) -> None:
+    def __init__(
+        self,
+        config,
+        strategies,
+        monitoring_sink=None,
+        override_rate_provider=None,
+    ) -> None:
         self.config = config
         self.strategies = strategies
+        self.override_rate_provider = override_rate_provider
         self._event_bus = EventBus()
         self.execution = _FakeExecution()
         self.portfolio = _FakePortfolio()
@@ -321,7 +328,7 @@ async def test_station_session_manager_records_lifecycle_and_signal_events(
     metric_updates: list[dict[str, float | int]] = []
     monkeypatch.setattr(
         "quantflow.web.session_manager.load_config",
-        lambda path: SimpleNamespace(execution=SimpleNamespace(mode="paper")),
+        lambda path, **kwargs: SimpleNamespace(execution=SimpleNamespace(mode="paper")),
     )
     monkeypatch.setattr(
         "quantflow.web.session_manager.get_strategy_factories",

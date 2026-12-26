@@ -289,9 +289,9 @@ def test_hash_chained_audit_9_fields_resume_and_tamper_detection(tmp_path: Path)
     assert a3.prev_hash == a2.entry_hash
     assert resumed.verify_chain() is True
 
-    # Wrong HMAC secret fails verification.
-    wrong_key_sink = HashChainedAuditSink(audit_file, hmac_secret="wrong-key", clock=clock)
-    assert wrong_key_sink.verify_chain() is False
+    # Wrong HMAC secret fails closed on resume (QI-W0 W0-07).
+    with pytest.raises(ValueError, match="Audit log chain verification failed"):
+        HashChainedAuditSink(audit_file, hmac_secret="wrong-key", clock=clock)
 
     # Backup valid lines for tamper vectors.
     valid_lines = [ln for ln in audit_file.read_text(encoding="utf-8").splitlines() if ln.strip()]

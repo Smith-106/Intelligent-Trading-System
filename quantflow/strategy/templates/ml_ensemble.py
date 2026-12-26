@@ -44,7 +44,7 @@ def _positive_class_probability(model: Any, features: pd.DataFrame) -> np.ndarra
 def _time_series_splits(
     n_samples: int,
     max_splits: int = 5,
-    purge_bars: int = 0,
+    purge_bars: int = 5,
 ) -> list[tuple[slice, slice]]:
     if n_samples < 3:
         return []
@@ -177,6 +177,7 @@ class MLEnsembleStrategy(StrategyBase):
         if df.empty:
             return
 
+        self.evaluate_drift(df, now_ms=int(bar.timestamp))
         entries, exits = self.generate_signals(df)
         if entries.empty:
             return
@@ -489,7 +490,7 @@ class MLEnsembleStrategy(StrategyBase):
         if not path.exists() and not m_path.exists():
             return
 
-        loader = ModelArtifactLoader()
+        loader = ModelArtifactLoader(require_hmac=bool(self._params.get("require_hmac", True)))
         dag_hash = DefaultCanonicalFeaturePipeline().dag_hash(preset="ml_ensemble")
         try:
             model, manifest = loader.load(

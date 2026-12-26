@@ -19,6 +19,7 @@ from sklearn.linear_model import LogisticRegression
 from quantflow.common.config import AppConfig
 from quantflow.common.drift_protocol import (
     DriftMonitor,
+    DriftReport,
     DriftSeverity,
     FallbackAction,
     ModelArtifactManifest,
@@ -150,7 +151,7 @@ class TestModelArtifactVerification:
         weights_path.write_bytes(weights_path.read_bytes() + b"CORRUPTED")
 
         with pytest.raises(ModelArtifactError, match="SHA-256 mismatch"):
-            ModelArtifactLoader().load(manifest, base_dir=tmp_path)
+            ModelArtifactLoader(require_hmac=False).load(manifest, base_dir=tmp_path)
 
     def test_loader_rejects_hmac_dag_ttl_traversal_allowlist_and_corrupt_manifest(
         self, tmp_path: Path
@@ -176,7 +177,7 @@ class TestModelArtifactVerification:
 
         # Signed manifest without key
         with pytest.raises(ModelArtifactError, match="Signed manifest requires HMAC key"):
-            ModelArtifactLoader().load(manifest, base_dir=tmp_path, hmac_key="")
+            ModelArtifactLoader(require_hmac=False).load(manifest, base_dir=tmp_path, hmac_key="")
 
         # Wrong HMAC key
         with pytest.raises(ModelArtifactError, match="HMAC verification failed"):
@@ -204,57 +205,58 @@ class TestModelArtifactVerification:
                 hmac_key="good-key",
             )
 
-        # Naive ISO timestamp + bad ISO timestamp
+        # Naive ISO timestamp + bad ISO timestamp (explicit unsigned test loader)
+        unsigned_loader = ModelArtifactLoader(require_hmac=False)
         naive_manifest = ModelArtifactManifest.from_dict(
             {**manifest.to_dict(), "trained_at_utc": "2026-01-01T00:00:00", "manifest_hmac": ""}
         )
         within_ms = int(
             (datetime.fromisoformat(trained_iso) + timedelta(hours=2)).timestamp() * 1000
         )
-        loaded, _ = ModelArtifactLoader().load(naive_manifest, base_dir=tmp_path, now_ms=within_ms)
+        loaded, _ = unsigned_loader.load(naive_manifest, base_dir=tmp_path, now_ms=within_ms)
         assert isinstance(loaded, LogisticRegression)
 
         bad_ts_manifest = ModelArtifactManifest.from_dict(
             {**manifest.to_dict(), "trained_at_utc": "not-a-timestamp", "manifest_hmac": ""}
         )
         with pytest.raises(ModelArtifactError, match="Invalid trained_at_utc"):
-            ModelArtifactLoader().load(bad_ts_manifest, base_dir=tmp_path)
+            unsigned_loader.load(bad_ts_manifest, base_dir=tmp_path)
 
         # Disallowed model class
         bad_cls = ModelArtifactManifest.from_dict(
             {**manifest.to_dict(), "model_cls": "EvilPickle", "manifest_hmac": ""}
         )
         with pytest.raises(ModelArtifactError, match="not in allowlist"):
-            ModelArtifactLoader().load(bad_cls, base_dir=tmp_path, check_ttl=False)
+            unsigned_loader.load(bad_cls, base_dir=tmp_path, check_ttl=False)
 
         # Path traversal blocked
         trav = ModelArtifactManifest.from_dict(
             {**manifest.to_dict(), "weights_relpath": "../escape.joblib", "manifest_hmac": ""}
         )
         with pytest.raises(ModelArtifactError, match="Path traversal blocked"):
-            ModelArtifactLoader().load(trav, base_dir=tmp_path, check_ttl=False)
+            unsigned_loader.load(trav, base_dir=tmp_path, check_ttl=False)
 
         # Missing weights file
         missing_w = ModelArtifactManifest.from_dict(
             {**manifest.to_dict(), "weights_relpath": "absent.joblib", "manifest_hmac": ""}
         )
         with pytest.raises(ModelArtifactError, match="Weights file missing"):
-            ModelArtifactLoader().load(missing_w, base_dir=tmp_path, check_ttl=False)
+            unsigned_loader.load(missing_w, base_dir=tmp_path, check_ttl=False)
 
         # Missing & corrupt manifest path
         with pytest.raises(ModelArtifactError, match="Manifest file missing"):
-            ModelArtifactLoader().load(tmp_path / "nope.manifest.json", base_dir=tmp_path)
+            unsigned_loader.load(tmp_path / "nope.manifest.json", base_dir=tmp_path)
         bad_json = tmp_path / "bad.manifest.json"
         bad_json.write_text("{corrupt", encoding="utf-8")
         with pytest.raises(ModelArtifactError, match="Corrupt manifest JSON"):
-            ModelArtifactLoader().load(bad_json, base_dir=tmp_path)
+            unsigned_loader.load(bad_json, base_dir=tmp_path)
 
         # Deserialized class mismatch
         mismatch_cls = ModelArtifactManifest.from_dict(
             {**manifest.to_dict(), "model_cls": "RandomForestClassifier", "manifest_hmac": ""}
         )
         with pytest.raises(ModelArtifactError, match="does not match manifest model_cls"):
-            ModelArtifactLoader().load(mismatch_cls, base_dir=tmp_path, check_ttl=False)
+            unsigned_loader.load(mismatch_cls, base_dir=tmp_path, check_ttl=False)
 
         # Model without predict_proba rejected when require_predict_proba=True
         from joblib import dump
@@ -272,7 +274,7 @@ class TestModelArtifactVerification:
             pipeline_dag_hash="dag",
             features=pd.DataFrame(),
         )
-        loader_dict = ModelArtifactLoader(allowed_classes=frozenset({"dict"}))
+        loader_dict = ModelArtifactLoader(allowed_classes=frozenset({"dict"}), require_hmac=False)
         with pytest.raises(ModelArtifactError, match="does not expose predict_proba"):
             loader_dict.load(dict_m, base_dir=tmp_path, check_ttl=False)
         obj, _ = loader_dict.load(
@@ -556,8 +558,9 @@ class TestTemplatesTrainingAndSessionTrust:
     """End-to-end signed artifact loading, drift fallback, calibrated Signal & Sentiment."""
 
     def test_ai_training_persists_signed_artifact_and_registry_stores_manifest(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setenv("QUANTFLOW_ARTIFACT_HMAC_KEY", "test-ai-hmac-key")
         df = _make_ohlcv(160)
         pipeline = DefaultCanonicalFeaturePipeline()
         frame = pipeline.compute_preset(df, "ai_factor")
@@ -632,7 +635,23 @@ class TestTemplatesTrainingAndSessionTrust:
 
         # Synthetic drift actions inside AIFactorStrategy.on_bar + generate_signals
         ctx = StrategyContext()
-        strat._fallback_action = FallbackAction.THROTTLE_50
+        throttle_report = DriftReport(
+            timestamp_ms=0,
+            model_id="ai-signed-1",
+            max_psi=0.15,
+            feature_psi={},
+            max_ks_stat=0.0,
+            min_ks_pvalue=1.0,
+            max_wasserstein=0.0,
+            label_shift_delta=0.0,
+            concept_drift_ic=float("nan"),
+            concept_drift_brier_delta=0.0,
+            page_hinkley_triggered=False,
+            severity=DriftSeverity.WARN,
+            recommended_action=FallbackAction.THROTTLE_50,
+            reason="synthetic_throttle_50",
+        )
+        monkeypatch.setattr(strat._drift_monitor, "evaluate", lambda **kw: throttle_report)
         strat._bars = []
         seq = [100.0] * 10 + [101.0, 102.0, 103.0, 104.0, 105.0, 99.0, 98.0, 97.0, 96.0, 95.0]
         strat._model = SimpleNamespace(
@@ -675,7 +694,10 @@ class TestTemplatesTrainingAndSessionTrust:
         assert not entries_halt.any()
         assert strat.fallback_action == FallbackAction.HALT_ENTRIES
 
-    def test_ml_ensemble_drift_fallback_and_calibrated_signals(self, tmp_path: Path) -> None:
+    def test_ml_ensemble_drift_fallback_and_calibrated_signals(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("QUANTFLOW_ARTIFACT_HMAC_KEY", "test-ens-hmac-key")
         df = _make_ohlcv(140)
         strat = MLEnsembleStrategy(
             params={
@@ -711,7 +733,23 @@ class TestTemplatesTrainingAndSessionTrust:
         assert MLEnsembleStrategy().evaluate_drift(df) is None
 
         # on_bar calibrated trust + THROTTLE_50 + DETERMINISTIC_FALLBACK + HALT_ENTRIES
-        strat2._fallback_action = FallbackAction.THROTTLE_50
+        throttle_report = DriftReport(
+            timestamp_ms=0,
+            model_id="ens",
+            max_psi=0.15,
+            feature_psi={},
+            max_ks_stat=0.0,
+            min_ks_pvalue=1.0,
+            max_wasserstein=0.0,
+            label_shift_delta=0.0,
+            concept_drift_ic=float("nan"),
+            concept_drift_brier_delta=0.0,
+            page_hinkley_triggered=False,
+            severity=DriftSeverity.WARN,
+            recommended_action=FallbackAction.THROTTLE_50,
+            reason="synthetic_throttle_50",
+        )
+        monkeypatch.setattr(strat2._drift_monitor, "evaluate", lambda **kw: throttle_report)
         strat2._lookback = 3
         strat2._max_bars = 80
         strat2._model = SimpleNamespace(

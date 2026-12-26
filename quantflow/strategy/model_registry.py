@@ -69,7 +69,7 @@ class ModelRegistry:
         registry_dir: str | Path,
         *,
         paper_readiness: PaperReadinessConfig | Mapping[str, Any] | None = None,
-        require_human_approval: bool = False,
+        require_human_approval: bool = True,
     ) -> None:
         self._dir = Path(registry_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -160,7 +160,7 @@ class ModelRegistry:
             "model_cls": model_cls,
             "features_hash": features_hash,
             "status": STATUS_PAPER,
-            "promotion_stage": PromotionStage.STAGE_2_SHADOW.value,
+            "promotion_stage": PromotionStage.STAGE_1_CONFORMANCE.value,
             "decision": "GO",
             "reason": "validation gate + cost fidelity + execution path passed",
             "registered_at": self._now(),
@@ -213,6 +213,12 @@ class ModelRegistry:
             assert_ai_live_not_wired(entry)
         except AILiveWireError as exc:
             raise ModelRegistryError(str(exc)) from exc
+
+        if entry.get("promotion_stage") == PromotionStage.STAGE_1_CONFORMANCE.value:
+            raise ModelRegistryError(
+                f"Model {model_id!r} is still in STAGE_1_CONFORMANCE; "
+                "complete advance_to_shadow() before promoting to live"
+            )
 
         evidence = dict(paper_evidence) if paper_evidence else None
         if evidence is None:
@@ -279,6 +285,46 @@ class ModelRegistry:
             entry["paper_evidence"] = dict(evidence)
         self._write(entry)
         logger.info("Promoted model %s to canary live", model_id)
+        return entry
+
+    def advance_to_shadow(
+        self,
+        model_id: str,
+        *,
+        manifest_verified: bool = False,
+        conformance_passed: bool = False,
+        ml_test_score_min: float = 0.0,
+        pretrade_guard_passed: bool = False,
+        kill_switch_drill_passed: bool = False,
+    ) -> dict[str, Any]:
+        """Advance a registered paper model from STAGE_1_CONFORMANCE to STAGE_2_SHADOW."""
+        entry = self.get(model_id)
+        if entry is None:
+            raise ModelRegistryError(f"Model {model_id!r} not found")
+        if entry["status"] not in PROMOTABLE:
+            raise ModelRegistryError(
+                f"Model {model_id!r} status={entry['status']} cannot enter STAGE_2_SHADOW"
+            )
+        fsm_result = PromotionGateFSM.evaluate_stage_1_to_2(
+            manifest_verified=manifest_verified,
+            conformance_passed=conformance_passed,
+            ml_test_score_min=ml_test_score_min,
+            pretrade_guard_passed=pretrade_guard_passed,
+            kill_switch_drill_passed=kill_switch_drill_passed,
+        )
+        entry["last_conformance_check"] = fsm_result.to_dict()
+        if not fsm_result.allowed:
+            reason = "conformance gate (STAGE_1_CONFORMANCE -> STAGE_2_SHADOW): " + "; ".join(
+                fsm_result.reasons
+            )
+            entry["promotion_stage"] = PromotionStage.STAGE_1_CONFORMANCE.value
+            entry["reason"] = reason
+            self._write(entry)
+            raise ModelRegistryError(reason)
+        entry["promotion_stage"] = PromotionStage.STAGE_2_SHADOW.value
+        entry["conformance_passed_at"] = self._now()
+        entry["reason"] = "conformance gate passed; entered STAGE_2_SHADOW"
+        self._write(entry)
         return entry
 
     def retire_on_rollback(

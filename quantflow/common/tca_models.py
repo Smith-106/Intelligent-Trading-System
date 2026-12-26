@@ -18,11 +18,13 @@ class ISDiagnosticBand(StrEnum):
     - ``EXCELLENT``: IS consumes < 25% of gross paper alpha.
     - ``TUNE_EXECUTION``: IS consumes 25%–50% of gross paper alpha (tune execution).
     - ``STOP_SIGNAL_RESEARCH``: IS consumes > 50% of gross paper alpha (blocks live promotion).
+    - ``INSUFFICIENT_SAMPLE``: 0 orders or 0 filled notional (fail-closed, blocks live promotion).
     """
 
     EXCELLENT = "excellent"
     TUNE_EXECUTION = "tune_execution"
     STOP_SIGNAL_RESEARCH = "stop_signal_research"
+    INSUFFICIENT_SAMPLE = "insufficient_sample"
 
 
 @dataclass(frozen=True, slots=True)

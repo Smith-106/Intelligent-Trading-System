@@ -52,7 +52,7 @@ def test_dry_run_reject_short(tmp_path: Path):
 
 def test_dry_run_live_with_synthetic(tmp_path: Path):
     mod = _load()
-    ev = mod.synthetic_full_evidence(days=10, fills=30)
+    ev = mod.synthetic_full_evidence(days=30, fills=30)
     result = mod.dry_run_promote(ev, registry_dir=tmp_path / "reg2")
     assert result["promote"] == "live"
     assert result["status"] == "live"

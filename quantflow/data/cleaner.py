@@ -35,6 +35,10 @@ def clean_ohlcv(
     Returns:
         Cleaned DataFrame with additional 'is_outlier' column if remove_outliers=True.
     """
+    if fill_method == "interpolate":
+        raise DataError(
+            "Non-causal fill_method='interpolate' is forbidden (PIT lookahead leak); use 'ffill'"
+        )
     if df.empty:
         return df
 
@@ -73,8 +77,6 @@ def clean_ohlcv(
         if missing_before > 0:
             if fill_method == "ffill":
                 df[col] = df[col].ffill()
-            elif fill_method == "interpolate":
-                df[col] = df[col].interpolate(method="linear")
             filled = missing_before - int(df[col].isna().sum())
             logger.info("Filled %d/%d missing values in %s", filled, missing_before, col)
 

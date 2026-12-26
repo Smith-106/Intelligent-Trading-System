@@ -601,23 +601,10 @@ class TestCliMainW0Pr5:
                 "volume": [10.0, 11.0, 12.0],
             }
         )
-        feature_df = pd.DataFrame(
-            {
-                "timestamp": [1000, 2000, 3000],
-                "symbol": ["BTC_USDT", "BTC_USDT", "BTC_USDT"],
-                "computed_at": ["2026-01-01", "2026-01-02", "2026-01-03"],
-                "close": [100.5, 101.5, 102.5],
-                "rsi_14": [45.0, 50.0, 55.0],
-                "regime_label": ["trending", "ranging", "trending"],
-            }
-        )
         fake_store = MagicMock()
         fake_store.resolve_symbol.return_value = "BTC_USDT"
         fake_store.query.return_value = raw_df
         fake_store.close = MagicMock()
-
-        fake_fs = MagicMock()
-        fake_fs.compute_features.return_value = feature_df
 
         captured: dict[str, Any] = {}
         fake_report = SimpleNamespace(
@@ -632,6 +619,7 @@ class TestCliMainW0Pr5:
 
         def _capture_train(features: pd.DataFrame, close: pd.Series, *a: Any, **k: Any) -> Any:
             captured["columns"] = list(features.columns)
+            captured["kwargs"] = k
             return fake_report
 
         fake_pipe = MagicMock()
@@ -639,7 +627,6 @@ class TestCliMainW0Pr5:
 
         with (
             patch("quantflow.data.store.DataStore", return_value=fake_store),
-            patch("quantflow.data.feature_store.FeatureStore", return_value=fake_fs),
             patch("quantflow.strategy.ai_training.AITrainingPipeline", return_value=fake_pipe),
             patch("pathlib.Path.mkdir"),
             patch("pathlib.Path.write_text"),
@@ -647,10 +634,11 @@ class TestCliMainW0Pr5:
             result = runner.invoke(app, ["ai", "train", "--symbol", "BTC/USDT"])
 
         assert result.exit_code == 0, result.output
-        # Must call compute_features with resolved_ml ("BTC_USDT"), NOT raw "BTC/USDT"
-        assert fake_fs.compute_features.call_args.args[0] == "BTC_USDT"
-        # Must strip timestamp/symbol/computed_at/regime_label string columns before sklearn.fit
-        assert captured["columns"] == ["close", "rsi_14"]
+        assert fake_store.query.call_args.args[0] == "BTC_USDT"
+        assert "DefaultCanonicalFeaturePipeline" in result.output
+        assert captured["columns"]
+        assert "artifact_dir" in captured["kwargs"]
+        assert captured["kwargs"]["pipeline_dag_hash"] != ""
 
     def test_status_dynamic_version_and_factor_count(self) -> None:
         result = runner.invoke(app, ["status"])

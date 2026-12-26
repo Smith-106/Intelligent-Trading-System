@@ -11,7 +11,9 @@ from quantflow.common.config import (
     AlertChannelConfig,
     AppConfig,
     DataConfig,
+    ExchangeHealthConfig,
     ExecutionConfig,
+    HardRiskLimitsConfig,
     MonitoringConfig,
     ReconciliationConfig,
     RiskConfig,
@@ -282,29 +284,49 @@ class TestStrictConfigStep3:
         with pytest.raises(ValidationError, match=r"reconciliation\.enabled"):
             AppConfig(
                 execution=ExecutionConfig(mode="live"),
-                risk=RiskConfig(kill_switch_enabled=True),
+                risk=RiskConfig(
+                    kill_switch_enabled=True,
+                    hard_limits=HardRiskLimitsConfig(enabled=True),
+                    exchange_health=ExchangeHealthConfig(enabled=True),
+                ),
                 reconciliation=ReconciliationConfig(enabled=False),
                 state=StateConfig(enabled=True),
             )
         with pytest.raises(ValidationError, match=r"state\.enabled"):
             AppConfig(
                 execution=ExecutionConfig(mode="okx"),
-                risk=RiskConfig(kill_switch_enabled=True),
+                risk=RiskConfig(
+                    kill_switch_enabled=True,
+                    hard_limits=HardRiskLimitsConfig(enabled=True),
+                    exchange_health=ExchangeHealthConfig(enabled=True),
+                ),
                 reconciliation=ReconciliationConfig(enabled=True),
                 state=StateConfig(enabled=False),
             )
         with pytest.raises(ValidationError, match=r"state\.wal_path"):
             AppConfig(
                 execution=ExecutionConfig(mode="live"),
-                risk=RiskConfig(kill_switch_enabled=True),
+                risk=RiskConfig(
+                    kill_switch_enabled=True,
+                    hard_limits=HardRiskLimitsConfig(enabled=True),
+                    exchange_health=ExchangeHealthConfig(enabled=True),
+                ),
                 reconciliation=ReconciliationConfig(enabled=True),
                 state=StateConfig(enabled=True, wal_path="   "),
             )
 
         valid_live = AppConfig(
             execution=ExecutionConfig(mode="live"),
-            risk=RiskConfig(kill_switch_enabled=True),
+            risk=RiskConfig(
+                kill_switch_enabled=True,
+                hard_limits=HardRiskLimitsConfig(enabled=True),
+                exchange_health=ExchangeHealthConfig(enabled=True),
+            ),
             reconciliation=ReconciliationConfig(enabled=True),
-            state=StateConfig(enabled=True, wal_path="./data/oms_wal.sqlite"),
+            state=StateConfig(
+                enabled=True,
+                wal_path="./data/oms_wal.sqlite",
+                audit_log_path="./data/audit/decisions.jsonl",
+            ),
         )
         assert valid_live.execution.mode == "live"

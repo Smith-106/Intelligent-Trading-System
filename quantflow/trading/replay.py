@@ -30,6 +30,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from quantflow.common.clock import DeterministicIdProvider, ReplayClock
 from quantflow.common.config import AppConfig
 from quantflow.common.event_bus import EVENT_FILL, EVENT_RISK
 from quantflow.common.models import Bar, Direction
@@ -174,13 +175,25 @@ def build_session(
 
     strategy_cls = _resolve_strategy_class(strategy_name)
     strategy = strategy_cls(params=params)
-    session = TradingSession(cfg, [strategy], initial_capital=capital, monitoring_sink=sink)
+    replay_clock = ReplayClock()
+    id_provider = DeterministicIdProvider()
+    session = TradingSession(
+        cfg,
+        [strategy],
+        initial_capital=capital,
+        monitoring_sink=sink,
+        clock=replay_clock,
+        id_provider=id_provider,
+        deterministic_replay=True,
+    )
     session._execution = ExecutionEngine(
         event_bus=session._event_bus,
         gateway=PaperGateway(_paper_gateway_config(cfg, capital)),
         timeout=cfg.execution.order_timeout,
         monitoring_sink=sink,
         health_monitor=session._exchange_health,
+        clock=replay_clock,
+        id_provider=id_provider,
     )
     # Rebind the L5 PositionManager to the session's shared L4 portfolio —
     # start() normally does this; without it fills update a private default
@@ -227,13 +240,25 @@ def build_multi_symbol_session(
 
     strategy_cls = _resolve_strategy_class(strategy_name)
     strategy = strategy_cls(params=params)
-    session = TradingSession(cfg, [strategy], initial_capital=capital, monitoring_sink=sink)
+    replay_clock = ReplayClock()
+    id_provider = DeterministicIdProvider()
+    session = TradingSession(
+        cfg,
+        [strategy],
+        initial_capital=capital,
+        monitoring_sink=sink,
+        clock=replay_clock,
+        id_provider=id_provider,
+        deterministic_replay=True,
+    )
     session._execution = ExecutionEngine(
         event_bus=session._event_bus,
         gateway=PaperGateway(_paper_gateway_config(cfg, capital)),
         timeout=cfg.execution.order_timeout,
         monitoring_sink=sink,
         health_monitor=session._exchange_health,
+        clock=replay_clock,
+        id_provider=id_provider,
     )
     session._execution.set_portfolio(session._portfolio)
     session._portfolio.set_allocation(

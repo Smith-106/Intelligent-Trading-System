@@ -13,7 +13,9 @@ from quantflow.data.cleaner import (
 )
 
 
-def test_clean_ohlcv_converts_datetime_column_and_interpolates_prices() -> None:
+def test_clean_ohlcv_converts_datetime_column_and_rejects_interpolate() -> None:
+    from quantflow.common.exceptions import DataError
+
     df = pd.DataFrame(
         {
             "datetime": ["2024-01-02T00:00:00Z", "2024-01-01T00:00:00Z", "2024-01-03T00:00:00Z"],
@@ -25,10 +27,19 @@ def test_clean_ohlcv_converts_datetime_column_and_interpolates_prices() -> None:
         }
     )
 
+    with pytest.raises(DataError, match="interpolate"):
+        clean_ohlcv(
+            df,
+            remove_outliers=False,
+            fill_method="interpolate",
+            validate_no_future_leak=False,
+            strict_prices=False,
+        )
+
     cleaned = clean_ohlcv(
         df,
         remove_outliers=False,
-        fill_method="interpolate",
+        fill_method="ffill",
         validate_no_future_leak=False,
         strict_prices=False,
     )
@@ -39,13 +50,11 @@ def test_clean_ohlcv_converts_datetime_column_and_interpolates_prices() -> None:
     assert cleaned["open"].iloc[1] == 100.0
     assert cleaned["volume"].iloc[0] == 0
 
-    from quantflow.common.exceptions import DataError
-
     with pytest.raises(DataError, match="Residual NaN"):
         clean_ohlcv(
             df,
             remove_outliers=False,
-            fill_method="interpolate",
+            fill_method="ffill",
             validate_no_future_leak=False,
             strict_prices=True,
         )
@@ -89,8 +98,12 @@ def test_validate_no_future_leak_defaults_cutoff_when_not_provided() -> None:
 
 
 def test_internal_validate_no_future_leak_handles_missing_and_nondatetime_columns() -> None:
-    _validate_no_future_leak(pd.DataFrame({"close": [1.0]}), "timestamp")
-    _validate_no_future_leak(pd.DataFrame({"timestamp": [1, 2, 3]}), "timestamp")
+    df_missing = pd.DataFrame({"close": [1.0]})
+    df_numeric = pd.DataFrame({"timestamp": [1, 2, 3]})
+    _validate_no_future_leak(df_missing, "timestamp")
+    _validate_no_future_leak(df_numeric, "timestamp")
+    assert list(df_missing.columns) == ["close"]
+    assert list(df_numeric["timestamp"]) == [1, 2, 3]
 
 
 def test_internal_validate_no_future_leak_raises_for_future_datetime() -> None:

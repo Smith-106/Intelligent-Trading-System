@@ -6,6 +6,7 @@ import pytest
 
 from quantflow.common.config import DynamicBudgetConfig, RiskConfig
 from quantflow.common.models import Direction, Portfolio, Position, Signal
+from quantflow.common.portfolio_governance import SleevePolicy, SleeveRegistry
 from quantflow.signal.book_risk_budget import BookRiskBudget
 from quantflow.signal.portfolio import PendingView
 from quantflow.signal.position_sizer import PositionSizer
@@ -31,7 +32,14 @@ def test_risk_engine_book_risk_budget_branches() -> None:
         strategy_limits={"beta": 1.0},
         factor_sleeve_limits={"beta": 1.5, "overlay": 0.1},
     )
-    engine = RiskEngine(RiskConfig(), book_risk_budget=budget)
+    registry = SleeveRegistry(
+        {
+            "beta": SleevePolicy("beta", 1.5, 1.5, 0.10),
+            "overlay": SleevePolicy("overlay", 0.1, 0.1, 0.05),
+        }
+    )
+    registry.bind("beta", "beta")
+    engine = RiskEngine(RiskConfig(), book_risk_budget=budget, sleeve_registry=registry)
 
     sig_short = Signal("BTC/USDT", Direction.SHORT, 0.8, 50000)
     assert engine._check_book_risk_budget(sig_short, Portfolio(cash=100000)).passed  # 223

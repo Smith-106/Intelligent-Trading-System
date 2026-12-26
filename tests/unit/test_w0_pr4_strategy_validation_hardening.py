@@ -775,9 +775,10 @@ class TestAITrainingOOSHardening:
         with patch("quantflow.strategy.validation.gate.validation_gate", side_effect=_fake_gate):
             report = pipe.train(features, close, LogisticRegression)
 
-        # OOS must be strictly [split:] = last 36 rows (120 - int(120*0.7) = 36)
-        split = int(n * 0.7)
-        assert list(captured["index"]) == list(idx[split:])
+        # Tail forecast_horizon=5 rows have NaN forward returns and are dropped before split.
+        n_valid = n - 5
+        split = int(n_valid * 0.7)
+        assert list(captured["index"]) == list(idx[split:n_valid])
         assert report.feature_importance == {}  # LogisticRegression lacks feature_importances_
         assert report.to_dict()["decision"] == "NO-GO"
 

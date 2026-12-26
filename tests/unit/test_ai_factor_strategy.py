@@ -75,7 +75,19 @@ def _seed_registry(
         validation_report=_go_with_cost(),
     )
     if status == "live":
-        reg.promote_to_live(model_id, paper_evidence={"paper_days": 14, "fills": 40})
+        reg.advance_to_shadow(
+            model_id,
+            manifest_verified=True,
+            conformance_passed=True,
+            ml_test_score_min=4.0,
+            pretrade_guard_passed=True,
+            kill_switch_drill_passed=True,
+        )
+        reg.promote_to_live(
+            model_id,
+            paper_evidence={"paper_days": 30, "fills": 40},
+            require_human_approval=False,
+        )
     return model_id
 
 
@@ -119,7 +131,19 @@ class TestAIFactorStrategyRegistry:
         reg = ModelRegistry(str(tmp_path))
         reg.register("m-paper", "RandomForestClassifier", "h1", _go_with_cost())
         reg.register("m-live", "RandomForestClassifier", "h2", _go_with_cost())
-        reg.promote_to_live("m-live", paper_evidence={"paper_days": 14, "fills": 40})
+        reg.advance_to_shadow(
+            "m-live",
+            manifest_verified=True,
+            conformance_passed=True,
+            ml_test_score_min=4.0,
+            pretrade_guard_passed=True,
+            kill_switch_drill_passed=True,
+        )
+        reg.promote_to_live(
+            "m-live",
+            paper_evidence={"paper_days": 30, "fills": 40},
+            require_human_approval=False,
+        )
         strat = AIFactorStrategy(params={"registry_dir": str(tmp_path)})
         strat._load_model()
         assert strat._model_id == "m-live"

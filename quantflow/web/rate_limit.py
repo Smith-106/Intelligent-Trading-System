@@ -42,6 +42,7 @@ _LIMITED_PATHS: frozenset[str] = frozenset(
         "/api/analysis/multi-tf",
         "/api/research",
         "/api/validate",
+        "/api/monitoring/alerts",
         "/api/session/start",
         "/api/session/stop",
         "/api/session/what-if",

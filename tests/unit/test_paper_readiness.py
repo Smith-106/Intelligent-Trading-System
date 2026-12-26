@@ -29,7 +29,7 @@ def _go_report() -> dict:
 
 
 def test_check_passes_with_enough_sample():
-    r = check_paper_readiness({"paper_days": 10, "fills": 50})
+    r = check_paper_readiness({"paper_days": 30, "fills": 50})
     assert r["passed"] is True
 
 
@@ -57,8 +57,16 @@ def test_disabled_skips():
 
 
 def test_promote_rejects_without_evidence(tmp_path):
-    reg = ModelRegistry(tmp_path)
+    reg = ModelRegistry(tmp_path, require_human_approval=False)
     reg.register("m1", "RF", "h", _go_report())
+    reg.advance_to_shadow(
+        "m1",
+        manifest_verified=True,
+        conformance_passed=True,
+        ml_test_score_min=4.0,
+        pretrade_guard_passed=True,
+        kill_switch_drill_passed=True,
+    )
     with pytest.raises(ModelRegistryError, match="paper readiness"):
         reg.promote_to_live("m1")
     entry = reg.get("m1")
@@ -70,22 +78,30 @@ def test_promote_rejects_without_evidence(tmp_path):
     assert entry["last_readiness_check"]["retryable"] is True
 
     # Subsequent soak completion can still promote the same model cleanly.
-    reg.attach_paper_evidence("m1", {"paper_days": 10, "fills": 30})
+    reg.attach_paper_evidence("m1", {"paper_days": 30, "fills": 30})
     promoted = reg.promote_to_live("m1")
     assert promoted["status"] == "live"
     assert promoted["promotion_stage"] == "stage_3_canary_live"
 
 
 def test_promote_accepts_with_evidence(tmp_path):
-    reg = ModelRegistry(tmp_path)
+    reg = ModelRegistry(tmp_path, require_human_approval=False)
     reg.register("m2", "RF", "h", _go_report())
+    reg.advance_to_shadow(
+        "m2",
+        manifest_verified=True,
+        conformance_passed=True,
+        ml_test_score_min=4.0,
+        pretrade_guard_passed=True,
+        kill_switch_drill_passed=True,
+    )
     reg.attach_paper_evidence(
         "m2",
         {
-            "paper_days": 14,
+            "paper_days": 30,
             "fills": 40,
             "started_at": "2026-07-01T00:00:00+00:00",
-            "ended_at": "2026-07-15T00:00:00+00:00",
+            "ended_at": "2026-07-31T00:00:00+00:00",
         },
     )
     entry = reg.promote_to_live("m2")
@@ -94,10 +110,18 @@ def test_promote_accepts_with_evidence(tmp_path):
 
 
 def test_promote_inline_evidence(tmp_path):
-    reg = ModelRegistry(tmp_path)
+    reg = ModelRegistry(tmp_path, require_human_approval=False)
     reg.register("m3", "RF", "h", _go_report())
+    reg.advance_to_shadow(
+        "m3",
+        manifest_verified=True,
+        conformance_passed=True,
+        ml_test_score_min=4.0,
+        pretrade_guard_passed=True,
+        kill_switch_drill_passed=True,
+    )
     entry = reg.promote_to_live(
         "m3",
-        paper_evidence={"paper_days": 7, "fills": 20},
+        paper_evidence={"paper_days": 28, "fills": 20},
     )
     assert entry["status"] == "live"

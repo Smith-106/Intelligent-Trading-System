@@ -324,10 +324,12 @@ class TestOnBarPortfolioOptimization:
         session._instances = {}
         session._contexts = {}
         with (
-            patch.object(session, "_update_portfolio_observability"),
-            patch.object(session, "_record_bar_latency"),
+            patch.object(session, "_update_portfolio_observability") as mock_obs,
+            patch.object(session, "_record_bar_latency") as mock_lat,
         ):
             await session.on_bar(_make_bar())  # must not raise
+        mock_obs.assert_called_once()
+        mock_lat.assert_called_once()
 
 
 class TestProcessSignalEdgeBranches:
@@ -651,6 +653,8 @@ class TestBboPollLoop:
         session = TradingSession(AppConfig(), [])
         session._running = True
         await session._bbo_poll_loop()
+        assert session._symbols == []
+        assert session._bbo_fetcher is None
 
     @pytest.mark.asyncio
     async def test_injected_fetcher_no_disconnect(self) -> None:
@@ -677,6 +681,8 @@ class TestMetaFeed:
         session = TradingSession(AppConfig(), [])
         session._running = True
         await session._meta_feed_loop()
+        assert session._symbols == []
+        assert session._running is True
 
     @pytest.mark.asyncio
     async def test_meta_feed_loop_connect_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -836,6 +842,10 @@ class TestRunDataLoop:
     async def test_stale_pending_sweep_alert(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """L1651-1656: stale pending sweep → critical alert."""
         cfg = AppConfig()
+        cfg.risk.hard_limits.enabled = True
+        cfg.risk.exchange_health.enabled = True
+        cfg.reconciliation.enabled = True
+        cfg.state.enabled = True
         cfg.execution.mode = "live"
         session = TradingSession(cfg, [])
         session._sink.send_alert = AsyncMock()

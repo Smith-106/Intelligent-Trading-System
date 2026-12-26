@@ -60,7 +60,9 @@ class TestValidationGateWinRate:
             lambda *a, **kw: {"passed": True, "oos_efficiency": 0.8},
         )
 
-        result = validation_gate(close, entries, exits, win_rate_threshold=0.5)
+        result = validation_gate(
+            close, entries, exits, win_rate_threshold=0.5, require_min_trl=False
+        )
 
         assert result["decision"] == "NO-GO"
         assert "win_rate" in result["reason"]
@@ -94,7 +96,9 @@ class TestValidationGateWinRate:
             lambda *a, **kw: {"passed": True, "oos_efficiency": 0.8},
         )
 
-        result = validation_gate(close, entries, exits, win_rate_threshold=0.5)
+        result = validation_gate(
+            close, entries, exits, win_rate_threshold=0.5, require_min_trl=False
+        )
 
         assert result["decision"] == "GO"
         assert result["checks"]["win_rate"]["passed"] is True

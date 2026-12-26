@@ -7,17 +7,50 @@ from __future__ import annotations
 
 import copy
 import os
+import weakref
 from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+
+
+class _WeakParentRef:
+    """Deepcopy-safe weak reference back to the owning AppConfig."""
+
+    __slots__ = ("_ref",)
+
+    def __init__(self, target: AppConfig) -> None:
+        self._ref = weakref.ref(target)
+
+    def get(self) -> AppConfig | None:
+        return self._ref()
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> None:
+        return None
 
 
 class _StrictModel(BaseModel):
-    """W1-PR4 Strict Config Step 3: reject unknown YAML/env/CLI keys."""
+    """W1-PR4 / QI-W0 Strict Config: reject unknown keys & revalidate on assignment."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    _parent_app_ref: _WeakParentRef | None = PrivateAttr(default=None)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name.startswith("_"):
+            super().__setattr__(name, value)
+            return
+        prev = getattr(self, name, None)
+        super().__setattr__(name, value)
+        parent_ref = self._parent_app_ref
+        if parent_ref is not None:
+            parent = parent_ref.get()
+            if parent is not None:
+                try:
+                    parent._check_live_safety()
+                except Exception:
+                    super().__setattr__(name, prev)
+                    raise
 
 
 class DataConfig(_StrictModel):
@@ -136,7 +169,7 @@ class PaperReadinessConfig(_StrictModel):
     """T016: minimum paper session sample before paper→live promotion."""
 
     enabled: bool = True
-    min_paper_days: float = 7.0
+    min_paper_days: float = 28.0
     min_fills: int = 20
     min_orders: int = 0
     require_evidence: bool = True
@@ -391,18 +424,38 @@ class AppConfig(_StrictModel):
     # KOL market assessment / live-call reference weight (advisory).
     kol_reference: KolReferenceConfig = Field(default_factory=KolReferenceConfig)
 
-    @model_validator(mode="after")
-    def _validate_live_safety(self) -> AppConfig:
-        """W1-PR4: enforce mandatory safety controls when execution.mode is live."""
+    def _check_live_safety(self) -> None:
+        """QI-W0: validate live-mode safety invariants (callable from validator & mutators)."""
         if self.execution.mode in ("live", "okx"):
             if not self.risk.kill_switch_enabled:
                 raise ValueError("Live mode requires risk.kill_switch_enabled=True")
+            if not self.risk.hard_limits.enabled:
+                raise ValueError("Live mode requires risk.hard_limits.enabled=True")
+            if not self.risk.exchange_health.enabled:
+                raise ValueError("Live mode requires risk.exchange_health.enabled=True")
             if not self.reconciliation.enabled:
                 raise ValueError("Live mode requires reconciliation.enabled=True")
             if not self.state.enabled or not self.state.wal_path.strip():
                 raise ValueError(
                     "Live mode requires state.enabled=True and a non-empty state.wal_path"
                 )
+            if not self.state.audit_log_path.strip():
+                raise ValueError("Live mode requires a non-empty state.audit_log_path")
+
+    @model_validator(mode="after")
+    def _validate_live_safety(self) -> AppConfig:
+        """W1-PR4 / QI-W0: enforce mandatory safety controls when execution.mode is live."""
+        parent_ref = _WeakParentRef(self)
+        for child in (
+            self.execution,
+            self.risk,
+            self.risk.hard_limits,
+            self.risk.exchange_health,
+            self.reconciliation,
+            self.state,
+        ):
+            child._parent_app_ref = parent_ref
+        self._check_live_safety()
         return self
 
 
@@ -475,6 +528,7 @@ _OPERATIONAL_ENV_VARS: frozenset[str] = frozenset(
         "QUANTFLOW_STATION_TOKEN",
         "QUANTFLOW_REDIS_PASSWORD",
         "QUANTFLOW_AUDIT_HMAC_KEY",
+        "QUANTFLOW_ARTIFACT_HMAC_KEY",
         "QUANTFLOW_OPERATOR_ID",
         "QUANTFLOW_HOST_PORT",
         "QUANTFLOW_ENV",

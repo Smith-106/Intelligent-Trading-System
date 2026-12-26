@@ -106,8 +106,8 @@ class TestPeroldImplementationShortfall:
         null_sink = NullMonitoringSink()
         empty = compute_implementation_shortfall([], symbol="ETH/USDT", monitoring_sink=null_sink)
         assert empty.n_orders == 0
-        assert empty.diagnostic_band == ISDiagnosticBand.EXCELLENT
-        assert empty.blocks_live_promotion is False
+        assert empty.diagnostic_band == ISDiagnosticBand.INSUFFICIENT_SAMPLE
+        assert empty.blocks_live_promotion is True
 
         # Non-positive alpha with positive IS -> share=1.0 -> STOP_SIGNAL_RESEARCH
         losing = OrderExecutionSample(

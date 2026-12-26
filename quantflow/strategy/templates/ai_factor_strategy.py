@@ -118,7 +118,9 @@ class AIFactorStrategy(StrategyBase):
             self._ai_lane = str(entry.get("ai_lane") or "ml_verified")
             raw_manifest = entry.get("artifact_manifest")
             if isinstance(raw_manifest, dict):
-                loader = ModelArtifactLoader()
+                loader = ModelArtifactLoader(
+                    require_hmac=bool(self._params.get("require_hmac", True))
+                )
                 expected_dag = str(
                     self._params.get("expected_pipeline_dag_hash")
                     or DefaultCanonicalFeaturePipeline().dag_hash(preset="ai_factor")
@@ -191,6 +193,7 @@ class AIFactorStrategy(StrategyBase):
             return
         self._load_model()
         df = _bars_to_df(self._bars)
+        self.evaluate_drift(df, now_ms=int(bar.timestamp))
         entries, exits = self.generate_signals(df)
         if entries.empty:
             return
